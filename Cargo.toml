@@ -1,0 +1,11 @@
+[package]
+name = "echochamber"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+opencode-sdk = { path = "opencode-sdk" }
+
+[workspace]
+resolver = "3"
+members = ["opencode-sdk"]
