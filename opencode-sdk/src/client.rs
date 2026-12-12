@@ -1,12 +1,65 @@
 //! One connection pool per server. Operations so far: `GET /api/info`, `GET /api/project`,
-//! `GET /api/worktree`.
+//! `GET /api/worktree`, `GET /api/session` (including `/active` and `/{sessionID}`), plus `POST`
+//! and `DELETE` for sessions and worktrees.
+
+use std::collections::HashMap;
 
 use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
 use crate::types::{
-    InfoResponse, InvalidRequestErrorEncoded, Project, UnauthorizedErrorEncoded, Worktree,
+    CreateSessionInput, CreateWorktreeInput, InfoResponse, InvalidRequestErrorEncoded, ModelRef,
+    Project, ProjectNotFoundErrorEncoded, Session, SessionActive, SessionNotFoundErrorEncoded,
+    SessionsPage, UnauthorizedErrorEncoded, Worktree, WorktreeErrorEncoded,
 };
+
+/// Filters for `GET /api/session`.
+#[derive(Debug, Clone, Default)]
+pub struct SessionQuery {
+    /// `project={projectID}`: sessions of one project, across its checkout and worktrees.
+    pub project: Option<String>,
+    /// `directory={path}`: sessions whose location directory is exactly this path.
+    pub directory: Option<String>,
+    /// `true` or `false` to filter by archive state; `None` includes both.
+    pub archived: Option<bool>,
+    /// Send `parentID=null`: only root sessions, no subagent children.
+    pub roots_only: bool,
+    /// Page size.
+    pub limit: Option<u32>,
+    /// Opaque cursor from a previous page's `cursor.next` or `cursor.previous`.
+    pub cursor: Option<String>,
+}
+
+impl SessionQuery {
+    fn apply(&self, params: &mut Vec<(&'static str, String)>) {
+        if let Some(project) = &self.project {
+            params.push(("project", project.clone()));
+        }
+        if let Some(directory) = &self.directory {
+            params.push(("directory", directory.clone()));
+        }
+        if let Some(archived) = self.archived {
+            params.push((
+                "archived",
+                if archived {
+                    "true".to_owned()
+                } else {
+                    "false".to_owned()
+                },
+            ));
+        }
+        if self.roots_only {
+            params.push(("parentID", "null".to_owned()));
+        }
+        if let Some(limit) = self.limit {
+            params.push(("limit", limit.to_string()));
+        }
+        if let Some(cursor) = &self.cursor {
+            params.push(("cursor", cursor.clone()));
+        }
+    }
+}
 
 /// A client for one OpenCode server.
 #[derive(Clone)]
@@ -47,7 +100,7 @@ impl OpencodeClient {
     }
 
     /// `GET /api/info`: 200 as [`InfoResponse`], 400 and 401 as [`Error`] variants.
-    pub fn get_info(&self) -> Result<InfoResponse, Error> {
+    pub fn server_info(&self) -> Result<InfoResponse, Error> {
         let mut request = self.agent.get(format!("{}/api/info", self.base));
         if let Some(auth) = &self.auth {
             request = request.header("authorization", auth);
@@ -71,8 +124,15 @@ impl OpencodeClient {
     }
 
     /// `GET /api/project`: known projects, archived ones excluded. 400 and 401 as [`Error`].
-    pub fn get_projects(&self) -> Result<Vec<Project>, Error> {
+    pub fn project_list(&self) -> Result<Vec<Project>, Error> {
+        self.fetch_projects(false)
+    }
+
+    fn fetch_projects(&self, include_archived: bool) -> Result<Vec<Project>, Error> {
         let mut request = self.agent.get(format!("{}/api/project", self.base));
+        if include_archived {
+            request = request.query("archived", "true");
+        }
         if let Some(auth) = &self.auth {
             request = request.header("authorization", auth);
         }
@@ -95,17 +155,17 @@ impl OpencodeClient {
     }
 
     /// `GET /api/worktree?projectID=…`: the project's saved worktree inventory. When
-    /// `include_canonical` is false, the project's canonical checkout is left out. 400 and 401
-    /// as [`Error`].
-    pub fn get_worktrees(
+    /// `include_canonical` is false, the project's canonical checkout is left out (read from
+    /// `GET /api/project?archived=true`). 400 and 401 as [`Error`].
+    pub fn worktree_list(
         &self,
-        project: &Project,
+        project_id: &str,
         include_canonical: bool,
     ) -> Result<Vec<Worktree>, Error> {
         let mut request = self
             .agent
             .get(format!("{}/api/worktree", self.base))
-            .query("projectID", &project.id);
+            .query("projectID", project_id);
         if let Some(auth) = &self.auth {
             request = request.header("authorization", auth);
         }
@@ -119,8 +179,14 @@ impl OpencodeClient {
             200 => {
                 let mut worktrees =
                     serde_json::from_str::<Vec<Worktree>>(&body).map_err(Error::Decode)?;
-                if !include_canonical {
-                    worktrees.retain(|worktree| worktree.directory != project.canonical);
+                if !include_canonical
+                    && let Some(canonical) = self
+                        .fetch_projects(true)?
+                        .into_iter()
+                        .find(|project| project.id == project_id)
+                        .map(|project| project.canonical)
+                {
+                    worktrees.retain(|worktree| worktree.directory != canonical);
                 }
                 Ok(worktrees)
             }
@@ -133,4 +199,375 @@ impl OpencodeClient {
             status => Err(Error::UnexpectedStatus { status, body }),
         }
     }
+
+    /// `POST /api/worktree`: creates a worktree from the project's canonical configuration and
+    /// runs its setup script. The 200 body only carries the directory, so `strategy` is `None`.
+    /// 400 is [`Error::Worktree`] or [`Error::InvalidRequestError`]; 404 is
+    /// [`Error::ProjectNotFound`].
+    pub fn worktree_create(&self, input: &CreateWorktreeInput) -> Result<Worktree, Error> {
+        let payload = CreateWorktreeBody {
+            project_id: &input.project_id,
+            from: input.from.as_deref(),
+            branch: input.branch.as_deref(),
+            directory: input.directory.as_deref(),
+            name: input.name.as_deref(),
+        };
+        let mut request = self.agent.post(format!("{}/api/worktree", self.base));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.send_json(&payload).map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            200 => serde_json::from_str::<Worktree>(&body).map_err(Error::Decode),
+            400 => Err(decode_worktree_bad_request(&body)),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            404 => Err(Error::ProjectNotFound(
+                serde_json::from_str::<ProjectNotFoundErrorEncoded>(&body)
+                    .map_err(Error::Decode)?,
+            )),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `DELETE /api/worktree` with `{projectID, directory, force}`: removes the saved worktree
+    /// entry. 204 becomes `()`. 400 carries [`Error::Worktree`] with `data.force_required`, so
+    /// a rejected removal can be retried with `force`. 404 is [`Error::ProjectNotFound`].
+    pub fn worktree_remove(
+        &self,
+        project_id: &str,
+        directory: &str,
+        force: bool,
+    ) -> Result<(), Error> {
+        #[derive(Serialize)]
+        struct RemoveInput<'a> {
+            #[serde(rename = "projectID")]
+            project_id: &'a str,
+            directory: &'a str,
+            force: bool,
+        }
+
+        let input = RemoveInput {
+            project_id,
+            directory,
+            force,
+        };
+        let mut request = self.agent.delete(format!("{}/api/worktree", self.base));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request
+            // `DELETE` carries a body, which the HTTP spec discourages; ureq needs the escape
+            // hatch to send it.
+            .force_send_body()
+            .send_json(&input)
+            .map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            204 => Ok(()),
+            400 => Err(decode_worktree_bad_request(&body)),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            404 => Err(Error::ProjectNotFound(
+                serde_json::from_str::<ProjectNotFoundErrorEncoded>(&body)
+                    .map_err(Error::Decode)?,
+            )),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `session.list`, following `cursor.next` until the last page. [`session_list`] is the same
+    /// operation bounded to one page.
+    pub fn session_list_all(&self, query: &SessionQuery) -> Result<Vec<Session>, Error> {
+        let mut params = Vec::new();
+        query.apply(&mut params);
+        if query.limit.is_none() {
+            params.push(("limit", "100".to_owned()));
+        }
+        if query.cursor.is_none() {
+            params.push(("order", "desc".to_owned()));
+        }
+        self.collect_sessions(params)
+    }
+
+    /// One page of `session.list`. Continue with `query.cursor`, or use [`session_list_all`] to
+    /// follow the cursors automatically.
+    pub fn session_list(&self, query: &SessionQuery) -> Result<SessionsPage, Error> {
+        let mut params = Vec::new();
+        query.apply(&mut params);
+        self.request_sessions_page(params)
+    }
+
+    /// `GET /api/session/active` (`session.active`): the sessions running in this server process,
+    /// keyed by session ID. Sessions missing from the map are idle. Takes no filters, so
+    /// narrowing to a project or directory is done by intersecting with [`session_list`].
+    pub fn session_active(&self) -> Result<HashMap<String, SessionActive>, Error> {
+        #[derive(Deserialize)]
+        struct ActiveSessions {
+            data: HashMap<String, SessionActive>,
+        }
+
+        let mut request = self.agent.get(format!("{}/api/session/active", self.base));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.call().map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            200 => serde_json::from_str::<ActiveSessions>(&body)
+                .map(|active| active.data)
+                .map_err(Error::Decode),
+            400 => Err(Error::InvalidRequestError(
+                serde_json::from_str::<InvalidRequestErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `GET /api/session/{sessionID}` (`session.get`): one session by ID. 404 is
+    /// [`Error::SessionNotFound`].
+    pub fn session_get(&self, session_id: &str) -> Result<Session, Error> {
+        #[derive(Deserialize)]
+        struct GotSession {
+            data: Session,
+        }
+
+        let mut request = self
+            .agent
+            .get(format!("{}/api/session/{session_id}", self.base));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.call().map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            200 => serde_json::from_str::<GotSession>(&body)
+                .map(|got| got.data)
+                .map_err(Error::Decode),
+            400 => Err(Error::InvalidRequestError(
+                serde_json::from_str::<InvalidRequestErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            404 => Err(Error::SessionNotFound(
+                serde_json::from_str::<SessionNotFoundErrorEncoded>(&body)
+                    .map_err(Error::Decode)?,
+            )),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `POST /api/session`: creates a session at `input.directory` (or the server's working
+    /// directory). Returns the created `Session`; passing `id` makes repeats return the same
+    /// session. 400 is [`Error::InvalidRequestError`]; 404 is [`Error::SessionNotFound`]
+    /// (unknown `parent_id`).
+    pub fn session_create(&self, input: &CreateSessionInput) -> Result<Session, Error> {
+        #[derive(Deserialize)]
+        struct CreatedSession {
+            data: Session,
+        }
+
+        let payload = CreateSessionBody {
+            id: input.id.as_deref(),
+            parent_id: input.parent_id.as_deref(),
+            title: input.title.as_deref(),
+            agent: input.agent.as_deref(),
+            model: input.model.as_ref(),
+            location: input
+                .directory
+                .as_deref()
+                .map(|directory| LocationRef { directory }),
+            metadata: input.metadata.as_ref(),
+        };
+        let mut request = self.agent.post(format!("{}/api/session", self.base));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.send_json(&payload).map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            200 => serde_json::from_str::<CreatedSession>(&body)
+                .map(|created| created.data)
+                .map_err(Error::Decode),
+            400 => Err(Error::InvalidRequestError(
+                serde_json::from_str::<InvalidRequestErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            404 => Err(Error::SessionNotFound(
+                serde_json::from_str::<SessionNotFoundErrorEncoded>(&body)
+                    .map_err(Error::Decode)?,
+            )),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `DELETE /api/session/{sessionID}`: deletes the session and its child sessions. 204
+    /// becomes `()`. 404 is [`Error::SessionNotFound`].
+    pub fn session_remove(&self, session_id: &str) -> Result<(), Error> {
+        let mut request = self
+            .agent
+            .delete(format!("{}/api/session/{session_id}", self.base));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.call().map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            204 => Ok(()),
+            400 => Err(Error::InvalidRequestError(
+                serde_json::from_str::<InvalidRequestErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            404 => Err(Error::SessionNotFound(
+                serde_json::from_str::<SessionNotFoundErrorEncoded>(&body)
+                    .map_err(Error::Decode)?,
+            )),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    fn collect_sessions(
+        &self,
+        first_query: impl IntoIterator<Item = (&'static str, String)>,
+    ) -> Result<Vec<Session>, Error> {
+        let mut sessions = Vec::new();
+        let mut page = self.request_sessions_page(first_query)?;
+        loop {
+            let SessionsPage { mut data, cursor } = page;
+            sessions.append(&mut data);
+            match cursor.next.filter(|next| !next.is_empty()) {
+                Some(next) => page = self.request_sessions_page([("cursor", next)])?,
+                None => return Ok(sessions),
+            }
+        }
+    }
+
+    fn request_sessions_page(
+        &self,
+        query: impl IntoIterator<Item = (&'static str, String)>,
+    ) -> Result<SessionsPage, Error> {
+        let mut request = self.agent.get(format!("{}/api/session", self.base));
+        for (key, value) in query {
+            request = request.query(key, value);
+        }
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.call().map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            200 => serde_json::from_str::<SessionsPage>(&body).map_err(Error::Decode),
+            400 => Err(Error::InvalidRequestError(
+                serde_json::from_str::<InvalidRequestErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+}
+
+/// The worktree endpoints return either `WorktreeError` or `InvalidRequestError` on 400; the
+/// `_tag` decides which body to decode.
+fn decode_worktree_bad_request(body: &str) -> Error {
+    #[derive(Deserialize)]
+    struct TagOnly {
+        #[serde(rename = "_tag")]
+        tag: String,
+    }
+
+    let tag = match serde_json::from_str::<TagOnly>(body) {
+        Ok(tag) => tag.tag,
+        Err(error) => return Error::Decode(error),
+    };
+    if tag == "WorktreeError" {
+        match serde_json::from_str::<WorktreeErrorEncoded>(body) {
+            Ok(error) => return Error::Worktree(error),
+            Err(error) => return Error::Decode(error),
+        }
+    }
+    match serde_json::from_str::<InvalidRequestErrorEncoded>(body) {
+        Ok(error) => Error::InvalidRequestError(error),
+        Err(error) => Error::Decode(error),
+    }
+}
+
+/// Body of `POST /api/session`; `None` fields are omitted instead of sent as `null`.
+#[derive(Serialize)]
+struct CreateSessionBody<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    #[serde(rename = "parentID", skip_serializing_if = "Option::is_none")]
+    parent_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a ModelRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    location: Option<LocationRef<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<&'a serde_json::Value>,
+}
+
+/// `Location.PublicRef`: only `directory`, so `SessionLocation` can't be reused here.
+#[derive(Serialize)]
+struct LocationRef<'a> {
+    directory: &'a str,
+}
+
+/// Body of `POST /api/worktree`; `None` fields are omitted instead of sent as `null`.
+#[derive(Serialize)]
+struct CreateWorktreeBody<'a> {
+    #[serde(rename = "projectID")]
+    project_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branch: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    directory: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
 }

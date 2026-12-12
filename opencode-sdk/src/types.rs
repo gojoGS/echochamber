@@ -1,5 +1,5 @@
 //! Wire types for the operations this crate implements, transcribed from the server's
-//! OpenAPI document (`GET /api/info`, `GET /api/project`, `GET /api/worktree`).
+//! OpenAPI document (`GET /api/info`, `GET /api/project`, `GET /api/worktree`, `GET /api/session`).
 
 use serde::{Deserialize, Serialize};
 
@@ -110,4 +110,182 @@ pub struct UnauthorizedErrorEncoded {
     #[serde(rename = "_tag")]
     pub tag: String,
     pub message: String,
+}
+
+/// One item of `GET /api/session`'s 200 body (`Session.Info`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    #[serde(rename = "projectID")]
+    pub project_id: String,
+    #[serde(default, rename = "parentID")]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub model: Option<ModelRef>,
+    #[serde(default)]
+    pub outcome: Option<SessionOutcome>,
+    pub cost: f64,
+    pub tokens: TokenUsage,
+    pub time: SessionTime,
+    pub location: SessionLocation,
+    #[serde(default)]
+    pub subpath: Option<String>,
+    /// Fields this crate doesn't model yet (`fork`, `revert`, `permissions`, `metadata`).
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The model a session runs with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRef {
+    pub id: String,
+    #[serde(rename = "providerID")]
+    pub provider_id: String,
+    /// Omitted from request bodies when `None`, since the server's schema rejects `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+}
+
+/// A session's token counters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input: f64,
+    pub output: f64,
+    pub reasoning: f64,
+    pub cache: TokenCache,
+}
+
+/// A session's cached-token counters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TokenCache {
+    pub read: f64,
+    pub write: f64,
+}
+
+/// A session's timestamps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionTime {
+    pub created: f64,
+    pub updated: f64,
+    #[serde(default)]
+    pub busy: Option<f64>,
+    #[serde(default)]
+    pub idle: Option<f64>,
+    #[serde(default)]
+    pub viewed: Option<f64>,
+    #[serde(default)]
+    pub archived: Option<f64>,
+}
+
+/// The directory a session runs in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLocation {
+    pub directory: String,
+    #[serde(default, rename = "workspaceID")]
+    pub workspace_id: Option<String>,
+}
+
+/// How a session's last run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionOutcome {
+    Succeeded,
+    Failed,
+    Interrupted,
+}
+
+/// One page of `GET /api/session`'s 200 body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionsPage {
+    pub data: Vec<Session>,
+    pub cursor: SessionsCursor,
+}
+
+/// Where a sessions page sits in the ordered list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionsCursor {
+    #[serde(default)]
+    pub previous: Option<String>,
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
+/// 404 body of `DELETE /api/session/{sessionID}`: no session with that ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionNotFoundErrorEncoded {
+    /// Always `"SessionNotFoundError"`.
+    #[serde(rename = "_tag")]
+    pub tag: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub message: String,
+}
+
+/// 404 body of the worktree endpoints: no project with that ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectNotFoundErrorEncoded {
+    /// Always `"ProjectNotFoundError"`.
+    #[serde(rename = "_tag")]
+    pub tag: String,
+    #[serde(rename = "projectID")]
+    pub project_id: String,
+    pub message: String,
+}
+
+/// 400 body of the worktree endpoints: creating or removing the worktree failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeErrorEncoded {
+    /// Always `"WorktreeError"`.
+    #[serde(rename = "_tag")]
+    pub tag: String,
+    pub name: String,
+    pub data: WorktreeErrorData,
+}
+
+/// Details of a failed worktree operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeErrorData {
+    pub message: String,
+    /// `true` when the worktree has local changes and removal needs `force`.
+    #[serde(default, rename = "forceRequired")]
+    pub force_required: Option<bool>,
+}
+
+/// Body of `POST /api/session`. Every field is optional; the server fills defaults.
+#[derive(Debug, Clone, Default)]
+pub struct CreateSessionInput {
+    /// Passing an ID makes retries safe: an existing session with that ID is returned unchanged.
+    pub id: Option<String>,
+    /// Creates a child session at the parent's location and ignores `directory`.
+    pub parent_id: Option<String>,
+    pub title: Option<String>,
+    pub agent: Option<String>,
+    pub model: Option<ModelRef>,
+    /// Sent as `location.directory`; the server's working directory when `None`.
+    pub directory: Option<String>,
+    /// Opaque to the server; child sessions inherit the parent's metadata.
+    pub metadata: Option<serde_json::Value>,
+}
+
+/// Body of `POST /api/worktree`. The server derives the directory and branch when omitted.
+#[derive(Debug, Clone, Default)]
+pub struct CreateWorktreeInput {
+    pub project_id: String,
+    /// Directory or revision to branch from.
+    pub from: Option<String>,
+    pub branch: Option<String>,
+    pub directory: Option<String>,
+    pub name: Option<String>,
+}
+
+/// One value of `GET /api/session/active`'s 200 body. Sessions absent from the map are idle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionActive {
+    /// Always `"running"`.
+    #[serde(rename = "type")]
+    pub kind: String,
 }

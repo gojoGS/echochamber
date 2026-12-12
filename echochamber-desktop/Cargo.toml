@@ -1,0 +1,13 @@
+[package]
+name = "echochamber-desktop"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "bd412768013cbee72e92316ea562b5f1afda9510" }
+opencode-sdk = { path = "../opencode-sdk" }
+echo-sdk = { path = "../echo-sdk" }
+
+[lints.cargo]
+# The dependency lands before the first view; drop this once main.rs renders Rune.
+unused_dependencies = "allow"

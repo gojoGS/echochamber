@@ -1,0 +1,42 @@
+use opencode_sdk::{Error, OpencodeClient, Project, Session, SessionQuery};
+
+#[derive(Clone)]
+pub struct EchochamberClient {
+    oc_client: OpencodeClient,
+}
+
+impl EchochamberClient {
+    pub fn new(oc_client: OpencodeClient) -> Self {
+        Self { oc_client }
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<Project>, Error> {
+        self.oc_client.project_list()
+    }
+
+    pub fn list_running(&self) -> Result<Vec<Session>, Error> {
+        let active = self.oc_client.session_active()?;
+        let mut sessions = Vec::with_capacity(active.len());
+        for id in active.into_keys() {
+            match self.oc_client.session_get(&id) {
+                Ok(session) => sessions.push(session),
+                Err(Error::SessionNotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(sessions)
+    }
+
+    pub fn list_unread(&self) -> Result<Vec<Session>, Error> {
+        let sessions = self.oc_client.session_list_all(&SessionQuery::default())?;
+        Ok(sessions
+            .into_iter()
+            .filter(|sess| {
+                sess.time.idle.is_some_and(|t_idle| {
+                    sess.time.viewed.is_none()
+                        || sess.time.viewed.is_some_and(|t_viewed| t_viewed < t_idle)
+                })
+            })
+            .collect())
+    }
+}

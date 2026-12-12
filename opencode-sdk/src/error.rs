@@ -2,7 +2,10 @@
 
 use std::fmt;
 
-use crate::types::{InvalidRequestErrorEncoded, UnauthorizedErrorEncoded};
+use crate::types::{
+    InvalidRequestErrorEncoded, ProjectNotFoundErrorEncoded, SessionNotFoundErrorEncoded,
+    UnauthorizedErrorEncoded, WorktreeErrorEncoded,
+};
 
 #[derive(Debug)]
 pub enum Error {
@@ -14,7 +17,13 @@ pub enum Error {
     InvalidRequestError(InvalidRequestErrorEncoded),
     /// 401: the server wanted credentials.
     UnauthorizedError(UnauthorizedErrorEncoded),
-    /// A status this crate doesn't model (e.g. 404, 500).
+    /// 404 on a session operation: no session with that ID.
+    SessionNotFound(SessionNotFoundErrorEncoded),
+    /// 404 on a worktree operation: no project with that ID.
+    ProjectNotFound(ProjectNotFoundErrorEncoded),
+    /// 400 on a worktree operation: the worktree could not be created or removed.
+    Worktree(WorktreeErrorEncoded),
+    /// A status this crate doesn't model (e.g. 500).
     UnexpectedStatus { status: u16, body: String },
 }
 
@@ -25,6 +34,9 @@ impl fmt::Display for Error {
             Self::Decode(e) => write!(f, "could not decode response: {e}"),
             Self::InvalidRequestError(e) => write!(f, "invalid request: {}", e.message),
             Self::UnauthorizedError(e) => write!(f, "unauthorized: {}", e.message),
+            Self::SessionNotFound(e) => write!(f, "session not found: {}", e.message),
+            Self::ProjectNotFound(e) => write!(f, "project not found: {}", e.message),
+            Self::Worktree(e) => write!(f, "worktree error: {}", e.data.message),
             Self::UnexpectedStatus { status, body } => {
                 write!(f, "unexpected status {status}: {body}")
             }
@@ -39,6 +51,9 @@ impl std::error::Error for Error {
             Self::Decode(e) => Some(e),
             Self::InvalidRequestError(_)
             | Self::UnauthorizedError(_)
+            | Self::SessionNotFound(_)
+            | Self::ProjectNotFound(_)
+            | Self::Worktree(_)
             | Self::UnexpectedStatus { .. } => None,
         }
     }
