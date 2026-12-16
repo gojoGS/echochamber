@@ -9,8 +9,8 @@ use opencode_sdk::{
 };
 use rune::tok::{self, Theme, type_};
 use rune::{
-    AppSpec, Cx, El, GrowthSpec, ScrollSpec, TextEdit, Transition, Tx, Waker, col, el, row, text,
-    text_input,
+    AppSpec, Cx, El, GrowthSpec, ScrollSpec, Span, TextEdit, Transition, Tx, Waker, col, el, row,
+    text, text_input,
 };
 use rune_kit::syntax::{Highlighter, SyntaxTheme, lang_for_path};
 
@@ -518,13 +518,207 @@ enum MessagePart {
     Table(String),
 }
 
+fn list_marker_range(line: &str, line_start: usize) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let rest = &bytes[line_start..];
+    if rest.is_empty() {
+        return None;
+    }
+    let next_is_space = |after: usize| {
+        bytes
+            .get(line_start + after)
+            .is_none_or(|byte| *byte == b' ' || *byte == b'\t')
+    };
+    if matches!(rest[0], b'-' | b'*' | b'+') && next_is_space(1) {
+        return Some((line_start, line_start + 1));
+    }
+    let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    if digits > 0
+        && matches!(rest.get(digits), Some(b'.' | b')'))
+        && next_is_space(digits + 1)
+    {
+        return Some((line_start, line_start + digits + 1));
+    }
+    None
+}
+
+fn skip_code_span(line: &str, start: usize, end: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let ticks = bytes[start..end].iter().take_while(|byte| **byte == b'`').count();
+    let mut index = start + ticks;
+    while index < end {
+        if bytes[index] == b'`' {
+            let run = bytes[index..end].iter().take_while(|byte| **byte == b'`').count();
+            if run == ticks {
+                return Some(index + run);
+            }
+            index += run;
+        } else {
+            index += line[index..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    Some(start + ticks)
+}
+
+fn find_emphasis_close(
+    line: &str,
+    start: usize,
+    end: usize,
+    marker: u8,
+    open_len: usize,
+) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut index = start;
+    while index < end {
+        let byte = bytes[index];
+        if byte == b'\\' {
+            index += 1;
+            if index < end {
+                index += line[index..].chars().next().map_or(1, char::len_utf8);
+            }
+            continue;
+        }
+        if byte == b'`' {
+            let next = skip_code_span(line, index, end)?;
+            index = next;
+            continue;
+        }
+        if byte == marker {
+            let run = bytes[index..end].iter().take_while(|b| **b == marker).count();
+            let closing = if open_len == 1 {
+                run == 1
+            } else {
+                run >= open_len
+            };
+            if closing {
+                let preceded_by_space = index == start
+                    || line[..index]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_whitespace);
+                let after_word = marker == b'_'
+                    && line[index + run..end]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_alphanumeric);
+                if !preceded_by_space && !after_word {
+                    return Some(index);
+                }
+            }
+            index += run;
+            continue;
+        }
+        index += line[index..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+fn scan_inline_emphasis(
+    line: &str,
+    line_offset: usize,
+    mut index: usize,
+    end: usize,
+    spans: &mut Vec<Span>,
+) {
+    let bytes = line.as_bytes();
+    while index < end {
+        let byte = bytes[index];
+        if byte == b'\\' {
+            index += 1;
+            if index < end {
+                index += line[index..].chars().next().map_or(1, char::len_utf8);
+            }
+            continue;
+        }
+        if byte == b'`' {
+            index = skip_code_span(line, index, end).unwrap_or(end);
+            continue;
+        }
+        if byte == b'*' || byte == b'_' {
+            let run = bytes[index..end].iter().take_while(|b| **b == byte).count();
+            let open_len = if run >= 3 { 3 } else { run };
+            let after_open = index + open_len;
+            let preceded_by_word = index > 0
+                && line[..index].chars().next_back().is_some_and(char::is_alphanumeric);
+            let starts_with_space = after_open >= end
+                || line[after_open..end]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace);
+            if starts_with_space || (byte == b'_' && preceded_by_word) {
+                index += run;
+                continue;
+            }
+            if let Some(close) = find_emphasis_close(line, after_open, end, byte, open_len) {
+                let mut span = Span::new(
+                    line_offset + index,
+                    line_offset + close + open_len,
+                );
+                match open_len {
+                    1 => span.italic = true,
+                    2 => span.weight = Some(700.0),
+                    _ => {
+                        span.weight = Some(700.0);
+                        span.italic = true;
+                    }
+                }
+                spans.push(span);
+                scan_inline_emphasis(line, line_offset, after_open, close, spans);
+                index = close + open_len;
+                continue;
+            }
+            index += run;
+            continue;
+        }
+        index += line[index..].chars().next().map_or(1, char::len_utf8);
+    }
+}
+
+fn extra_markdown_spans(body: &str, accent: rune::Color) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    let mut offset = 0usize;
+    for line in body.split('\n') {
+        let line_offset = offset;
+        offset += line.len() + 1;
+        if let Some((marker, count)) = fence {
+            let trimmed = line.trim_start();
+            if trimmed.chars().take_while(|ch| *ch == marker).count() >= count {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(start) = fence_start(line) {
+            fence = Some(start);
+            continue;
+        }
+        let indent = line
+            .bytes()
+            .take_while(|byte| *byte == b' ' || *byte == b'\t')
+            .count();
+        let mut scan_start = indent;
+        if let Some((start, end)) = list_marker_range(line, indent) {
+            let mut span = Span::new(line_offset + start, line_offset + end);
+            span.color = Some(accent);
+            span.weight = Some(600.0);
+            spans.push(span);
+            scan_start = end;
+        }
+        scan_inline_emphasis(line, line_offset, scan_start, line.len(), &mut spans);
+    }
+    spans
+}
+
 fn highlighted_text(key: String, body: &str, mono: bool, t: Theme, width: f32) -> El {
-    let spans = Highlighter::builtin().shared_spans(
+    let base = Highlighter::builtin().shared_spans(
         Some("markdown"),
         body,
         &SyntaxTheme::neutral(true),
         0,
     );
+    let mut spans = base.to_vec();
+    spans.extend(extra_markdown_spans(body, tok::accent(0, true)));
+    let spans: Rc<[Span]> = rune::text::flatten_spans(&spans).into();
     let font = if mono {
         type_::BODY.mono().lh(17.0)
     } else {
