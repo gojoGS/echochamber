@@ -13,7 +13,6 @@ use rune::{
     text_input,
 };
 use rune_kit::syntax::{Highlighter, SyntaxTheme, lang_for_path};
-use rune_kit::{Markdown, MarkdownStyle};
 
 const HOST: &str = "127.0.0.1";
 const PORT: u16 = 4096;
@@ -507,29 +506,20 @@ fn note(label: &str, t: Theme) -> El {
     )
 }
 
-fn markdown_style(t: Theme, width: f32) -> MarkdownStyle {
-    MarkdownStyle::neutral(true)
-        .text(t.text)
-        .muted(t.text_secondary)
-        .link(tok::accent(0, true))
-        .rule(t.separator)
-        .inline_code_bg(t.bg)
-        .code_block(t.bg, t.card_border)
-        .quote_rule(t.card_border)
-        .body_font(type_::BODY.lh(18.0))
-        .code_block_font(type_::BODY.mono().lh(17.0))
-        .syntax_theme(SyntaxTheme::neutral(true))
-        .paragraph_margin(0.0, 8.0)
-        .text_width(width.max(80.0))
-}
-
-fn markdown(key: String, body: &str, t: Theme, width: f32) -> El {
-    let style = markdown_style(t, width);
-    Markdown::new(body)
+fn highlighted(key: String, body: &str, t: Theme, width: f32) -> El {
+    let spans = Highlighter::builtin().shared_spans(
+        Some("markdown"),
+        body,
+        &SyntaxTheme::neutral(true),
+        0,
+    );
+    text(body.to_owned())
         .key(key)
+        .font(type_::BODY.lh(18.0))
+        .color(t.text)
         .selectable(true)
-        .wrap_anywhere(true)
-        .render(&style)
+        .wrap_anywhere()
+        .spans_shared(spans)
         .w_full()
         .min_w(0.0)
         .max_w(width.max(80.0))
@@ -544,7 +534,7 @@ fn bubble(key: String, author: &str, body: &str, t: Theme, width: f32) -> El {
         .radius(8.0)
         .fill(t.card)
         .child(text(author).font(type_::LABEL).color(t.text_secondary))
-        .child(markdown(key, body, t, width))
+        .child(highlighted(key, body, t, width))
 }
 
 fn fence(lang: &str, body: &str) -> String {
@@ -877,7 +867,7 @@ fn drawer(
                     .padding(12.0)
                     .radius(6.0)
                     .fill(t.card)
-                    .child(markdown(format!("md-{key}"), &body, t, body_width)),
+                    .child(highlighted(format!("md-{key}"), &body, t, body_width)),
             );
         }
     }
