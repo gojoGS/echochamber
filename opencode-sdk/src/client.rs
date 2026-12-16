@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
 use crate::types::{
-    CreateSessionInput, CreateWorktreeInput, InfoResponse, InvalidRequestErrorEncoded, ModelRef,
-    Project, ProjectNotFoundErrorEncoded, Session, SessionActive, SessionMessage,
-    SessionNotFoundErrorEncoded, SessionsPage, UnauthorizedErrorEncoded, Worktree,
-    WorktreeErrorEncoded,
+    CreateSessionInput, CreateWorktreeInput, InfoResponse, InvalidRequestErrorEncoded, MessageKind,
+    MessageOrder, ModelRef, Project, ProjectNotFoundErrorEncoded, Session, SessionActive,
+    SessionMessage, SessionMessagesPage, SessionNotFoundErrorEncoded, SessionsPage,
+    UnauthorizedErrorEncoded, Worktree, WorktreeErrorEncoded,
 };
 
 /// Filters for `GET /api/session`.
@@ -60,6 +60,19 @@ impl SessionQuery {
             params.push(("cursor", cursor.clone()));
         }
     }
+}
+
+/// Filters for `GET /api/session/{sessionID}/message`.
+#[derive(Debug, Clone, Default)]
+pub struct MessageQuery {
+    /// Maximum number of messages in the page.
+    pub limit: Option<u32>,
+    /// Message order for the first page. Do not combine with `cursor`.
+    pub order: Option<MessageOrder>,
+    /// Opaque cursor from a previous page's `cursor.next` or `cursor.previous`.
+    pub cursor: Option<String>,
+    /// Only messages of this type. Pass the same type when following cursors.
+    pub kind: Option<MessageKind>,
 }
 
 /// A client for one OpenCode server.
@@ -381,21 +394,29 @@ impl OpencodeClient {
         }
     }
 
-    /// `GET /api/session/{sessionID}/message` (`session.message.list`): the newest 100 messages,
-    /// returned oldest first so they can be appended to a transcript.
-    pub fn session_messages(&self, session_id: &str) -> Result<Vec<SessionMessage>, Error> {
-        #[derive(Deserialize)]
-        struct Messages {
-            data: Vec<SessionMessage>,
-        }
-
-        let url = format!(
-            "{}/api/session/{session_id}/message?order=desc&limit=100",
-            self.base
-        );
-        let mut request = self.agent.get(url);
+    /// One page of `GET /api/session/{sessionID}/message` (`session.message.list`).
+    pub fn session_messages_page(
+        &self,
+        session_id: &str,
+        query: &MessageQuery,
+    ) -> Result<SessionMessagesPage, Error> {
+        let mut request = self
+            .agent
+            .get(format!("{}/api/session/{session_id}/message", self.base));
         if let Some(auth) = &self.auth {
             request = request.header("authorization", auth);
+        }
+        if let Some(limit) = query.limit {
+            request = request.query("limit", limit.to_string());
+        }
+        if let Some(order) = query.order {
+            request = request.query("order", order.as_query());
+        }
+        if let Some(cursor) = &query.cursor {
+            request = request.query("cursor", cursor);
+        }
+        if let Some(kind) = query.kind.and_then(MessageKind::as_query) {
+            request = request.query("type", kind);
         }
         let mut response = request.call().map_err(Error::Transport)?;
         let status = response.status().as_u16();
@@ -404,12 +425,7 @@ impl OpencodeClient {
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
-            200 => serde_json::from_str::<Messages>(&body)
-                .map(|mut messages| {
-                    messages.data.reverse();
-                    messages.data
-                })
-                .map_err(Error::Decode),
+            200 => serde_json::from_str::<SessionMessagesPage>(&body).map_err(Error::Decode),
             400 => Err(Error::InvalidRequestError(
                 serde_json::from_str::<InvalidRequestErrorEncoded>(&body).map_err(Error::Decode)?,
             )),
@@ -422,6 +438,36 @@ impl OpencodeClient {
             )),
             status => Err(Error::UnexpectedStatus { status, body }),
         }
+    }
+
+    /// `GET /api/session/{sessionID}/message` (`session.message.list`): all messages, paged
+    /// backwards from the newest, returned oldest first so they can be appended to a transcript.
+    pub fn session_messages(&self, session_id: &str) -> Result<Vec<SessionMessage>, Error> {
+        let mut messages = Vec::new();
+        let mut page = self.session_messages_page(
+            session_id,
+            &MessageQuery {
+                limit: Some(100),
+                order: Some(MessageOrder::Desc),
+                ..Default::default()
+            },
+        )?;
+        loop {
+            messages.extend(page.data);
+            let Some(next) = page.cursor.next.filter(|next| !next.is_empty()) else {
+                break;
+            };
+            page = self.session_messages_page(
+                session_id,
+                &MessageQuery {
+                    limit: Some(100),
+                    cursor: Some(next),
+                    ..Default::default()
+                },
+            )?;
+        }
+        messages.reverse();
+        Ok(messages)
     }
 
     /// `POST /api/session/{sessionID}/prompt` (`session.prompt`): queues a user message and

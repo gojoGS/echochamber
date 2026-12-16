@@ -1,8 +1,14 @@
 use opencode_sdk::{OpencodeClient, SessionQuery};
 
+fn service_password() -> String {
+    std::env::var("OPENCODE_SERVER_PASSWORD")
+        .ok()
+        .or_else(opencode_sdk::local_service_password)
+        .expect("OPENCODE_SERVER_PASSWORD is not set and opencode/service.json has no password")
+}
+
 fn foo() {
-    let password = std::env::var("OPENCODE_SERVER_PASSWORD")
-        .expect("OPENCODE_SERVER_PASSWORD must be set");
+    let password = service_password();
     let client = OpencodeClient::new_with_password("127.0.0.1", 4096, &password);
 
     let info = client.server_info();
@@ -71,8 +77,7 @@ fn count_active(client: &mut OpencodeClient) {
 }
 
 fn main() {
-    let password = std::env::var("OPENCODE_SERVER_PASSWORD")
-        .expect("OPENCODE_SERVER_PASSWORD must be set");
+    let password = service_password();
     let mut client = OpencodeClient::new_with_password("127.0.0.1", 4096, &password);
     count_unviewed(&mut client);
     count_active(&mut client);

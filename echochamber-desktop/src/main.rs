@@ -7,7 +7,9 @@ use opencode_sdk::{
     ContentKind, MessageContent, MessageKind, OpencodeClient, Project, Session, SessionMessage,
 };
 use rune::tok::{self, Theme, type_};
-use rune::{AppSpec, Cx, El, ScrollSpec, TextEdit, Tx, Waker, col, el, row, text, text_input};
+use rune::{AppSpec, Cx, El, ScrollSpec, TextEdit, Transition, Tx, Waker, col, el, row, text, text_input};
+use rune_kit::syntax::{Highlighter, SyntaxTheme, lang_for_path};
+use rune_kit::{Markdown, MarkdownStyle};
 
 const HOST: &str = "127.0.0.1";
 const PORT: u16 = 4096;
@@ -19,9 +21,16 @@ const REFRESH_SECS: f64 = 2.0;
 enum Request {
     Running,
     Projects,
+    ProjectSessions(String),
     Session(String),
     Messages(String),
     Prompt { session: String, text: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ProjectSession {
+    session: Session,
+    latest_user: Option<f64>,
 }
 
 struct Cmd {
@@ -32,6 +41,10 @@ struct Cmd {
 enum Payload {
     Running(Vec<Session>),
     Projects(Vec<Project>),
+    ProjectSessions {
+        project_id: String,
+        sessions: Vec<ProjectSession>,
+    },
     Session(Box<Session>),
     Messages {
         session_id: String,
@@ -61,6 +74,8 @@ struct State {
     pending: HashMap<u64, Request>,
     running: Vec<Session>,
     projects: Vec<Project>,
+    expanded_projects: HashSet<String>,
+    project_sessions: HashMap<String, Vec<ProjectSession>>,
     open_session: Option<String>,
     session: Option<Session>,
     messages: Vec<SessionMessage>,
@@ -86,6 +101,8 @@ impl State {
             pending: HashMap::new(),
             running: Vec::new(),
             projects: Vec::new(),
+            expanded_projects: HashSet::new(),
+            project_sessions: HashMap::new(),
             open_session: None,
             session: None,
             messages: Vec::new(),
@@ -124,6 +141,32 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
             .list_projects()
             .map(Payload::Projects)
             .map_err(|error| error.to_string()),
+        Request::ProjectSessions(project_id) => {
+            let sessions = client
+                .list_project_sessions(project_id)
+                .map_err(|error| error.to_string())?;
+            let mut items = Vec::with_capacity(sessions.len());
+            for session in sessions {
+                let latest_user = client
+                    .latest_user_message_time(&session.id)
+                    .ok()
+                    .flatten();
+                items.push(ProjectSession {
+                    session,
+                    latest_user,
+                });
+            }
+            items.sort_by(|a, b| {
+                b.latest_user
+                    .unwrap_or(f64::NEG_INFINITY)
+                    .total_cmp(&a.latest_user.unwrap_or(f64::NEG_INFINITY))
+                    .then_with(|| b.session.time.updated.total_cmp(&a.session.time.updated))
+            });
+            Ok(Payload::ProjectSessions {
+                project_id: project_id.clone(),
+                sessions: items,
+            })
+        }
         Request::Session(session_id) => client
             .get_session(session_id)
             .map(|session| Payload::Session(Box::new(session)))
@@ -200,6 +243,18 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Ok(Payload::Projects(projects)) => {
                 set_if_changed(&mut s.projects, projects, &mut changed)
             }
+            Ok(Payload::ProjectSessions {
+                project_id,
+                sessions,
+            }) => {
+                if s.expanded_projects.contains(&project_id) {
+                    let entry = s.project_sessions.entry(project_id).or_default();
+                    if *entry != sessions {
+                        *entry = sessions;
+                        changed = true;
+                    }
+                }
+            }
             Ok(Payload::Session(session)) => {
                 if s.open_session.as_deref() == Some(session.id.as_str()) {
                     set_if_changed(&mut s.session, Some(*session), &mut changed);
@@ -215,7 +270,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             Ok(Payload::Prompted) => {
                 if let Request::Prompt { session, .. } = &cmd.request {
-                    s.request(Request::Messages(session.clone()));
+                    s.enqueue(Request::Messages(session.clone()));
+                }
+                for project_id in s.expanded_projects.iter().cloned().collect::<Vec<_>>() {
+                    s.request(Request::ProjectSessions(project_id));
                 }
             }
             Err(error) => {
@@ -237,6 +295,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.last_refresh = now;
         s.request(Request::Running);
         s.request(Request::Projects);
+        for project_id in s.expanded_projects.iter().cloned().collect::<Vec<_>>() {
+            s.request(Request::ProjectSessions(project_id));
+        }
         if let Some(session_id) = s.open_session.clone() {
             s.request(Request::Session(session_id.clone()));
             s.request(Request::Messages(session_id));
@@ -253,6 +314,15 @@ fn open_session(s: &mut State, session_id: String) {
     s.messages.clear();
     s.request(Request::Session(session_id.clone()));
     s.request(Request::Messages(session_id));
+}
+
+fn toggle_project(s: &mut State, project_id: String) {
+    if s.expanded_projects.remove(&project_id) {
+        s.project_sessions.remove(&project_id);
+    } else {
+        s.expanded_projects.insert(project_id.clone());
+        s.request(Request::ProjectSessions(project_id));
+    }
 }
 
 fn send_prompt(s: &mut State) {
@@ -313,13 +383,13 @@ fn running_sessions(running: &[Session], t: Theme) -> El {
     root
 }
 
-fn projects_list(projects: &[Project], t: Theme) -> El {
+fn projects_list(s: &State, t: Theme) -> El {
     let mut root = col();
     root = root.child(heading("Projects", t));
-    if projects.is_empty() {
+    if s.projects.is_empty() {
         root = root.child(note("No projects", t));
     }
-    for project in projects {
+    for project in &s.projects {
         let label = project
             .name
             .clone()
@@ -329,7 +399,70 @@ fn projects_list(projects: &[Project], t: Theme) -> El {
                     .map(|name| name.to_string_lossy().into_owned())
             })
             .unwrap_or_else(|| project.canonical.clone());
-        root = root.child(item(format!("project-{}", project.id), label, t));
+        let id = project.id.clone();
+        let open = s.expanded_projects.contains(&id);
+        let toggle_id = id.clone();
+        root = root.child(
+            row()
+                .key(format!("project-{}", project.id))
+                .h(32.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .child(
+                    text(if open { "▾" } else { "▸" })
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    text(label)
+                        .font(type_::BODY)
+                        .color(t.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_lines(1),
+                )
+                .on_press(move |s: &mut State| toggle_project(s, toggle_id.clone())),
+        );
+        if !open {
+            continue;
+        }
+        match s.project_sessions.get(&id) {
+            None => root = root.child(note("Loading…", t)),
+            Some(items) if items.is_empty() => root = root.child(note("No sessions", t)),
+            Some(items) => {
+                let mut nested = col().w_full().min_w(0.0).gap(2.0).padding(4.0);
+                for ps in items {
+                    let session_id = ps.session.id.clone();
+                    let session_label = ps
+                        .session
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| ps.session.id.clone());
+                    nested = nested.child(
+                        row()
+                            .key(format!("project-session-{}-{}", id, ps.session.id))
+                            .h(30.0)
+                            .px(8.0)
+                            .gap(6.0)
+                            .center_y()
+                            .radius(6.0)
+                            .child(el().w(10.0).h(1.0))
+                            .child(
+                                text(session_label)
+                                    .font(type_::BODY)
+                                    .color(t.text)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .max_lines(1),
+                            )
+                            .on_press(move |s: &mut State| open_session(s, session_id.clone())),
+                    );
+                }
+                root = root.child(nested);
+            }
+        }
     }
     root
 }
@@ -343,7 +476,35 @@ fn note(label: &str, t: Theme) -> El {
     )
 }
 
-fn bubble(author: &str, body: &str, t: Theme, width: f32) -> El {
+fn markdown_style(t: Theme, width: f32) -> MarkdownStyle {
+    MarkdownStyle::neutral(true)
+        .text(t.text)
+        .muted(t.text_secondary)
+        .link(tok::accent(0, true))
+        .rule(t.separator)
+        .inline_code_bg(t.bg)
+        .code_block(t.bg, t.card_border)
+        .quote_rule(t.card_border)
+        .body_font(type_::BODY.lh(18.0))
+        .code_block_font(type_::BODY.mono().lh(17.0))
+        .syntax_theme(SyntaxTheme::neutral(true))
+        .paragraph_margin(0.0, 8.0)
+        .text_width(width.max(80.0))
+}
+
+fn markdown(key: String, body: &str, t: Theme, width: f32) -> El {
+    let style = markdown_style(t, width);
+    Markdown::new(body)
+        .key(key)
+        .selectable(true)
+        .wrap_anywhere(true)
+        .render(&style)
+        .w_full()
+        .min_w(0.0)
+        .max_w(width.max(80.0))
+}
+
+fn bubble(key: String, author: &str, body: &str, t: Theme, width: f32) -> El {
     col()
         .w_full()
         .min_w(0.0)
@@ -352,46 +513,293 @@ fn bubble(author: &str, body: &str, t: Theme, width: f32) -> El {
         .radius(8.0)
         .fill(t.card)
         .child(text(author).font(type_::LABEL).color(t.text_secondary))
-        .child(
-            text(body.to_owned())
-                .font(type_::BODY)
-                .color(t.text)
-                .wrap()
-                .w_full()
-                .max_w(width)
-                .min_w(0.0),
-        )
+        .child(markdown(key, body, t, width))
 }
 
-fn tool_detail(part: &MessageContent) -> String {
+fn fence(lang: &str, body: &str) -> String {
+    let mut ticks = 3usize;
+    let mut run = 0usize;
+    for ch in body.chars() {
+        if ch == '`' {
+            run += 1;
+            ticks = ticks.max(run + 1);
+        } else {
+            run = 0;
+        }
+    }
+    let marker = "`".repeat(ticks);
+    format!("{marker}{lang}\n{body}\n{marker}\n")
+}
+
+fn json_fence(value: &serde_json::Value) -> String {
+    let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    fence("json", &pretty)
+}
+
+fn tool_output(state: &serde_json::Value) -> Option<String> {
+    let mut text = String::new();
+    if let Some(items) = state.get("content").and_then(|content| content.as_array()) {
+        for item in items {
+            if let Some(chunk) = item.get("text").and_then(|text| text.as_str()) {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(chunk);
+            }
+        }
+    }
+    if text.is_empty()
+        && let Some(output) = state.get("output").and_then(|output| output.as_str())
+    {
+        text.push_str(output);
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+fn tool_status(state: &serde_json::Value) -> &str {
+    state.get("status").and_then(|status| status.as_str()).unwrap_or("")
+}
+
+fn tool_input(state: &serde_json::Value) -> Option<&serde_json::Value> {
+    state.get("input")
+}
+
+fn input_str<'a>(input: Option<&'a serde_json::Value>, key: &str) -> Option<&'a str> {
+    input?.get(key)?.as_str()
+}
+
+fn push_section(out: &mut String, section: &str) {
+    if section.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(section);
+}
+
+fn tool_markdown(part: &MessageContent) -> String {
+    let name = part
+        .extra
+        .get("name")
+        .and_then(|name| name.as_str())
+        .unwrap_or("tool");
     let Some(state) = part.extra.get("state") else {
         return String::new();
     };
-    let mut detail = String::new();
-    if let Some(input) = state.get("input") {
-        detail.push_str(&input.to_string());
-    }
-    if let Some(items) = state.get("content").and_then(|content| content.as_array()) {
-        for text in items
-            .iter()
-            .filter_map(|item| item.get("text").and_then(|text| text.as_str()))
-        {
-            if !detail.is_empty() {
-                detail.push_str("\n\n");
+    let status = tool_status(state);
+    let input = tool_input(state);
+    let meta = state.get("metadata");
+    let mut out = String::new();
+
+    match name {
+        "shell" | "bash" => {
+            let command = input_str(input, "command").or_else(|| input_str(input, "cmd"));
+            if let Some(command) = command {
+                push_section(&mut out, &format!("**Command**\n\n{}", fence("bash", command)));
+            } else if let Some(input) = input {
+                push_section(&mut out, &format!("**Input**\n\n{}", json_fence(input)));
             }
-            detail.push_str(text);
+            if let Some(timeout) = input.and_then(|i| i.get("timeout")).and_then(|v| v.as_u64()) {
+                push_section(&mut out, &format!("_Timeout: {timeout} ms_"));
+            }
+            if status == "running" {
+                push_section(&mut out, "_Running…_");
+            }
+            if let Some(exit) = meta
+                .and_then(|m| m.get("exit"))
+                .and_then(|exit| exit.as_i64())
+                && exit != 0
+            {
+                push_section(&mut out, &format!("**Exit code:** `{exit}`"));
+            }
+            if meta
+                .and_then(|m| m.get("truncated"))
+                .and_then(|truncated| truncated.as_bool())
+                == Some(true)
+            {
+                push_section(&mut out, "**Output truncated**");
+            }
+            match tool_output(state) {
+                Some(output) => push_section(&mut out, &fence("text", &output)),
+                None if status == "completed" => push_section(&mut out, "_No output._"),
+                None => {}
+            }
+        }
+        "edit" | "write" | "patch" | "apply_patch" => {
+            let path = input_str(input, "path")
+                .or_else(|| input_str(input, "filePath"))
+                .or_else(|| input_str(input, "file"));
+            if let Some(path) = path {
+                push_section(&mut out, &format!("**`{path}`**"));
+            }
+            let mut patched = false;
+            if let Some(files) = meta
+                .and_then(|m| m.get("files"))
+                .and_then(|files| files.as_array())
+            {
+                for file in files {
+                    if let Some(patch) = file.get("patch").and_then(|patch| patch.as_str()) {
+                        push_section(&mut out, &fence("diff", patch));
+                        patched = true;
+                    }
+                }
+            }
+            if !patched
+                && let (Some(old), Some(new)) = (
+                    input_str(input, "oldString").or_else(|| input_str(input, "old_string")),
+                    input_str(input, "newString").or_else(|| input_str(input, "new_string")),
+                )
+            {
+                let mut diff = String::new();
+                for line in old.lines() {
+                    diff.push('-');
+                    diff.push_str(line);
+                    diff.push('\n');
+                }
+                for line in new.lines() {
+                    diff.push('+');
+                    diff.push_str(line);
+                    diff.push('\n');
+                }
+                push_section(&mut out, &fence("diff", diff.trim_end()));
+                patched = true;
+            }
+            if name == "write"
+                && let Some(content) = input_str(input, "content")
+            {
+                let lang = path.and_then(lang_for_path).unwrap_or("text");
+                push_section(&mut out, &fence(lang, content));
+            }
+            if status == "running" {
+                push_section(&mut out, "_Running…_");
+            }
+            if !patched
+                && let Some(output) = tool_output(state)
+            {
+                push_section(&mut out, &fence("text", &output));
+            }
+        }
+        "read" => {
+            if let Some(path) = input_str(input, "path").or_else(|| input_str(input, "filePath")) {
+                push_section(&mut out, &format!("**`{path}`**"));
+            }
+            if let Some(output) = tool_output(state) {
+                push_section(&mut out, &fence("text", &output));
+            }
+        }
+        "grep" | "glob" | "list" | "ls" => {
+            let mut query = Vec::new();
+            if let Some(input) = input.and_then(|input| input.as_object()) {
+                for (key, value) in input {
+                    let value = value
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| value.to_string());
+                    query.push(format!("- **{key}:** `{value}`"));
+                }
+            }
+            if !query.is_empty() {
+                push_section(&mut out, &query.join("\n"));
+            }
+            if status == "running" {
+                push_section(&mut out, "_Running…_");
+            }
+            if let Some(output) = tool_output(state) {
+                push_section(&mut out, &fence("text", &output));
+            }
+        }
+        _ => {
+            if let Some(input) = input {
+                push_section(&mut out, &format!("**Input**\n\n{}", json_fence(input)));
+            }
+            if status == "running" {
+                push_section(&mut out, "_Running…_");
+            }
+            if let Some(output) = tool_output(state) {
+                push_section(&mut out, &fence("text", &output));
+            }
+            if let Some(metadata) = meta.and_then(|meta| meta.as_object()) {
+                let mut rest = serde_json::Map::new();
+                for (key, value) in metadata {
+                    if matches!(
+                        key.as_str(),
+                        "status" | "exit" | "truncated" | "files" | "matches" | "shellID"
+                    ) {
+                        continue;
+                    }
+                    rest.insert(key.clone(), value.clone());
+                }
+                if !rest.is_empty() {
+                    push_section(
+                        &mut out,
+                        &format!("**Metadata**\n\n{}", json_fence(&serde_json::Value::Object(rest))),
+                    );
+                }
+            }
         }
     }
-    if detail.is_empty() {
-        state.to_string()
-    } else {
-        detail
+
+    if let Some(error) = state.get("error").and_then(|error| error.as_str())
+        && !error.is_empty()
+    {
+        push_section(&mut out, &format!("**Error**\n\n{}", fence("text", error)));
+    }
+    if out.is_empty() && !matches!(status, "" | "completed") {
+        push_section(&mut out, &format!("_{status}_"));
+    }
+    if out.is_empty() {
+        out = json_fence(state);
+    }
+    out
+}
+
+fn tool_label(part: &MessageContent) -> String {
+    let name = part
+        .extra
+        .get("name")
+        .and_then(|name| name.as_str())
+        .unwrap_or("tool");
+    let input = part.extra.get("state").and_then(tool_input);
+    match name {
+        "shell" | "bash" => {
+            let command = input_str(input, "command")
+                .or_else(|| input_str(input, "cmd"))
+                .and_then(|command| command.lines().next())
+                .map(str::trim)
+                .unwrap_or("");
+            if command.is_empty() {
+                "shell".to_owned()
+            } else {
+                let summary: String = command.chars().take(64).collect();
+                format!("shell · {summary}")
+            }
+        }
+        "edit" | "write" | "read" | "patch" | "apply_patch" => {
+            let path = input_str(input, "path")
+                .or_else(|| input_str(input, "filePath"))
+                .or_else(|| input_str(input, "file"))
+                .unwrap_or("");
+            let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            if file.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{name} · {file}")
+            }
+        }
+        _ => format!("tool: {name}"),
     }
 }
 
-fn drawer(key: String, label: String, body: String, open: bool, t: Theme, width: f32) -> El {
-    let toggle = key.clone();
-    let header = row()
+fn toggle_drawer(s: &mut State, key: String) {
+    if !s.open_blocks.remove(&key) {
+        s.open_blocks.insert(key);
+    }
+}
+
+fn drawer_header(key: &str, label: String, open: bool, t: Theme) -> El {
+    let toggle = key.to_owned();
+    row()
         .key(format!("drawer-{key}"))
         .w_full()
         .min_w(0.0)
@@ -413,94 +821,209 @@ fn drawer(key: String, label: String, body: String, open: bool, t: Theme, width:
                 .min_w(0.0)
                 .max_lines(1),
         )
-        .on_press(move |s: &mut State| {
-            if !s.open_blocks.remove(&toggle) {
-                s.open_blocks.insert(toggle.clone());
-            }
-        });
+        .on_press(move |s: &mut State| toggle_drawer(s, toggle.clone()))
+}
+
+/// A collapsed step. Its markdown body is built only while open so large groups stay cheap.
+fn drawer(
+    key: String,
+    label: String,
+    open: bool,
+    t: Theme,
+    width: f32,
+    body: impl FnOnce() -> String,
+) -> El {
+    let header = drawer_header(&key, label, open, t);
     let mut block = col().w_full().min_w(0.0).gap(4.0).child(header);
     if open {
-        block = block.child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .padding(12.0)
-                .radius(6.0)
-                .fill(t.card)
-                .child(
-                    text(body)
-                        .font(type_::LABEL)
-                        .color(t.text_secondary)
-                        .wrap()
-                        .max_w((width - 24.0).max(80.0)),
-                ),
-        );
+        let body = body();
+        if !body.trim().is_empty() {
+            let body_width = (width - 24.0).max(80.0);
+            block = block.child(
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(12.0)
+                    .radius(6.0)
+                    .fill(t.card)
+                    .child(markdown(format!("md-{key}"), &body, t, body_width)),
+            );
+        }
     }
     block
 }
 
-fn message_rows(
-    message: &SessionMessage,
+fn group_label(parts: &[&MessageContent]) -> String {
+    let mut details = Vec::new();
+    let mut thinking = 0usize;
+    let mut tools: Vec<(String, usize)> = Vec::new();
+    for part in parts {
+        match part.kind {
+            ContentKind::Reasoning => thinking += 1,
+            ContentKind::Tool => {
+                let name = part
+                    .extra
+                    .get("name")
+                    .and_then(|name| name.as_str())
+                    .unwrap_or("tool");
+                if let Some((_, count)) = tools.iter_mut().find(|(tool, _)| tool == name) {
+                    *count += 1;
+                } else {
+                    tools.push((name.to_owned(), 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    tools.sort_by(|a, b| a.0.cmp(&b.0));
+    if thinking > 0 {
+        details.push(if thinking == 1 {
+            "thinking".to_owned()
+        } else {
+            format!("thinking ×{thinking}")
+        });
+    }
+    for (name, count) in tools {
+        details.push(if count == 1 {
+            name
+        } else {
+            format!("{name} ×{count}")
+        });
+    }
+    let count = parts
+        .iter()
+        .filter(|part| matches!(part.kind, ContentKind::Reasoning | ContentKind::Tool))
+        .count();
+    if count > 1 {
+        format!("{count} steps · {}", details.join(" · "))
+    } else {
+        details.join(" · ")
+    }
+}
+
+fn flush_group(
+    rows: &mut Vec<El>,
+    pending: &mut Vec<&MessageContent>,
+    key: &mut Option<String>,
+    open_blocks: &HashSet<String>,
+    t: Theme,
+    width: f32,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let key = key.take().unwrap_or_default();
+    let open = open_blocks.contains(&key);
+    let header = drawer_header(&key, group_label(pending), open, t);
+    let mut block = col().w_full().min_w(0.0).gap(4.0).child(header);
+    if open {
+        let step_width = (width - 16.0).max(100.0);
+        let mut steps = col().w_full().min_w(0.0).gap(4.0).padding(8.0);
+        for (index, part) in pending.iter().enumerate() {
+            let step_key = format!("{key}/step-{index}");
+            let step_open = open_blocks.contains(&step_key);
+            match part.kind {
+                ContentKind::Reasoning => {
+                    let body = part.text.clone();
+                    steps = steps.child(drawer(
+                        step_key,
+                        "Thinking".to_owned(),
+                        step_open,
+                        t,
+                        step_width,
+                        move || body.unwrap_or_default(),
+                    ));
+                }
+                ContentKind::Tool => {
+                    let label = tool_label(part);
+                    steps = steps.child(drawer(
+                        step_key,
+                        label,
+                        step_open,
+                        t,
+                        step_width,
+                        || tool_markdown(*part),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        block = block.child(steps);
+    }
+    rows.push(block);
+    pending.clear();
+}
+
+fn conversation_rows(
+    messages: &[SessionMessage],
     open_blocks: &HashSet<String>,
     t: Theme,
     width: f32,
 ) -> Vec<El> {
     let mut rows = Vec::new();
-    match message.kind {
-        MessageKind::User => {
-            if let Some(body) = &message.text {
-                rows.push(bubble("You", body, t, width));
-            }
-        }
-        MessageKind::Assistant => {
-            for (index, part) in message.content.iter().enumerate() {
-                match part.kind {
-                    ContentKind::Text => {
-                        if let Some(body) = &part.text {
-                            rows.push(bubble("Assistant", body, t, width));
-                        }
-                    }
-                    ContentKind::Reasoning => {
-                        if let Some(body) = &part.text {
-                            let key = format!("{}:{index}", message.id);
-                            let open = open_blocks.contains(&key);
-                            rows.push(drawer(
-                                key,
-                                "Reasoning".to_owned(),
-                                body.clone(),
-                                open,
-                                t,
-                                width,
-                            ));
-                        }
-                    }
-                    ContentKind::Tool => {
-                        let name = part
-                            .extra
-                            .get("name")
-                            .and_then(|name| name.as_str())
-                            .unwrap_or("tool");
-                        let key = format!("{}:{index}", message.id);
-                        let open = open_blocks.contains(&key);
-                        rows.push(drawer(
-                            key,
-                            format!("tool: {name}"),
-                            tool_detail(part),
-                            open,
-                            t,
-                            width,
-                        ));
-                    }
-                    ContentKind::Other => {}
+    let mut pending: Vec<&MessageContent> = Vec::new();
+    let mut pending_key: Option<String> = None;
+
+    for message in messages {
+        match message.kind {
+            MessageKind::User => {
+                flush_group(&mut rows, &mut pending, &mut pending_key, open_blocks, t, width);
+                if let Some(body) = &message.text {
+                    rows.push(bubble(
+                        format!("user-{}", message.id),
+                        "You",
+                        body,
+                        t,
+                        width,
+                    ));
                 }
             }
+            MessageKind::Assistant => {
+                for (index, part) in message.content.iter().enumerate() {
+                    match part.kind {
+                        ContentKind::Text => {
+                            flush_group(
+                                &mut rows,
+                                &mut pending,
+                                &mut pending_key,
+                                open_blocks,
+                                t,
+                                width,
+                            );
+                            if let Some(body) = &part.text {
+                                rows.push(bubble(
+                                    format!("assistant-{}:{index}", message.id),
+                                    "Assistant",
+                                    body,
+                                    t,
+                                    width,
+                                ));
+                            }
+                        }
+                        ContentKind::Reasoning | ContentKind::Tool => {
+                            if pending.is_empty() {
+                                pending_key = Some(format!("{}:{index}", message.id));
+                            }
+                            pending.push(part);
+                        }
+                        ContentKind::Other => {}
+                    }
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
+    flush_group(&mut rows, &mut pending, &mut pending_key, open_blocks, t, width);
     rows
 }
 
 fn composer(s: &State, t: Theme) -> El {
+    let spans = Highlighter::builtin().shared_spans(
+        Some("markdown"),
+        &s.composer.text,
+        &SyntaxTheme::neutral(true),
+        0,
+    );
     let field = text_input(&s.composer, type_::BODY)
         .key("composer")
         .label("Message")
@@ -513,6 +1036,7 @@ fn composer(s: &State, t: Theme) -> El {
         .padding(10.0)
         .radius(8.0)
         .fill(t.bg)
+        .spans_shared(spans)
         .on_edit(|s: &mut State| &mut s.composer)
         .on_submit(|s: &mut State, _| send_prompt(s));
     let send = el()
@@ -552,10 +1076,8 @@ fn session_view(s: &State, session_id: &str, t: Theme, width: f32) -> El {
         messages = messages.child(note("No messages yet", t));
     }
     let text_width = (width - 72.0).max(100.0);
-    for message in &s.messages {
-        for row in message_rows(message, &s.open_blocks, t, text_width) {
-            messages = messages.child(row);
-        }
+    for row in conversation_rows(&s.messages, &s.open_blocks, t, text_width) {
+        messages = messages.child(row);
     }
     col()
         .key("convo")
@@ -593,7 +1115,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .scroll(ScrollSpec::default());
 
     sidebar = sidebar.child(running_sessions(&s.running, t));
-    sidebar = sidebar.child(projects_list(&s.projects, t));
+    sidebar = sidebar.child(projects_list(s, t));
     if !s.pending.is_empty() && s.running.is_empty() && s.projects.is_empty() {
         sidebar = sidebar.child(note("Loading…", t));
     }
@@ -607,7 +1129,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         None => el().key("main").grow(1.0).h_full(),
     };
 
+    // Explicit `transition` registers Rune's layer-effects hook. The default presence fade
+    // (opacity on mounts/unmounts) emits an isolated `Kind::Layer` without registering it.
     row()
+        .transition(Transition::opacity())
         .w_full()
         .h_full()
         .fill(t.bg)
@@ -617,7 +1142,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 fn main() {
     let password = std::env::var("OPENCODE_SERVER_PASSWORD")
-        .expect("OPENCODE_SERVER_PASSWORD must be set");
+        .ok()
+        .or_else(opencode_sdk::local_service_password)
+        .expect("OPENCODE_SERVER_PASSWORD is not set and opencode/service.json has no password");
     let client = OpencodeClient::new_with_password(HOST, PORT, &password);
     AppSpec {
         setup: Some(setup),
@@ -627,3 +1154,4 @@ fn main() {
     .with_init(move || State::new(EchochamberClient::new(client)))
     .run();
 }
+

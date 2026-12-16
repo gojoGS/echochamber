@@ -205,6 +205,13 @@ pub struct SessionsPage {
     pub cursor: SessionsCursor,
 }
 
+/// One page of `GET /api/session/{sessionID}/message`'s 200 body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionMessagesPage {
+    pub data: Vec<SessionMessage>,
+    pub cursor: SessionsCursor,
+}
+
 /// Where a sessions page sits in the ordered list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionsCursor {
@@ -338,6 +345,42 @@ pub enum MessageKind {
     Idle,
     #[serde(other)]
     Other,
+}
+
+impl MessageKind {
+    /// The wire value accepted by the message list's `type` query parameter.
+    pub fn as_query(self) -> Option<&'static str> {
+        match self {
+            Self::User => Some("user"),
+            Self::Assistant => Some("assistant"),
+            Self::Synthetic => Some("synthetic"),
+            Self::System => Some("system"),
+            Self::Skill => Some("skill"),
+            Self::Shell => Some("shell"),
+            Self::AgentSwitched => Some("agent-switched"),
+            Self::ModelSwitched => Some("model-switched"),
+            Self::LocationSwitched => Some("location-switched"),
+            Self::Compaction => Some("compaction"),
+            Self::Idle => Some("idle"),
+            Self::Other => None,
+        }
+    }
+}
+
+/// Sort order for the first page of a session message list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageOrder {
+    Asc,
+    Desc,
+}
+
+impl MessageOrder {
+    pub(crate) fn as_query(self) -> &'static str {
+        match self {
+            Self::Asc => "asc",
+            Self::Desc => "desc",
+        }
+    }
 }
 
 /// One block of an `assistant` message's `content`.

@@ -1,4 +1,7 @@
-use opencode_sdk::{Error, OpencodeClient, Project, Session, SessionMessage, SessionQuery};
+use opencode_sdk::{
+    Error, MessageKind, MessageOrder, MessageQuery, OpencodeClient, Project, Session,
+    SessionMessage, SessionQuery,
+};
 
 #[derive(Clone)]
 pub struct EchochamberClient {
@@ -20,6 +23,27 @@ impl EchochamberClient {
 
     pub fn get_messages(&self, session_id: &str) -> Result<Vec<SessionMessage>, Error> {
         self.oc_client.session_messages(session_id)
+    }
+
+    pub fn list_project_sessions(&self, project_id: &str) -> Result<Vec<Session>, Error> {
+        self.oc_client.session_list_all(&SessionQuery {
+            project: Some(project_id.to_owned()),
+            ..Default::default()
+        })
+    }
+
+    /// Timestamp of the session's newest user message, when it has one.
+    pub fn latest_user_message_time(&self, session_id: &str) -> Result<Option<f64>, Error> {
+        let page = self.oc_client.session_messages_page(
+            session_id,
+            &MessageQuery {
+                limit: Some(1),
+                order: Some(MessageOrder::Desc),
+                kind: Some(MessageKind::User),
+                ..Default::default()
+            },
+        )?;
+        Ok(page.data.first().map(|message| message.time.created))
     }
 
     pub fn send_prompt(&self, session_id: &str, text: &str) -> Result<(), Error> {
