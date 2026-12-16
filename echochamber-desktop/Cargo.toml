@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "bd412768013cbee72e92316ea562b5f1afda9510" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "8ea656151f38618c92757b7af6f4abb5cc0244a5" }
 opencode-sdk = { path = "../opencode-sdk" }
 echo-sdk = { path = "../echo-sdk" }
 

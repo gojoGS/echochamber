@@ -1,11 +1,9 @@
 use opencode_sdk::{OpencodeClient, SessionQuery};
 
 fn foo() {
-    let client = OpencodeClient::new_with_password(
-        "127.0.0.1",
-        4096,
-        "REDACTED",
-    );
+    let password = std::env::var("OPENCODE_SERVER_PASSWORD")
+        .expect("OPENCODE_SERVER_PASSWORD must be set");
+    let client = OpencodeClient::new_with_password("127.0.0.1", 4096, &password);
 
     let info = client.server_info();
     if let Err(e) = info {
@@ -73,11 +71,9 @@ fn count_active(client: &mut OpencodeClient) {
 }
 
 fn main() {
-    let mut client = OpencodeClient::new_with_password(
-        "127.0.0.1",
-        4096,
-        "REDACTED",
-    );
+    let password = std::env::var("OPENCODE_SERVER_PASSWORD")
+        .expect("OPENCODE_SERVER_PASSWORD must be set");
+    let mut client = OpencodeClient::new_with_password("127.0.0.1", 4096, &password);
     count_unviewed(&mut client);
     count_active(&mut client);
 }

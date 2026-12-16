@@ -289,3 +289,75 @@ pub struct SessionActive {
     #[serde(rename = "type")]
     pub kind: String,
 }
+
+/// One item of `GET /api/session/{sessionID}/message`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionMessage {
+    pub id: String,
+    #[serde(default)]
+    pub time: MessageTime,
+    #[serde(rename = "type")]
+    pub kind: MessageKind,
+    /// Present on single-text messages such as `user`, `synthetic` and `system`.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Present on `assistant` messages.
+    #[serde(default)]
+    pub content: Vec<MessageContent>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Timestamps on a session message.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MessageTime {
+    #[serde(default)]
+    pub created: f64,
+    #[serde(default, rename = "firstToken")]
+    pub first_token: Option<f64>,
+    #[serde(default)]
+    pub streamed: Option<f64>,
+    #[serde(default)]
+    pub completed: Option<f64>,
+}
+
+/// The `type` discriminator of a session message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MessageKind {
+    User,
+    Assistant,
+    Synthetic,
+    System,
+    Skill,
+    Shell,
+    AgentSwitched,
+    ModelSwitched,
+    LocationSwitched,
+    Compaction,
+    Idle,
+    #[serde(other)]
+    Other,
+}
+
+/// One block of an `assistant` message's `content`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MessageContent {
+    #[serde(rename = "type")]
+    pub kind: ContentKind,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The `type` discriminator of an assistant content block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContentKind {
+    Text,
+    Reasoning,
+    Tool,
+    #[serde(other)]
+    Other,
+}

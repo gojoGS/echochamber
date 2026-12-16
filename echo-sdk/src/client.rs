@@ -1,4 +1,4 @@
-use opencode_sdk::{Error, OpencodeClient, Project, Session, SessionQuery};
+use opencode_sdk::{Error, OpencodeClient, Project, Session, SessionMessage, SessionQuery};
 
 #[derive(Clone)]
 pub struct EchochamberClient {
@@ -12,6 +12,18 @@ impl EchochamberClient {
 
     pub fn list_projects(&self) -> Result<Vec<Project>, Error> {
         self.oc_client.project_list()
+    }
+
+    pub fn get_session(&self, session_id: &str) -> Result<Session, Error> {
+        self.oc_client.session_get(session_id)
+    }
+
+    pub fn get_messages(&self, session_id: &str) -> Result<Vec<SessionMessage>, Error> {
+        self.oc_client.session_messages(session_id)
+    }
+
+    pub fn send_prompt(&self, session_id: &str, text: &str) -> Result<(), Error> {
+        self.oc_client.session_prompt(session_id, text)
     }
 
     pub fn list_running(&self) -> Result<Vec<Session>, Error> {

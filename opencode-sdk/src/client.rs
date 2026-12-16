@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::Error;
 use crate::types::{
     CreateSessionInput, CreateWorktreeInput, InfoResponse, InvalidRequestErrorEncoded, ModelRef,
-    Project, ProjectNotFoundErrorEncoded, Session, SessionActive, SessionNotFoundErrorEncoded,
-    SessionsPage, UnauthorizedErrorEncoded, Worktree, WorktreeErrorEncoded,
+    Project, ProjectNotFoundErrorEncoded, Session, SessionActive, SessionMessage,
+    SessionNotFoundErrorEncoded, SessionsPage, UnauthorizedErrorEncoded, Worktree,
+    WorktreeErrorEncoded,
 };
 
 /// Filters for `GET /api/session`.
@@ -366,6 +367,81 @@ impl OpencodeClient {
             200 => serde_json::from_str::<GotSession>(&body)
                 .map(|got| got.data)
                 .map_err(Error::Decode),
+            400 => Err(Error::InvalidRequestError(
+                serde_json::from_str::<InvalidRequestErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            404 => Err(Error::SessionNotFound(
+                serde_json::from_str::<SessionNotFoundErrorEncoded>(&body)
+                    .map_err(Error::Decode)?,
+            )),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `GET /api/session/{sessionID}/message` (`session.message.list`): the newest 100 messages,
+    /// returned oldest first so they can be appended to a transcript.
+    pub fn session_messages(&self, session_id: &str) -> Result<Vec<SessionMessage>, Error> {
+        #[derive(Deserialize)]
+        struct Messages {
+            data: Vec<SessionMessage>,
+        }
+
+        let url = format!(
+            "{}/api/session/{session_id}/message?order=desc&limit=100",
+            self.base
+        );
+        let mut request = self.agent.get(url);
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.call().map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            200 => serde_json::from_str::<Messages>(&body)
+                .map(|mut messages| {
+                    messages.data.reverse();
+                    messages.data
+                })
+                .map_err(Error::Decode),
+            400 => Err(Error::InvalidRequestError(
+                serde_json::from_str::<InvalidRequestErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            404 => Err(Error::SessionNotFound(
+                serde_json::from_str::<SessionNotFoundErrorEncoded>(&body)
+                    .map_err(Error::Decode)?,
+            )),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `POST /api/session/{sessionID}/prompt` (`session.prompt`): queues a user message and
+    /// starts the agent. Returns once queued, not when the agent finishes.
+    pub fn session_prompt(&self, session_id: &str, text: &str) -> Result<(), Error> {
+        let payload = serde_json::json!({ "text": text });
+        let mut request = self
+            .agent
+            .post(format!("{}/api/session/{session_id}/prompt", self.base));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.send_json(&payload).map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            200 => Ok(()),
             400 => Err(Error::InvalidRequestError(
                 serde_json::from_str::<InvalidRequestErrorEncoded>(&body).map_err(Error::Decode)?,
             )),

@@ -13,8 +13,8 @@ members = ["opencode-sdk", "echo-sdk", "echochamber-desktop"]
 # Rune patches its vendored crates; a dependency's `[patch]` does not apply to this workspace,
 # so the same rev-bound patch set must live in the workspace root.
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "bd412768013cbee72e92316ea562b5f1afda9510" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "bd412768013cbee72e92316ea562b5f1afda9510" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "bd412768013cbee72e92316ea562b5f1afda9510" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "bd412768013cbee72e92316ea562b5f1afda9510" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "bd412768013cbee72e92316ea562b5f1afda9510" }
+wgpu = { git = "https://github.com/anomalyco/rune", rev = "8ea656151f38618c92757b7af6f4abb5cc0244a5" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "8ea656151f38618c92757b7af6f4abb5cc0244a5" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "8ea656151f38618c92757b7af6f4abb5cc0244a5" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "8ea656151f38618c92757b7af6f4abb5cc0244a5" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "8ea656151f38618c92757b7af6f4abb5cc0244a5" }
