@@ -506,16 +506,33 @@ fn note(label: &str, t: Theme) -> El {
     )
 }
 
-fn highlighted(key: String, body: &str, t: Theme, width: f32) -> El {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableAlign {
+    Left,
+    Right,
+    Center,
+}
+
+enum MessagePart {
+    Text(String),
+    Table(String),
+}
+
+fn highlighted_text(key: String, body: &str, mono: bool, t: Theme, width: f32) -> El {
     let spans = Highlighter::builtin().shared_spans(
         Some("markdown"),
         body,
         &SyntaxTheme::neutral(true),
         0,
     );
+    let font = if mono {
+        type_::BODY.mono().lh(17.0)
+    } else {
+        type_::BODY.lh(18.0)
+    };
     text(body.to_owned())
         .key(key)
-        .font(type_::BODY.lh(18.0))
+        .font(font)
         .color(t.text)
         .selectable(true)
         .wrap_anywhere()
@@ -523,6 +540,233 @@ fn highlighted(key: String, body: &str, t: Theme, width: f32) -> El {
         .w_full()
         .min_w(0.0)
         .max_w(width.max(80.0))
+}
+
+fn split_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut in_code = false;
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            chars.next();
+            cell.push('|');
+        } else if ch == '`' {
+            in_code = !in_code;
+            cell.push(ch);
+        } else if ch == '|' && !in_code {
+            cells.push(cell.trim().to_owned());
+            cell.clear();
+        } else {
+            cell.push(ch);
+        }
+    }
+    cells.push(cell.trim().to_owned());
+    if trimmed.starts_with('|') && cells.first().is_some_and(String::is_empty) {
+        cells.remove(0);
+    }
+    if trimmed.ends_with('|') && cells.last().is_some_and(String::is_empty) {
+        cells.pop();
+    }
+    cells
+}
+
+fn table_alignments(line: &str) -> Option<Vec<TableAlign>> {
+    let cells = split_table_row(line);
+    if cells.is_empty() {
+        return None;
+    }
+    let mut aligns = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let cell = cell.trim();
+        if cell.is_empty() {
+            return None;
+        }
+        let left = cell.starts_with(':');
+        let right = cell.ends_with(':');
+        let dashes = cell.trim_start_matches(':').trim_end_matches(':');
+        if dashes.is_empty() || !dashes.chars().all(|ch| ch == '-') {
+            return None;
+        }
+        aligns.push(match (left, right) {
+            (true, true) => TableAlign::Center,
+            (false, true) => TableAlign::Right,
+            _ => TableAlign::Left,
+        });
+    }
+    Some(aligns)
+}
+
+fn format_table(header: &[String], aligns: &[TableAlign], rows: &[Vec<String>]) -> String {
+    let columns = aligns.len().max(header.len());
+    let mut widths: Vec<usize> = vec![1; columns];
+    let mut measure = |row: &[String]| {
+        for (index, cell) in row.iter().enumerate().take(columns) {
+            widths[index] = widths[index].max(cell.chars().count());
+        }
+    };
+    measure(header);
+    for row in rows {
+        measure(row);
+    }
+    let border = |left: &str, mid: &str, right: &str| -> String {
+        let mut line = String::from(left);
+        for (index, width) in widths.iter().enumerate() {
+            if index > 0 {
+                line.push_str(mid);
+            }
+            line.push_str(&"─".repeat(width + 2));
+        }
+        line.push_str(right);
+        line
+    };
+    let format_row = |cells: &[String]| -> String {
+        let mut line = String::from("│");
+        for index in 0..columns {
+            let cell = cells.get(index).map(String::as_str).unwrap_or("");
+            let fill = widths[index].saturating_sub(cell.chars().count());
+            let (before, after) = match aligns.get(index).copied().unwrap_or(TableAlign::Left) {
+                TableAlign::Left => (0, fill),
+                TableAlign::Right => (fill, 0),
+                TableAlign::Center => (fill / 2, fill - fill / 2),
+            };
+            line.push(' ');
+            line.push_str(&" ".repeat(before));
+            line.push_str(cell);
+            line.push_str(&" ".repeat(after));
+            line.push_str(" │");
+        }
+        line
+    };
+    let mut out = String::new();
+    out.push_str(&border("┌", "┬", "┐"));
+    out.push('\n');
+    out.push_str(&format_row(header));
+    if rows.is_empty() {
+        out.push('\n');
+        out.push_str(&border("└", "┴", "┘"));
+    } else {
+        out.push('\n');
+        out.push_str(&border("├", "┼", "┤"));
+        for row in rows {
+            out.push('\n');
+            out.push_str(&format_row(row));
+        }
+        out.push('\n');
+        out.push_str(&border("└", "┴", "┘"));
+    }
+    out
+}
+
+fn parse_table(lines: &[&str], start: usize) -> Option<(String, usize)> {
+    if start + 1 >= lines.len() {
+        return None;
+    }
+    let header: Vec<String> = split_table_row(lines[start]);
+    if header.is_empty() || !lines[start].contains('|') {
+        return None;
+    }
+    let aligns = table_alignments(lines[start + 1])?;
+    if aligns.len() != header.len() {
+        return None;
+    }
+    let mut rows = Vec::new();
+    let mut index = start + 2;
+    while index < lines.len() {
+        let line = lines[index];
+        if line.trim().is_empty() || !line.contains('|') {
+            break;
+        }
+        rows.push(split_table_row(line));
+        index += 1;
+    }
+    Some((format_table(&header, &aligns, &rows), index))
+}
+
+fn fence_start(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let marker = trimmed.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|ch| *ch == marker).count();
+    (count >= 3).then_some((marker, count))
+}
+
+fn message_parts(body: &str) -> Vec<MessagePart> {
+    let lines: Vec<&str> = body.split('\n').collect();
+    let mut parts = Vec::new();
+    let mut text = String::new();
+    let mut any_table = false;
+    let mut fence: Option<(char, usize)> = None;
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        if let Some((marker, count)) = fence {
+            let trimmed = line.trim_start();
+            if trimmed.chars().take_while(|ch| *ch == marker).count() >= count {
+                fence = None;
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(line);
+            index += 1;
+            continue;
+        }
+        if let Some(start) = fence_start(line) {
+            fence = Some(start);
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(line);
+            index += 1;
+            continue;
+        }
+        if let Some((table, next)) = parse_table(&lines, index) {
+            any_table = true;
+            if !text.trim().is_empty() {
+                parts.push(MessagePart::Text(std::mem::take(&mut text)));
+            } else {
+                text.clear();
+            }
+            parts.push(MessagePart::Table(table));
+            index = next;
+            continue;
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(line);
+        index += 1;
+    }
+    if !text.is_empty() {
+        parts.push(MessagePart::Text(text));
+    }
+    if any_table {
+        parts
+    } else {
+        vec![MessagePart::Text(body.to_owned())]
+    }
+}
+
+fn highlighted(key: String, body: &str, t: Theme, width: f32) -> El {
+    let parts = message_parts(body);
+    if parts.len() == 1
+        && let MessagePart::Text(text) = &parts[0]
+    {
+        return highlighted_text(key, text, false, t, width);
+    }
+    let mut root = col().w_full().min_w(0.0).gap(8.0);
+    for (index, part) in parts.iter().enumerate() {
+        let part_key = format!("{key}:{index}");
+        root = root.child(match part {
+            MessagePart::Text(text) => highlighted_text(part_key, text, false, t, width),
+            MessagePart::Table(table) => highlighted_text(part_key, table, true, t, width),
+        });
+    }
+    root
 }
 
 fn bubble(key: String, author: &str, body: &str, t: Theme, width: f32) -> El {
