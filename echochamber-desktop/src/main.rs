@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
@@ -7,7 +8,10 @@ use opencode_sdk::{
     ContentKind, MessageContent, MessageKind, OpencodeClient, Project, Session, SessionMessage,
 };
 use rune::tok::{self, Theme, type_};
-use rune::{AppSpec, Cx, El, ScrollSpec, TextEdit, Transition, Tx, Waker, col, el, row, text, text_input};
+use rune::{
+    AppSpec, Cx, El, GrowthSpec, ScrollSpec, TextEdit, Transition, Tx, Waker, col, el, row, text,
+    text_input,
+};
 use rune_kit::syntax::{Highlighter, SyntaxTheme, lang_for_path};
 use rune_kit::{Markdown, MarkdownStyle};
 
@@ -31,6 +35,33 @@ enum Request {
 struct ProjectSession {
     session: Session,
     latest_user: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PartRef {
+    message: usize,
+    part: usize,
+}
+
+#[derive(Clone, Debug)]
+enum ConversationRowKind {
+    User {
+        message: usize,
+    },
+    AssistantText {
+        message: usize,
+        part: usize,
+    },
+    Group {
+        parts: Vec<PartRef>,
+        label: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ConversationRow {
+    key: String,
+    kind: ConversationRowKind,
 }
 
 struct Cmd {
@@ -901,110 +932,75 @@ fn group_label(parts: &[&MessageContent]) -> String {
     }
 }
 
-fn flush_group(
-    rows: &mut Vec<El>,
-    pending: &mut Vec<&MessageContent>,
+fn flush_pending(
+    rows: &mut Vec<ConversationRow>,
+    messages: &[SessionMessage],
+    pending: &mut Vec<PartRef>,
     key: &mut Option<String>,
-    open_blocks: &HashSet<String>,
-    t: Theme,
-    width: f32,
 ) {
     if pending.is_empty() {
         return;
     }
-    let key = key.take().unwrap_or_default();
-    let open = open_blocks.contains(&key);
-    let header = drawer_header(&key, group_label(pending), open, t);
-    let mut block = col().w_full().min_w(0.0).gap(4.0).child(header);
-    if open {
-        let step_width = (width - 16.0).max(100.0);
-        let mut steps = col().w_full().min_w(0.0).gap(4.0).padding(8.0);
-        for (index, part) in pending.iter().enumerate() {
-            let step_key = format!("{key}/step-{index}");
-            let step_open = open_blocks.contains(&step_key);
-            match part.kind {
-                ContentKind::Reasoning => {
-                    let body = part.text.clone();
-                    steps = steps.child(drawer(
-                        step_key,
-                        "Thinking".to_owned(),
-                        step_open,
-                        t,
-                        step_width,
-                        move || body.unwrap_or_default(),
-                    ));
-                }
-                ContentKind::Tool => {
-                    let label = tool_label(part);
-                    steps = steps.child(drawer(
-                        step_key,
-                        label,
-                        step_open,
-                        t,
-                        step_width,
-                        || tool_markdown(*part),
-                    ));
-                }
-                _ => {}
-            }
-        }
-        block = block.child(steps);
-    }
-    rows.push(block);
-    pending.clear();
+    let contents: Vec<&MessageContent> = pending
+        .iter()
+        .filter_map(|part| {
+            messages
+                .get(part.message)
+                .and_then(|message| message.content.get(part.part))
+        })
+        .collect();
+    let label = group_label(&contents);
+    let group_key = key.take().unwrap_or_default();
+    rows.push(ConversationRow {
+        key: group_key,
+        kind: ConversationRowKind::Group {
+            parts: std::mem::take(pending),
+            label,
+        },
+    });
 }
 
-fn conversation_rows(
-    messages: &[SessionMessage],
-    open_blocks: &HashSet<String>,
-    t: Theme,
-    width: f32,
-) -> Vec<El> {
+fn conversation_descriptors(messages: &[SessionMessage]) -> Vec<ConversationRow> {
     let mut rows = Vec::new();
-    let mut pending: Vec<&MessageContent> = Vec::new();
+    let mut pending: Vec<PartRef> = Vec::new();
     let mut pending_key: Option<String> = None;
 
-    for message in messages {
+    for (message_index, message) in messages.iter().enumerate() {
         match message.kind {
             MessageKind::User => {
-                flush_group(&mut rows, &mut pending, &mut pending_key, open_blocks, t, width);
-                if let Some(body) = &message.text {
-                    rows.push(bubble(
-                        format!("user-{}", message.id),
-                        "You",
-                        body,
-                        t,
-                        width,
-                    ));
+                flush_pending(&mut rows, messages, &mut pending, &mut pending_key);
+                if message.text.is_some() {
+                    rows.push(ConversationRow {
+                        key: format!("user-{}", message.id),
+                        kind: ConversationRowKind::User {
+                            message: message_index,
+                        },
+                    });
                 }
             }
             MessageKind::Assistant => {
-                for (index, part) in message.content.iter().enumerate() {
+                for (part_index, part) in message.content.iter().enumerate() {
                     match part.kind {
                         ContentKind::Text => {
-                            flush_group(
-                                &mut rows,
-                                &mut pending,
-                                &mut pending_key,
-                                open_blocks,
-                                t,
-                                width,
-                            );
-                            if let Some(body) = &part.text {
-                                rows.push(bubble(
-                                    format!("assistant-{}:{index}", message.id),
-                                    "Assistant",
-                                    body,
-                                    t,
-                                    width,
-                                ));
+                            flush_pending(&mut rows, messages, &mut pending, &mut pending_key);
+                            if part.text.is_some() {
+                                rows.push(ConversationRow {
+                                    key: format!("assistant-{}:{part_index}", message.id),
+                                    kind: ConversationRowKind::AssistantText {
+                                        message: message_index,
+                                        part: part_index,
+                                    },
+                                });
                             }
                         }
                         ContentKind::Reasoning | ContentKind::Tool => {
                             if pending.is_empty() {
-                                pending_key = Some(format!("{}:{index}", message.id));
+                                pending_key = Some(format!("{}:{part_index}", message.id));
                             }
-                            pending.push(part);
+                            pending.push(PartRef {
+                                message: message_index,
+                                part: part_index,
+                            });
                         }
                         ContentKind::Other => {}
                     }
@@ -1013,8 +1009,125 @@ fn conversation_rows(
             _ => {}
         }
     }
-    flush_group(&mut rows, &mut pending, &mut pending_key, open_blocks, t, width);
+    flush_pending(&mut rows, messages, &mut pending, &mut pending_key);
     rows
+}
+
+fn conversation_row(
+    s: &State,
+    descriptor: &ConversationRow,
+    t: Theme,
+    width: f32,
+) -> El {
+    match &descriptor.kind {
+        ConversationRowKind::User { message } => s
+            .messages
+            .get(*message)
+            .and_then(|message| message.text.as_deref())
+            .map(|body| bubble(descriptor.key.clone(), "You", body, t, width))
+            .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
+        ConversationRowKind::AssistantText { message, part } => s
+            .messages
+            .get(*message)
+            .and_then(|message| message.content.get(*part))
+            .and_then(|part| part.text.as_deref())
+            .map(|body| bubble(descriptor.key.clone(), "Assistant", body, t, width))
+            .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
+        ConversationRowKind::Group { parts, label } => {
+            let open = s.open_blocks.contains(&descriptor.key);
+            let header = drawer_header(&descriptor.key, label.clone(), open, t);
+            let mut block = col().w_full().min_w(0.0).gap(4.0).child(header);
+            if open {
+                let step_width = (width - 16.0).max(100.0);
+                let mut steps = col().w_full().min_w(0.0).gap(4.0).padding(8.0);
+                for (index, part_ref) in parts.iter().enumerate() {
+                    let Some(part) = s
+                        .messages
+                        .get(part_ref.message)
+                        .and_then(|message| message.content.get(part_ref.part))
+                    else {
+                        continue;
+                    };
+                    let step_key = format!("{}/step-{index}", descriptor.key);
+                    let step_open = s.open_blocks.contains(&step_key);
+                    match part.kind {
+                        ContentKind::Reasoning => {
+                            let body = part.text.clone();
+                            steps = steps.child(drawer(
+                                step_key,
+                                "Thinking".to_owned(),
+                                step_open,
+                                t,
+                                step_width,
+                                move || body.unwrap_or_default(),
+                            ));
+                        }
+                        ContentKind::Tool => {
+                            let label = tool_label(part);
+                            steps = steps.child(drawer(
+                                step_key,
+                                label,
+                                step_open,
+                                t,
+                                step_width,
+                                || tool_markdown(part),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                block = block.child(steps);
+            }
+            block
+        }
+    }
+}
+
+fn messages_view(s: &State, t: Theme, width: f32) -> El {
+    let scroll = col()
+        .key("messages-scroll")
+        .w(width)
+        .min_w(0.0)
+        .shrink()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::stick_bottom());
+    if s.messages.is_empty() {
+        return scroll.child(
+            col()
+                .key("messages")
+                .w_full()
+                .min_w(0.0)
+                .padding(24.0)
+                .child(note("No messages yet", t)),
+        );
+    }
+    let descriptors = Rc::new(conversation_descriptors(&s.messages));
+    let count = descriptors.len();
+    let text_width = (width - 72.0).max(100.0);
+    let key_descriptors = Rc::clone(&descriptors);
+    let rows = col()
+        .key("messages")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .padding(24.0)
+        .growth(GrowthSpec::default())
+        .virtual_overscan(0.5, 0.25)
+        .virtual_rows_key_with(
+            count,
+            110.0,
+            move |_s: &State, i, emit| {
+                if let Some(row) = key_descriptors.get(i) {
+                    emit(&row.key);
+                }
+            },
+            move |s: &State, i| match descriptors.get(i) {
+                Some(descriptor) => conversation_row(s, descriptor, t, text_width),
+                None => el(),
+            },
+        );
+    scroll.child(rows)
 }
 
 fn composer(s: &State, t: Theme) -> El {
@@ -1065,20 +1178,6 @@ fn session_view(s: &State, session_id: &str, t: Theme, width: f32) -> El {
         .as_ref()
         .and_then(|session| session.title.clone())
         .unwrap_or_else(|| session_id.to_owned());
-    let mut messages = col()
-        .key("messages")
-        .w(width)
-        .min_w(0.0)
-        .shrink()
-        .gap(10.0)
-        .padding(24.0);
-    if s.messages.is_empty() {
-        messages = messages.child(note("No messages yet", t));
-    }
-    let text_width = (width - 72.0).max(100.0);
-    for row in conversation_rows(&s.messages, &s.open_blocks, t, text_width) {
-        messages = messages.child(row);
-    }
     col()
         .key("convo")
         .grow(1.0)
@@ -1094,12 +1193,7 @@ fn session_view(s: &State, session_id: &str, t: Theme, width: f32) -> El {
                 .fill(t.card)
                 .child(text(title).font(type_::TITLE).color(t.text).max_lines(1)),
         )
-        .child(
-            messages
-                .scroll(ScrollSpec::stick_bottom())
-                .grow(1.0)
-                .min_h(0.0),
-        )
+        .child(messages_view(s, t, width))
         .child(composer(s, t))
 }
 
