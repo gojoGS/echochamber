@@ -792,17 +792,139 @@ fn table_alignments(line: &str) -> Option<Vec<TableAlign>> {
     Some(aligns)
 }
 
-fn format_table(header: &[String], aligns: &[TableAlign], rows: &[Vec<String>]) -> String {
+fn table_max_chars(width: f32) -> usize {
+    let font = type_::BODY.mono().lh(17.0);
+    let sample_width = |text: &str| {
+        let count = text.chars().count();
+        (count > 0).then(|| rune::text::advance(text, font) / count as f32)
+    };
+    let char_width = [sample_width("MMMM"), sample_width("────")]
+        .into_iter()
+        .flatten()
+        .filter(|value| value.is_finite() && *value > 1.0)
+        .fold(8.0_f32, f32::max);
+    let columns = ((width.max(80.0) / char_width).floor() as usize).saturating_sub(1);
+    columns.max(8)
+}
+
+fn wrap_cell(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![String::new()];
+    }
+    let mut rest = text.trim();
+    if rest.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    while rest.chars().count() > width {
+        let mut count = 0usize;
+        let mut cut = rest.len();
+        let mut last_space = None;
+        for (index, ch) in rest.char_indices() {
+            if count == width {
+                cut = index;
+                break;
+            }
+            if ch == ' ' {
+                last_space = Some(index);
+            }
+            count += 1;
+        }
+        let (line, next) = if let Some(space) = last_space.filter(|space| *space > 0) {
+            (&rest[..space], rest[space..].trim_start())
+        } else {
+            (&rest[..cut], &rest[cut..])
+        };
+        lines.push(line.trim_end().to_owned());
+        if next.is_empty() {
+            return lines;
+        }
+        rest = next;
+    }
+    lines.push(rest.to_owned());
+    lines
+}
+
+fn format_stacked_table(header: &[String], rows: &[Vec<String>]) -> String {
+    let mut out = String::new();
+    if rows.is_empty() {
+        for name in header {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(name);
+        }
+        return out;
+    }
+    for (row_index, row) in rows.iter().enumerate() {
+        if row_index > 0 {
+            out.push_str("\n\n");
+        }
+        for (column, name) in header.iter().enumerate() {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            let value = row.get(column).map(String::as_str).unwrap_or("");
+            out.push_str(&format!("{name}: {value}"));
+        }
+    }
+    out
+}
+
+fn format_table(
+    header: &[String],
+    aligns: &[TableAlign],
+    rows: &[Vec<String>],
+    max_chars: usize,
+) -> String {
     let columns = aligns.len().max(header.len());
-    let mut widths: Vec<usize> = vec![1; columns];
+    if columns == 0 {
+        return String::new();
+    }
+    let budget = max_chars.saturating_sub(3 * columns + 1);
+    if budget < columns {
+        return format_stacked_table(header, rows);
+    }
+    let mut natural: Vec<usize> = vec![1; columns];
     let mut measure = |row: &[String]| {
         for (index, cell) in row.iter().enumerate().take(columns) {
-            widths[index] = widths[index].max(cell.chars().count());
+            natural[index] = natural[index].max(cell.chars().count());
         }
     };
     measure(header);
     for row in rows {
         measure(row);
+    }
+    let total: usize = natural.iter().sum();
+    let mut widths = if total <= budget {
+        natural.clone()
+    } else {
+        let mut low = 1usize;
+        let mut high = *natural.iter().max().unwrap_or(&1);
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            let used: usize = natural.iter().map(|width| (*width).min(mid)).sum();
+            if used <= budget {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        natural
+            .iter()
+            .map(|width| (*width).min(low))
+            .collect()
+    };
+    let used: usize = widths.iter().sum();
+    let mut remaining = budget.saturating_sub(used);
+    for (index, width) in widths.iter_mut().enumerate() {
+        if remaining == 0 {
+            break;
+        }
+        if *width < natural[index] {
+            *width += 1;
+            remaining -= 1;
+        }
     }
     let border = |left: &str, mid: &str, right: &str| -> String {
         let mut line = String::from(left);
@@ -815,7 +937,7 @@ fn format_table(header: &[String], aligns: &[TableAlign], rows: &[Vec<String>]) 
         line.push_str(right);
         line
     };
-    let format_row = |cells: &[String]| -> String {
+    let format_line = |cells: &[String]| -> String {
         let mut line = String::from("│");
         for index in 0..columns {
             let cell = cells.get(index).map(String::as_str).unwrap_or("");
@@ -833,10 +955,33 @@ fn format_table(header: &[String], aligns: &[TableAlign], rows: &[Vec<String>]) 
         }
         line
     };
+    let wrap_row = |cells: &[String]| -> Vec<Vec<String>> {
+        let wrapped: Vec<Vec<String>> = (0..columns)
+            .map(|index| {
+                let cell = cells.get(index).map(String::as_str).unwrap_or("");
+                wrap_cell(cell, widths[index])
+            })
+            .collect();
+        let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+        (0..height)
+            .map(|line| {
+                (0..columns)
+                    .map(|column| {
+                        wrapped[column]
+                            .get(line)
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            })
+            .collect()
+    };
     let mut out = String::new();
     out.push_str(&border("┌", "┬", "┐"));
-    out.push('\n');
-    out.push_str(&format_row(header));
+    for line in wrap_row(header) {
+        out.push('\n');
+        out.push_str(&format_line(&line));
+    }
     if rows.is_empty() {
         out.push('\n');
         out.push_str(&border("└", "┴", "┘"));
@@ -844,8 +989,10 @@ fn format_table(header: &[String], aligns: &[TableAlign], rows: &[Vec<String>]) 
         out.push('\n');
         out.push_str(&border("├", "┼", "┤"));
         for row in rows {
-            out.push('\n');
-            out.push_str(&format_row(row));
+            for line in wrap_row(row) {
+                out.push('\n');
+                out.push_str(&format_line(&line));
+            }
         }
         out.push('\n');
         out.push_str(&border("└", "┴", "┘"));
@@ -853,7 +1000,7 @@ fn format_table(header: &[String], aligns: &[TableAlign], rows: &[Vec<String>]) 
     out
 }
 
-fn parse_table(lines: &[&str], start: usize) -> Option<(String, usize)> {
+fn parse_table(lines: &[&str], start: usize, width: f32) -> Option<(String, usize)> {
     if start + 1 >= lines.len() {
         return None;
     }
@@ -875,7 +1022,10 @@ fn parse_table(lines: &[&str], start: usize) -> Option<(String, usize)> {
         rows.push(split_table_row(line));
         index += 1;
     }
-    Some((format_table(&header, &aligns, &rows), index))
+    Some((
+        format_table(&header, &aligns, &rows, table_max_chars(width)),
+        index,
+    ))
 }
 
 fn fence_start(line: &str) -> Option<(char, usize)> {
@@ -888,7 +1038,7 @@ fn fence_start(line: &str) -> Option<(char, usize)> {
     (count >= 3).then_some((marker, count))
 }
 
-fn message_parts(body: &str) -> Vec<MessagePart> {
+fn message_parts(body: &str, width: f32) -> Vec<MessagePart> {
     let lines: Vec<&str> = body.split('\n').collect();
     let mut parts = Vec::new();
     let mut text = String::new();
@@ -918,7 +1068,7 @@ fn message_parts(body: &str) -> Vec<MessagePart> {
             index += 1;
             continue;
         }
-        if let Some((table, next)) = parse_table(&lines, index) {
+        if let Some((table, next)) = parse_table(&lines, index, width) {
             any_table = true;
             if !text.trim().is_empty() {
                 parts.push(MessagePart::Text(std::mem::take(&mut text)));
@@ -946,7 +1096,7 @@ fn message_parts(body: &str) -> Vec<MessagePart> {
 }
 
 fn highlighted(key: String, body: &str, t: Theme, width: f32) -> El {
-    let parts = message_parts(body);
+    let parts = message_parts(body, width);
     if parts.len() == 1
         && let MessagePart::Text(text) = &parts[0]
     {
@@ -964,6 +1114,7 @@ fn highlighted(key: String, body: &str, t: Theme, width: f32) -> El {
 }
 
 fn bubble(key: String, author: &str, body: &str, t: Theme, width: f32) -> El {
+    let content_width = (width - 24.0).max(80.0);
     col()
         .w_full()
         .min_w(0.0)
@@ -972,7 +1123,7 @@ fn bubble(key: String, author: &str, body: &str, t: Theme, width: f32) -> El {
         .radius(8.0)
         .fill(t.card)
         .child(text(author).font(type_::LABEL).color(t.text_secondary))
-        .child(highlighted(key, body, t, width))
+        .child(highlighted(key, body, t, content_width))
 }
 
 fn fence(lang: &str, body: &str) -> String {
