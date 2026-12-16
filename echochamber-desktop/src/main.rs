@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -7,18 +9,23 @@ use echo_sdk::client::EchochamberClient;
 use opencode_sdk::{
     ContentKind, MessageContent, MessageKind, OpencodeClient, Project, Session, SessionMessage,
 };
-use rune::tok::{self, Theme, type_};
+use rune::tok::{self, Theme};
 use rune::{
-    AppSpec, Cx, El, GrowthSpec, ScrollSpec, Span, TextEdit, Transition, Tx, Waker, col, el, row,
-    text, text_input,
+    AppSpec, Color, ColorScheme, Cx, El, Family, GrowthSpec, ScrollSpec, Span, TextEdit, TextStyle,
+    Transition, Tx, Waker, col, el, row, text, text_input,
 };
-use rune_kit::syntax::{Highlighter, SyntaxTheme, lang_for_path};
+use rune_kit::syntax::{Highlighter, Syntax, SyntaxTheme, lang_for_path};
+use serde_json::Value;
 
 const HOST: &str = "127.0.0.1";
 const PORT: u16 = 4096;
 const WORKERS: usize = 3;
 /// How often the sidebar re-reads the server, in seconds.
 const REFRESH_SECS: f64 = 2.0;
+const DEFAULT_FONT_ID: &str = "__default__";
+const DEFAULT_THEME_ID: &str = "__builtin__";
+const MIN_TEXT_SIZE: f32 = 8.0;
+const MAX_TEXT_SIZE: f32 = 32.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Request {
@@ -63,6 +70,571 @@ struct ConversationRow {
     kind: ConversationRowKind,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct AppSettings {
+    ui_size: f32,
+    conversation_size: f32,
+    composer_size: f32,
+    dark: bool,
+    theme_file: Option<PathBuf>,
+    ui_font: Option<String>,
+    composer_font: Option<String>,
+    conversation_font: Option<String>,
+    mono_font: Option<String>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            ui_size: 13.0,
+            conversation_size: 13.0,
+            composer_size: 13.0,
+            dark: true,
+            theme_file: None,
+            ui_font: None,
+            composer_font: None,
+            conversation_font: None,
+            mono_font: None,
+        }
+    }
+}
+
+fn clamp_text_size(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE)
+    } else {
+        fallback
+    }
+}
+
+fn config_home() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn app_config_dir() -> PathBuf {
+    config_home().join("echochamber")
+}
+
+fn settings_path() -> PathBuf {
+    app_config_dir().join("settings.json")
+}
+
+fn theme_dirs() -> Vec<PathBuf> {
+    vec![
+        app_config_dir().join("themes"),
+        config_home().join("opencode").join("themes"),
+    ]
+}
+
+fn settings_from_value(v: &Value) -> AppSettings {
+    let defaults = AppSettings::default();
+    let size = |key: &str, fallback: f32| {
+        v.get(key)
+            .and_then(Value::as_f64)
+            .map(|value| clamp_text_size(value as f32, fallback))
+            .unwrap_or(fallback)
+    };
+    let font = |key: &str| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    };
+    AppSettings {
+        ui_size: size("ui_size", defaults.ui_size),
+        conversation_size: size("conversation_size", defaults.conversation_size),
+        composer_size: size("composer_size", defaults.composer_size),
+        dark: v.get("dark").and_then(Value::as_bool).unwrap_or(defaults.dark),
+        theme_file: v
+            .get("theme_file")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from),
+        ui_font: font("ui_font"),
+        composer_font: font("composer_font"),
+        conversation_font: font("conversation_font"),
+        mono_font: font("mono_font"),
+    }
+}
+
+fn settings_to_value(s: &AppSettings) -> Value {
+    serde_json::json!({
+        "ui_size": s.ui_size,
+        "conversation_size": s.conversation_size,
+        "composer_size": s.composer_size,
+        "dark": s.dark,
+        "theme_file": s.theme_file.as_ref().map(|path| path.to_string_lossy().into_owned()),
+        "ui_font": s.ui_font,
+        "composer_font": s.composer_font,
+        "conversation_font": s.conversation_font,
+        "mono_font": s.mono_font,
+    })
+}
+
+fn load_settings() -> AppSettings {
+    let Ok(text) = fs::read_to_string(settings_path()) else {
+        return AppSettings::default();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return AppSettings::default();
+    };
+    settings_from_value(&value)
+}
+
+fn save_settings(settings: &AppSettings) -> Result<(), String> {
+    let path = settings_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("Could not create settings directory: {error}"))?;
+    }
+    let text = serde_json::to_string_pretty(&settings_to_value(settings))
+        .map_err(|error| format!("Could not serialize settings: {error}"))?;
+    fs::write(&path, text).map_err(|error| format!("Could not save settings: {error}"))
+}
+
+#[derive(Clone, Debug)]
+struct ThemeFile {
+    path: PathBuf,
+    label: String,
+}
+
+fn discover_theme_files() -> Vec<ThemeFile> {
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    let mut labels: HashMap<String, usize> = HashMap::new();
+    for dir in theme_dirs() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+            })
+            .collect();
+        paths.sort();
+        for path in paths {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let base = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("theme");
+            let count = labels.entry(base.to_owned()).or_insert(0);
+            *count += 1;
+            let label = if *count == 1 {
+                base.to_owned()
+            } else {
+                format!("{base} ({})", dir.file_name().and_then(|name| name.to_str()).unwrap_or("theme"))
+            };
+            files.push(ThemeFile { path, label });
+        }
+    }
+    files.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+    files
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AppTheme {
+    dark: bool,
+    t: Theme,
+    accent: Color,
+    syntax: SyntaxTheme,
+    markdown_emph: Option<Color>,
+    markdown_strong: Option<Color>,
+    markdown_list: Option<Color>,
+    markdown_list_enum: Option<Color>,
+}
+
+impl AppTheme {
+    fn builtin(dark: bool) -> Self {
+        Self {
+            dark,
+            t: tok::theme(dark),
+            accent: tok::accent(0, dark),
+            syntax: SyntaxTheme::neutral(dark),
+            markdown_emph: None,
+            markdown_strong: None,
+            markdown_list: None,
+            markdown_list_enum: None,
+        }
+    }
+}
+
+fn ansi_color(index: u32) -> Color {
+    const BASIC: [u32; 16] = [
+        0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
+        0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff,
+    ];
+    if index < 16 {
+        return Color::srgb(BASIC[index as usize]);
+    }
+    if index < 232 {
+        let value = index - 16;
+        let channel = |digits: u32| -> u8 {
+            if digits == 0 {
+                0
+            } else {
+                (digits * 40 + 55) as u8
+            }
+        };
+        return Color::srgb_u8(
+            channel(value / 36),
+            channel((value / 6) % 6),
+            channel(value % 6),
+        );
+    }
+    if index < 256 {
+        let grey = ((index - 232) * 10 + 8) as u8;
+        return Color::srgb_u8(grey, grey, grey);
+    }
+    Color::BLACK
+}
+
+fn resolve_v1_value(
+    value: &Value,
+    dark: bool,
+    defs: Option<&serde_json::Map<String, Value>>,
+    theme: &serde_json::Map<String, Value>,
+    depth: usize,
+) -> Option<Color> {
+    if depth > 16 {
+        return None;
+    }
+    match value {
+        Value::Object(map) => {
+            let mode = if dark { "dark" } else { "light" };
+            let inner = map.get(mode)?;
+            resolve_v1_value(inner, dark, defs, theme, depth + 1)
+        }
+        Value::String(name) => {
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("transparent") || name.eq_ignore_ascii_case("none") {
+                return Some(Color::TRANSPARENT);
+            }
+            if name.starts_with('#') {
+                return rune::hex(name);
+            }
+            if let Some(value) = defs.and_then(|defs| defs.get(name)) {
+                return resolve_v1_value(value, dark, defs, theme, depth + 1);
+            }
+            if let Some(value) = theme.get(name) {
+                return resolve_v1_value(value, dark, defs, theme, depth + 1);
+            }
+            None
+        }
+        Value::Number(number) => number.as_u64().map(|index| ansi_color(index as u32)),
+        _ => None,
+    }
+}
+
+fn parse_v1_theme(v: &Value, dark: bool) -> Result<HashMap<String, Color>, String> {
+    let theme = v
+        .get("theme")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "theme JSON has no \"theme\" object".to_owned())?;
+    let defs = v.get("defs").and_then(Value::as_object);
+    let mut colors = HashMap::new();
+    for key in theme.keys() {
+        if let Some(value) = theme.get(key)
+            && let Some(color) = resolve_v1_value(value, dark, defs, theme, 0)
+        {
+            colors.insert(key.clone(), color);
+        }
+    }
+    Ok(colors)
+}
+
+fn parse_flat_theme(v: &Value, dark: bool) -> Result<HashMap<String, Color>, String> {
+    let mode = if dark { "dark" } else { "light" };
+    let tokens = v
+        .get(mode)
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("theme JSON has no \"{mode}\" section"))?;
+    let palette = v.get("palette").and_then(Value::as_object);
+    let resolve = |value: &str| -> Option<Color> {
+        let value = value.trim();
+        if value.starts_with('#') {
+            rune::hex(value)
+        } else {
+            palette
+                .and_then(|palette| palette.get(value))
+                .and_then(Value::as_str)
+                .and_then(rune::hex)
+        }
+    };
+    let mut colors = HashMap::new();
+    for (key, value) in tokens {
+        if let Some(value) = value.as_str()
+            && let Some(color) = resolve(value)
+        {
+            colors.insert(key.clone(), color);
+        }
+    }
+    Ok(colors)
+}
+
+fn theme_from_colors(dark: bool, colors: &HashMap<String, Color>) -> AppTheme {
+    let base = AppTheme::builtin(dark);
+    let get = |names: &[&str]| -> Option<Color> {
+        names.iter().find_map(|name| colors.get(*name).copied())
+    };
+    let bg = get(&[
+        "background",
+        "background-base",
+        "v2-background-bg-base",
+        "color-v2-background-bg-base",
+    ])
+    .unwrap_or(base.t.bg);
+    let card = get(&[
+        "backgroundPanel",
+        "backgroundElement",
+        "background-raised-base",
+        "v2-background-bg-layer-02",
+        "v2-background-bg-layer-01",
+        "color-v2-background-bg-layer-02",
+        "color-v2-background-bg-layer-01",
+    ])
+    .unwrap_or(base.t.card);
+    let text = get(&[
+        "text",
+        "text-base",
+        "v2-text-text-base",
+        "color-v2-text-text-base",
+    ])
+    .unwrap_or(base.t.text);
+    let text_secondary = get(&[
+        "textMuted",
+        "text-weak",
+        "v2-text-text-muted",
+        "color-v2-text-text-muted",
+    ])
+    .unwrap_or(base.t.text_secondary);
+    let border = get(&[
+        "border",
+        "border-base",
+        "v2-border-border-base",
+        "color-v2-border-border-base",
+    ])
+    .unwrap_or(base.t.card_border);
+    let border_subtle = get(&[
+        "borderSubtle",
+        "border-weak-base",
+        "v2-border-border-muted",
+        "color-v2-border-border-muted",
+    ])
+    .unwrap_or(border);
+    let accent = get(&[
+        "primary",
+        "accent",
+        "v2-background-bg-accent",
+        "v2-text-text-accent",
+        "color-v2-text-text-accent",
+        "color-v2-icon-icon-accent",
+    ])
+    .unwrap_or(base.accent);
+    let hover = get(&[
+        "v2-overlay-simple-overlay-hover",
+        "color-v2-overlay-simple-overlay-hover",
+        "overlay-hover",
+    ])
+    .unwrap_or_else(|| {
+        if dark {
+            Color::WHITE.alpha(0.05)
+        } else {
+            Color::BLACK.alpha(0.06)
+        }
+    });
+    let press = get(&[
+        "v2-overlay-simple-overlay-pressed",
+        "color-v2-overlay-simple-overlay-pressed",
+        "overlay-pressed",
+    ])
+    .unwrap_or_else(|| {
+        if dark {
+            Color::WHITE.alpha(0.09)
+        } else {
+            Color::BLACK.alpha(0.1)
+        }
+    });
+    let t = Theme {
+        bg,
+        card,
+        card_border: border,
+        text,
+        text_secondary,
+        separator: border_subtle,
+        control_track: get(&["v2-background-bg-layer-03", "color-v2-background-bg-layer-03"])
+            .unwrap_or(border_subtle),
+        control_off: get(&["v2-background-bg-layer-03", "color-v2-background-bg-layer-03"])
+            .unwrap_or(border_subtle),
+        indicator: get(&["backgroundElement", "v2-background-bg-layer-01"])
+            .unwrap_or(card),
+        knob: get(&["knob"]).unwrap_or(text),
+        hover,
+        press,
+        shadow: Color::BLACK.alpha(if dark { 0.42 } else { 0.16 }),
+        shadow_soft: Color::BLACK.alpha(if dark { 0.28 } else { 0.07 }),
+        edge: Color::BLACK.alpha(if dark { 0.3 } else { 0.2 }),
+        knob_shadow: Color::BLACK.alpha(0.3),
+    };
+    let mut syntax = SyntaxTheme::neutral(dark);
+    for (kind, names) in [
+        (Syntax::Keyword, &["syntaxKeyword"][..]),
+        (Syntax::String, &["syntaxString"][..]),
+        (Syntax::Number, &["syntaxNumber"][..]),
+        (Syntax::Comment, &["syntaxComment"][..]),
+        (Syntax::Type, &["syntaxType"][..]),
+        (Syntax::Function, &["syntaxFunction"][..]),
+        (Syntax::Variable, &["syntaxVariable"][..]),
+        (Syntax::Punctuation, &["syntaxPunctuation"][..]),
+        (Syntax::Operator, &["syntaxOperator"][..]),
+        (Syntax::Heading, &["markdownHeading"][..]),
+        (Syntax::Link, &["markdownLinkText", "markdownLink"][..]),
+    ] {
+        if let Some(color) = get(names) {
+            syntax = syntax.with(kind, color);
+        }
+    }
+    AppTheme {
+        dark,
+        t,
+        accent,
+        syntax,
+        markdown_emph: get(&["markdownEmph", "emphasis"]),
+        markdown_strong: get(&["markdownStrong", "strong"]),
+        markdown_list: get(&["markdownListItem", "listItem"]),
+        markdown_list_enum: get(&["markdownListEnumeration", "listEnumeration"]),
+    }
+}
+
+fn load_theme_file(path: &Path, dark: bool) -> Result<AppTheme, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|error| format!("Could not read theme {}: {error}", path.display()))?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("Invalid JSON in {}: {error}", path.display()))?;
+    let colors = if value.get("theme").and_then(Value::as_object).is_some() {
+        parse_v1_theme(&value, dark)?
+    } else if value.get("dark").and_then(Value::as_object).is_some()
+        || value.get("light").and_then(Value::as_object).is_some()
+    {
+        parse_flat_theme(&value, dark)?
+    } else {
+        return Err(format!(
+            "Unsupported theme format in {} (expected OpenCode theme JSON or Rune theme JSON)",
+            path.display()
+        ));
+    };
+    Ok(theme_from_colors(dark, &colors))
+}
+
+fn load_app_theme(settings: &AppSettings) -> (AppTheme, Option<String>) {
+    let Some(path) = settings.theme_file.as_ref() else {
+        return (AppTheme::builtin(settings.dark), None);
+    };
+    match load_theme_file(path, settings.dark) {
+        Ok(theme) => (theme, None),
+        Err(error) => (AppTheme::builtin(settings.dark), Some(error)),
+    }
+}
+
+fn named_family(name: Option<&str>) -> Family {
+    let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) else {
+        return Family::Sans;
+    };
+    static NAMED: std::sync::OnceLock<Mutex<HashMap<String, &'static str>>> =
+        std::sync::OnceLock::new();
+    let mut cache = NAMED
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let leaked = *cache
+        .entry(name.to_owned())
+        .or_insert_with(|| Box::leak(name.to_owned().into_boxed_str()));
+    Family::Named(leaked)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Styles {
+    ui_body: TextStyle,
+    ui_label: TextStyle,
+    ui_section: TextStyle,
+    ui_title: TextStyle,
+    conversation: TextStyle,
+    conversation_mono: TextStyle,
+    composer: TextStyle,
+}
+
+impl Styles {
+    fn from_settings(settings: &AppSettings) -> Self {
+        let ui = clamp_text_size(settings.ui_size, 13.0);
+        let conversation = clamp_text_size(settings.conversation_size, 13.0);
+        let composer = clamp_text_size(settings.composer_size, 13.0);
+        let ui_style = |scale: f32, weight: f32| {
+            let size = ui * scale;
+            TextStyle::new(size, weight).lh(size * 1.25)
+        };
+        Self {
+            ui_body: ui_style(1.0, 400.0),
+            ui_label: ui_style(12.0 / 13.0, 500.0),
+            ui_section: ui_style(11.5 / 13.0, 600.0),
+            ui_title: ui_style(1.0, 600.0),
+            conversation: TextStyle::new(conversation, 400.0)
+                .family(named_family(settings.conversation_font.as_deref()))
+                .lh(conversation * (18.0 / 13.0)),
+            conversation_mono: TextStyle::new(conversation, 400.0)
+                .family(Family::Mono)
+                .lh(conversation * (17.0 / 13.0)),
+            composer: TextStyle::new(composer, 400.0)
+                .family(named_family(settings.composer_font.as_deref()))
+                .lh(composer * (18.0 / 13.0)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Look {
+    theme: AppTheme,
+    styles: Styles,
+}
+
+fn quote_family(name: &str) -> String {
+    let escapes = name.bytes().filter(|byte| matches!(byte, b'\\' | b'"')).count();
+    let mut out = String::with_capacity(name.len() + escapes + 2);
+    out.push('"');
+    for ch in name.chars() {
+        if matches!(ch, '\\' | '"') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+fn css_font(name: Option<&str>, default: &str) -> String {
+    match name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) if name == default => default.to_owned(),
+        Some(name) => format!("{}, {default}", quote_family(name)),
+        None => default.to_owned(),
+    }
+}
+
+fn apply_font_families(settings: &AppSettings, tx: &mut Tx) {
+    let ui = css_font(settings.ui_font.as_deref(), "Inter");
+    let mono = css_font(settings.mono_font.as_deref(), "ui-monospace");
+    tx.set_font_families(ui, mono);
+}
+
 struct Cmd {
     id: u64,
     request: Request,
@@ -95,6 +667,15 @@ struct Services {
     res_tx: mpsc::Sender<Res>,
 }
 
+#[derive(Default)]
+struct Pickers {
+    ui: rune_kit::ComboboxState,
+    composer: rune_kit::ComboboxState,
+    conversation: rune_kit::ComboboxState,
+    mono: rune_kit::ComboboxState,
+    theme: rune_kit::ComboboxState,
+}
+
 struct State {
     services: Option<Services>,
     cmd_tx: mpsc::Sender<Cmd>,
@@ -112,12 +693,29 @@ struct State {
     open_blocks: HashSet<String>,
     composer: TextEdit,
     error: Option<String>,
+    settings: AppSettings,
+    styles: Styles,
+    app_theme: AppTheme,
+    theme_files: Vec<ThemeFile>,
+    settings_error: Option<String>,
+    show_settings: bool,
+    font_options: Vec<rune_kit::ComboboxOption>,
+    mono_font_options: Vec<rune_kit::ComboboxOption>,
+    font_options_loaded: bool,
+    pickers: Pickers,
+    runtime_style_applied: bool,
 }
 
 impl State {
     fn new(client: EchochamberClient) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (res_tx, res_rx) = mpsc::channel();
+        let settings = load_settings();
+        let (app_theme, settings_error) = load_app_theme(&settings);
+        let styles = Styles::from_settings(&settings);
+        let ui_font = css_font(settings.ui_font.as_deref(), "Inter");
+        let mono_font = css_font(settings.mono_font.as_deref(), "ui-monospace");
+        rune::text::choose_families(&ui_font, &mono_font);
         Self {
             services: Some(Services {
                 client,
@@ -139,7 +737,69 @@ impl State {
             open_blocks: HashSet::new(),
             composer: TextEdit::default(),
             error: None,
+            settings,
+            styles,
+            app_theme,
+            theme_files: discover_theme_files(),
+            settings_error,
+            show_settings: false,
+            font_options: Vec::new(),
+            mono_font_options: Vec::new(),
+            font_options_loaded: false,
+            pickers: Pickers::default(),
+            runtime_style_applied: false,
         }
+    }
+
+    fn look(&self) -> Look {
+        Look {
+            theme: self.app_theme,
+            styles: self.styles,
+        }
+    }
+
+    fn ensure_font_options(&mut self) {
+        if self.font_options_loaded {
+            return;
+        }
+        let mut all = vec![rune_kit::ComboboxOption::new(
+            DEFAULT_FONT_ID,
+            "Default (Inter)",
+        )];
+        let mut mono = vec![rune_kit::ComboboxOption::new(
+            DEFAULT_FONT_ID,
+            "Default (System Mono)",
+        )];
+        for family in rune::text::installed_families() {
+            let weights = family.weights().len();
+            let kind = if family.monospace() {
+                "Monospace"
+            } else {
+                "Proportional"
+            };
+            let detail = format!("{kind} · {weights} weights");
+            let option = rune_kit::ComboboxOption::new(family.name(), family.name()).detail(detail);
+            all.push(option.clone());
+            if family.monospace() {
+                mono.push(option);
+            }
+        }
+        let add_current = |options: &mut Vec<rune_kit::ComboboxOption>, current: Option<&str>| {
+            if let Some(name) = current {
+                if !options.iter().any(|option| option.id == name) {
+                    options.push(
+                        rune_kit::ComboboxOption::new(name, name).detail("Not installed · fallback"),
+                    );
+                }
+            }
+        };
+        add_current(&mut all, self.settings.ui_font.as_deref());
+        add_current(&mut all, self.settings.composer_font.as_deref());
+        add_current(&mut all, self.settings.conversation_font.as_deref());
+        add_current(&mut mono, self.settings.mono_font.as_deref());
+        self.font_options = all;
+        self.mono_font_options = mono;
+        self.font_options_loaded = true;
     }
 
     /// Queues `request` unless the same one is already in flight.
@@ -265,6 +925,15 @@ fn set_if_changed<T: PartialEq>(slot: &mut T, value: T, changed: &mut bool) {
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    if !s.runtime_style_applied {
+        s.runtime_style_applied = true;
+        apply_font_families(&s.settings, tx);
+        tx.set_color_scheme(if s.settings.dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        });
+    }
     while let Ok(Res { cmd, result }) = s.res_rx.try_recv() {
         s.pending.remove(&cmd.id);
         let ok = result.is_ok();
@@ -338,7 +1007,61 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+fn open_settings(s: &mut State) {
+    s.show_settings = true;
+    s.pickers.theme.close();
+    s.ensure_font_options();
+    s.theme_files = discover_theme_files();
+}
+
+fn apply_settings_changes(s: &mut State, tx: &mut Tx) {
+    s.styles = Styles::from_settings(&s.settings);
+    let (app_theme, theme_error) = load_app_theme(&s.settings);
+    s.app_theme = app_theme;
+    let save_error = save_settings(&s.settings).err();
+    s.settings_error = theme_error.or(save_error);
+    apply_font_families(&s.settings, tx);
+    tx.set_color_scheme(if s.settings.dark {
+        ColorScheme::Dark
+    } else {
+        ColorScheme::Light
+    });
+}
+
+#[derive(Clone, Copy)]
+enum SizeField {
+    Ui,
+    Conversation,
+    Composer,
+}
+
+fn adjust_text_size(s: &mut State, delta: f32, tx: &mut Tx, field: SizeField) {
+    let slot = match field {
+        SizeField::Ui => &mut s.settings.ui_size,
+        SizeField::Conversation => &mut s.settings.conversation_size,
+        SizeField::Composer => &mut s.settings.composer_size,
+    };
+    *slot = clamp_text_size(*slot + delta, 13.0).round();
+    apply_settings_changes(s, tx);
+}
+
+fn reset_settings(s: &mut State, tx: &mut Tx) {
+    s.settings = AppSettings::default();
+    apply_settings_changes(s, tx);
+    s.pickers.ui.close();
+    s.pickers.composer.close();
+    s.pickers.conversation.close();
+    s.pickers.mono.close();
+    s.pickers.theme.close();
+}
+
+fn reload_themes(s: &mut State, tx: &mut Tx) {
+    s.theme_files = discover_theme_files();
+    apply_settings_changes(s, tx);
+}
+
 fn open_session(s: &mut State, session_id: String) {
+    s.show_settings = false;
     s.open_session = Some(session_id.clone());
     s.session = None;
     s.messages.clear();
@@ -370,24 +1093,26 @@ fn send_prompt(s: &mut State) {
     });
 }
 
-fn heading(label: &str, t: Theme) -> El {
+fn heading(label: &str, l: Look) -> El {
+    let t = l.theme.t;
     row()
-        .h(28.0)
+        .min_h(28.0)
         .px(10.0)
         .center_y()
-        .child(text(label).font(type_::TITLE).color(t.text))
+        .child(text(label).font(l.styles.ui_title).color(t.text))
 }
 
-fn item(key: String, label: String, t: Theme) -> El {
+fn item(key: String, label: String, l: Look) -> El {
+    let t = l.theme.t;
     row()
         .key(key)
-        .h(32.0)
+        .min_h(32.0)
         .px(10.0)
         .center_y()
         .radius(6.0)
         .child(
             text(label)
-                .font(type_::BODY)
+                .font(l.styles.ui_body)
                 .color(t.text)
                 .grow(1.0)
                 .min_w(0.0)
@@ -395,17 +1120,17 @@ fn item(key: String, label: String, t: Theme) -> El {
         )
 }
 
-fn running_sessions(running: &[Session], t: Theme) -> El {
+fn running_sessions(running: &[Session], l: Look) -> El {
     let mut root = col();
-    root = root.child(heading("Running", t));
+    root = root.child(heading("Running", l));
     if running.is_empty() {
-        root = root.child(note("No running sessions", t));
+        root = root.child(note("No running sessions", l));
     }
 
     for session in running {
         let label = session.title.clone().unwrap_or_else(|| session.id.clone());
         let id = session.id.clone();
-        let new_item = item(format!("session-{}", session.id), label, t)
+        let new_item = item(format!("session-{}", session.id), label, l)
             .on_press(move |s: &mut State| open_session(s, id.clone()));
 
         root = root.child(new_item);
@@ -413,18 +1138,19 @@ fn running_sessions(running: &[Session], t: Theme) -> El {
     root
 }
 
-fn projects_list(s: &State, t: Theme) -> El {
+fn projects_list(s: &State, l: Look) -> El {
+    let t = l.theme.t;
     let mut root = col();
-    root = root.child(heading("Projects", t));
+    root = root.child(heading("Projects", l));
     if s.projects.is_empty() {
-        root = root.child(note("No projects", t));
+        root = root.child(note("No projects", l));
     }
     for project in &s.projects {
         let label = project
             .name
             .clone()
             .or_else(|| {
-                std::path::Path::new(&project.canonical)
+                Path::new(&project.canonical)
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
             })
@@ -435,19 +1161,19 @@ fn projects_list(s: &State, t: Theme) -> El {
         root = root.child(
             row()
                 .key(format!("project-{}", project.id))
-                .h(32.0)
+                .min_h(32.0)
                 .px(10.0)
                 .gap(6.0)
                 .center_y()
                 .radius(6.0)
                 .child(
                     text(if open { "▾" } else { "▸" })
-                        .font(type_::LABEL)
+                        .font(l.styles.ui_label)
                         .color(t.text_secondary),
                 )
                 .child(
                     text(label)
-                        .font(type_::BODY)
+                        .font(l.styles.ui_body)
                         .color(t.text)
                         .grow(1.0)
                         .min_w(0.0)
@@ -459,8 +1185,8 @@ fn projects_list(s: &State, t: Theme) -> El {
             continue;
         }
         match s.project_sessions.get(&id) {
-            None => root = root.child(note("Loading…", t)),
-            Some(items) if items.is_empty() => root = root.child(note("No sessions", t)),
+            None => root = root.child(note("Loading…", l)),
+            Some(items) if items.is_empty() => root = root.child(note("No sessions", l)),
             Some(items) => {
                 let mut nested = col().w_full().min_w(0.0).gap(2.0).padding(4.0);
                 for ps in items {
@@ -473,7 +1199,7 @@ fn projects_list(s: &State, t: Theme) -> El {
                     nested = nested.child(
                         row()
                             .key(format!("project-session-{}-{}", id, ps.session.id))
-                            .h(30.0)
+                            .min_h(30.0)
                             .px(8.0)
                             .gap(6.0)
                             .center_y()
@@ -481,7 +1207,7 @@ fn projects_list(s: &State, t: Theme) -> El {
                             .child(el().w(10.0).h(1.0))
                             .child(
                                 text(session_label)
-                                    .font(type_::BODY)
+                                    .font(l.styles.ui_body)
                                     .color(t.text)
                                     .grow(1.0)
                                     .min_w(0.0)
@@ -497,11 +1223,11 @@ fn projects_list(s: &State, t: Theme) -> El {
     root
 }
 
-fn note(label: &str, t: Theme) -> El {
+fn note(label: &str, l: Look) -> El {
     row().padding(10.0).child(
         text(label.to_owned())
-            .font(type_::LABEL)
-            .color(t.text_secondary)
+            .font(l.styles.ui_label)
+            .color(l.theme.t.text_secondary)
             .max_lines(2),
     )
 }
@@ -619,6 +1345,7 @@ fn scan_inline_emphasis(
     mut index: usize,
     end: usize,
     spans: &mut Vec<Span>,
+    theme: &AppTheme,
 ) {
     let bytes = line.as_bytes();
     while index < end {
@@ -655,15 +1382,22 @@ fn scan_inline_emphasis(
                     line_offset + close + open_len,
                 );
                 match open_len {
-                    1 => span.italic = true,
-                    2 => span.weight = Some(700.0),
+                    1 => {
+                        span.italic = true;
+                        span.color = theme.markdown_emph;
+                    }
+                    2 => {
+                        span.weight = Some(700.0);
+                        span.color = theme.markdown_strong;
+                    }
                     _ => {
                         span.weight = Some(700.0);
                         span.italic = true;
+                        span.color = theme.markdown_strong.or(theme.markdown_emph);
                     }
                 }
                 spans.push(span);
-                scan_inline_emphasis(line, line_offset, after_open, close, spans);
+                scan_inline_emphasis(line, line_offset, after_open, close, spans, theme);
                 index = close + open_len;
                 continue;
             }
@@ -674,7 +1408,7 @@ fn scan_inline_emphasis(
     }
 }
 
-fn extra_markdown_spans(body: &str, accent: rune::Color) -> Vec<Span> {
+fn extra_markdown_spans(body: &str, theme: &AppTheme) -> Vec<Span> {
     let mut spans = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     let mut offset = 0usize;
@@ -698,36 +1432,51 @@ fn extra_markdown_spans(body: &str, accent: rune::Color) -> Vec<Span> {
             .count();
         let mut scan_start = indent;
         if let Some((start, end)) = list_marker_range(line, indent) {
+            let ordered = line.as_bytes()[start].is_ascii_digit();
             let mut span = Span::new(line_offset + start, line_offset + end);
-            span.color = Some(accent);
+            span.color = Some(if ordered {
+                theme
+                    .markdown_list_enum
+                    .or(theme.markdown_list)
+                    .unwrap_or(theme.accent)
+            } else {
+                theme.markdown_list.unwrap_or(theme.accent)
+            });
             span.weight = Some(600.0);
             spans.push(span);
             scan_start = end;
         }
-        scan_inline_emphasis(line, line_offset, scan_start, line.len(), &mut spans);
+        scan_inline_emphasis(
+            line,
+            line_offset,
+            scan_start,
+            line.len(),
+            &mut spans,
+            theme,
+        );
     }
     spans
 }
 
-fn highlighted_text(key: String, body: &str, mono: bool, t: Theme, width: f32) -> El {
+fn highlighted_text(key: String, body: &str, mono: bool, l: Look, width: f32) -> El {
     let base = Highlighter::builtin().shared_spans(
         Some("markdown"),
         body,
-        &SyntaxTheme::neutral(true),
+        &l.theme.syntax,
         0,
     );
     let mut spans = base.to_vec();
-    spans.extend(extra_markdown_spans(body, tok::accent(0, true)));
+    spans.extend(extra_markdown_spans(body, &l.theme));
     let spans: Rc<[Span]> = rune::text::flatten_spans(&spans).into();
     let font = if mono {
-        type_::BODY.mono().lh(17.0)
+        l.styles.conversation_mono
     } else {
-        type_::BODY.lh(18.0)
+        l.styles.conversation
     };
     text(body.to_owned())
         .key(key)
         .font(font)
-        .color(t.text)
+        .color(l.theme.t.text)
         .selectable(true)
         .wrap_anywhere()
         .spans_shared(spans)
@@ -792,8 +1541,7 @@ fn table_alignments(line: &str) -> Option<Vec<TableAlign>> {
     Some(aligns)
 }
 
-fn table_max_chars(width: f32) -> usize {
-    let font = type_::BODY.mono().lh(17.0);
+fn table_max_chars(width: f32, font: TextStyle) -> usize {
     let sample_width = |text: &str| {
         let count = text.chars().count();
         (count > 0).then(|| rune::text::advance(text, font) / count as f32)
@@ -1000,7 +1748,12 @@ fn format_table(
     out
 }
 
-fn parse_table(lines: &[&str], start: usize, width: f32) -> Option<(String, usize)> {
+fn parse_table(
+    lines: &[&str],
+    start: usize,
+    width: f32,
+    font: TextStyle,
+) -> Option<(String, usize)> {
     if start + 1 >= lines.len() {
         return None;
     }
@@ -1023,7 +1776,7 @@ fn parse_table(lines: &[&str], start: usize, width: f32) -> Option<(String, usiz
         index += 1;
     }
     Some((
-        format_table(&header, &aligns, &rows, table_max_chars(width)),
+        format_table(&header, &aligns, &rows, table_max_chars(width, font)),
         index,
     ))
 }
@@ -1038,7 +1791,7 @@ fn fence_start(line: &str) -> Option<(char, usize)> {
     (count >= 3).then_some((marker, count))
 }
 
-fn message_parts(body: &str, width: f32) -> Vec<MessagePart> {
+fn message_parts(body: &str, width: f32, font: TextStyle) -> Vec<MessagePart> {
     let lines: Vec<&str> = body.split('\n').collect();
     let mut parts = Vec::new();
     let mut text = String::new();
@@ -1068,7 +1821,7 @@ fn message_parts(body: &str, width: f32) -> Vec<MessagePart> {
             index += 1;
             continue;
         }
-        if let Some((table, next)) = parse_table(&lines, index, width) {
+        if let Some((table, next)) = parse_table(&lines, index, width, font) {
             any_table = true;
             if !text.trim().is_empty() {
                 parts.push(MessagePart::Text(std::mem::take(&mut text)));
@@ -1095,25 +1848,26 @@ fn message_parts(body: &str, width: f32) -> Vec<MessagePart> {
     }
 }
 
-fn highlighted(key: String, body: &str, t: Theme, width: f32) -> El {
-    let parts = message_parts(body, width);
+fn highlighted(key: String, body: &str, l: Look, width: f32) -> El {
+    let parts = message_parts(body, width, l.styles.conversation_mono);
     if parts.len() == 1
         && let MessagePart::Text(text) = &parts[0]
     {
-        return highlighted_text(key, text, false, t, width);
+        return highlighted_text(key, text, false, l, width);
     }
     let mut root = col().w_full().min_w(0.0).gap(8.0);
     for (index, part) in parts.iter().enumerate() {
         let part_key = format!("{key}:{index}");
         root = root.child(match part {
-            MessagePart::Text(text) => highlighted_text(part_key, text, false, t, width),
-            MessagePart::Table(table) => highlighted_text(part_key, table, true, t, width),
+            MessagePart::Text(text) => highlighted_text(part_key, text, false, l, width),
+            MessagePart::Table(table) => highlighted_text(part_key, table, true, l, width),
         });
     }
     root
 }
 
-fn bubble(key: String, author: &str, body: &str, t: Theme, width: f32) -> El {
+fn bubble(key: String, author: &str, body: &str, l: Look, width: f32) -> El {
+    let t = l.theme.t;
     let content_width = (width - 24.0).max(80.0);
     col()
         .w_full()
@@ -1122,8 +1876,12 @@ fn bubble(key: String, author: &str, body: &str, t: Theme, width: f32) -> El {
         .padding(12.0)
         .radius(8.0)
         .fill(t.card)
-        .child(text(author).font(type_::LABEL).color(t.text_secondary))
-        .child(highlighted(key, body, t, content_width))
+        .child(
+            text(author)
+                .font(l.styles.ui_label)
+                .color(t.text_secondary),
+        )
+        .child(highlighted(key, body, l, content_width))
 }
 
 fn fence(lang: &str, body: &str) -> String {
@@ -1407,7 +2165,8 @@ fn toggle_drawer(s: &mut State, key: String) {
     }
 }
 
-fn drawer_header(key: &str, label: String, open: bool, t: Theme) -> El {
+fn drawer_header(key: &str, label: String, open: bool, l: Look) -> El {
+    let t = l.theme.t;
     let toggle = key.to_owned();
     row()
         .key(format!("drawer-{key}"))
@@ -1420,12 +2179,12 @@ fn drawer_header(key: &str, label: String, open: bool, t: Theme) -> El {
         .fill(t.card)
         .child(
             text(if open { "▾" } else { "▸" })
-                .font(type_::LABEL)
+                .font(l.styles.ui_label)
                 .color(t.text_secondary),
         )
         .child(
             text(label)
-                .font(type_::LABEL)
+                .font(l.styles.ui_label)
                 .color(t.text_secondary)
                 .grow(1.0)
                 .min_w(0.0)
@@ -1439,11 +2198,12 @@ fn drawer(
     key: String,
     label: String,
     open: bool,
-    t: Theme,
+    l: Look,
     width: f32,
     body: impl FnOnce() -> String,
 ) -> El {
-    let header = drawer_header(&key, label, open, t);
+    let t = l.theme.t;
+    let header = drawer_header(&key, label, open, l);
     let mut block = col().w_full().min_w(0.0).gap(4.0).child(header);
     if open {
         let body = body();
@@ -1456,7 +2216,7 @@ fn drawer(
                     .padding(12.0)
                     .radius(6.0)
                     .fill(t.card)
-                    .child(highlighted(format!("md-{key}"), &body, t, body_width)),
+                    .child(highlighted(format!("md-{key}"), &body, l, body_width)),
             );
         }
     }
@@ -1595,7 +2355,7 @@ fn conversation_descriptors(messages: &[SessionMessage]) -> Vec<ConversationRow>
 fn conversation_row(
     s: &State,
     descriptor: &ConversationRow,
-    t: Theme,
+    l: Look,
     width: f32,
 ) -> El {
     match &descriptor.kind {
@@ -1603,18 +2363,18 @@ fn conversation_row(
             .messages
             .get(*message)
             .and_then(|message| message.text.as_deref())
-            .map(|body| bubble(descriptor.key.clone(), "You", body, t, width))
+            .map(|body| bubble(descriptor.key.clone(), "You", body, l, width))
             .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
         ConversationRowKind::AssistantText { message, part } => s
             .messages
             .get(*message)
             .and_then(|message| message.content.get(*part))
             .and_then(|part| part.text.as_deref())
-            .map(|body| bubble(descriptor.key.clone(), "Assistant", body, t, width))
+            .map(|body| bubble(descriptor.key.clone(), "Assistant", body, l, width))
             .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
         ConversationRowKind::Group { parts, label } => {
             let open = s.open_blocks.contains(&descriptor.key);
-            let header = drawer_header(&descriptor.key, label.clone(), open, t);
+            let header = drawer_header(&descriptor.key, label.clone(), open, l);
             let mut block = col().w_full().min_w(0.0).gap(4.0).child(header);
             if open {
                 let step_width = (width - 16.0).max(100.0);
@@ -1636,7 +2396,7 @@ fn conversation_row(
                                 step_key,
                                 "Thinking".to_owned(),
                                 step_open,
-                                t,
+                                l,
                                 step_width,
                                 move || body.unwrap_or_default(),
                             ));
@@ -1647,7 +2407,7 @@ fn conversation_row(
                                 step_key,
                                 label,
                                 step_open,
-                                t,
+                                l,
                                 step_width,
                                 || tool_markdown(part),
                             ));
@@ -1662,7 +2422,7 @@ fn conversation_row(
     }
 }
 
-fn messages_view(s: &State, t: Theme, width: f32) -> El {
+fn messages_view(s: &State, l: Look, width: f32) -> El {
     let scroll = col()
         .key("messages-scroll")
         .w(width)
@@ -1678,7 +2438,7 @@ fn messages_view(s: &State, t: Theme, width: f32) -> El {
                 .w_full()
                 .min_w(0.0)
                 .padding(24.0)
-                .child(note("No messages yet", t)),
+                .child(note("No messages yet", l)),
         );
     }
     let descriptors = Rc::new(conversation_descriptors(&s.messages));
@@ -1702,21 +2462,22 @@ fn messages_view(s: &State, t: Theme, width: f32) -> El {
                 }
             },
             move |s: &State, i| match descriptors.get(i) {
-                Some(descriptor) => conversation_row(s, descriptor, t, text_width),
+                Some(descriptor) => conversation_row(s, descriptor, l, text_width),
                 None => el(),
             },
         );
     scroll.child(rows)
 }
 
-fn composer(s: &State, t: Theme) -> El {
+fn composer(s: &State, l: Look) -> El {
+    let t = l.theme.t;
     let spans = Highlighter::builtin().shared_spans(
         Some("markdown"),
         &s.composer.text,
-        &SyntaxTheme::neutral(true),
+        &l.theme.syntax,
         0,
     );
-    let field = text_input(&s.composer, type_::BODY)
+    let field = text_input(&s.composer, l.styles.composer)
         .key("composer")
         .label("Message")
         .placeholder("Message…", t.text_secondary)
@@ -1724,7 +2485,7 @@ fn composer(s: &State, t: Theme) -> El {
         .single_line()
         .grow(1.0)
         .min_w(0.0)
-        .h(40.0)
+        .h((l.styles.composer.line_px() + 22.0).max(40.0))
         .padding(10.0)
         .radius(8.0)
         .fill(t.bg)
@@ -1733,12 +2494,14 @@ fn composer(s: &State, t: Theme) -> El {
         .on_submit(|s: &mut State, _| send_prompt(s));
     let send = el()
         .key("send")
-        .h(40.0)
+        .h((l.styles.composer.line_px() + 22.0)
+            .max(l.styles.ui_label.line_px() + 22.0)
+            .max(40.0))
         .px(16.0)
         .center()
         .radius(8.0)
-        .fill(tok::accent(0, true))
-        .child(text("Send").font(type_::LABEL).color(t.bg))
+        .fill(l.theme.accent)
+        .child(text("Send").font(l.styles.ui_label).color(t.bg))
         .on_press(|s: &mut State| send_prompt(s));
     row()
         .key("composer")
@@ -1751,7 +2514,8 @@ fn composer(s: &State, t: Theme) -> El {
         .child(send)
 }
 
-fn session_view(s: &State, session_id: &str, t: Theme, width: f32) -> El {
+fn session_view(s: &State, session_id: &str, l: Look, width: f32) -> El {
+    let t = l.theme.t;
     let title = s
         .session
         .as_ref()
@@ -1766,18 +2530,565 @@ fn session_view(s: &State, session_id: &str, t: Theme, width: f32) -> El {
         .child(
             row()
                 .w_full()
-                .h(52.0)
+                .min_h(52.0)
                 .px(24.0)
+                .py(12.0)
                 .center_y()
                 .fill(t.card)
-                .child(text(title).font(type_::TITLE).color(t.text).max_lines(1)),
+                .child(text(title).font(l.styles.ui_title).color(t.text).max_lines(1)),
         )
-        .child(messages_view(s, t, width))
-        .child(composer(s, t))
+        .child(messages_view(s, l, width))
+        .child(composer(s, l))
+}
+
+fn settings_kit(l: Look) -> rune_kit::Kit {
+    let t = l.theme.t;
+    let dark = l.theme.dark;
+    let mut k = rune_kit::Kit::neutral(dark);
+    k.dark = dark;
+    k.c.page = t.bg;
+    k.c.bg_base = t.bg;
+    k.c.bg_deep = t.bg;
+    k.c.layer_01 = t.card;
+    k.c.layer_02 = t.card;
+    k.c.layer_03 = t.card;
+    k.c.layer_04 = t.card;
+    k.c.bg_inverse = t.text;
+    k.c.bg_contrast = t.card;
+    k.c.bg_button_neutral = t.card;
+    k.c.bg_icon_button_contrast = t.card;
+    k.c.bg_accent = l.theme.accent;
+    k.c.submit_fg = t.bg;
+    k.c.text_base = t.text;
+    k.c.text_strong = t.text;
+    k.c.text_muted = t.text_secondary;
+    k.c.text_weak = t.text_secondary;
+    k.c.text_faint = t.text_secondary;
+    k.c.text_accent = l.theme.accent;
+    k.c.text_inverse = t.bg;
+    k.c.text_contrast = t.text;
+    k.c.icon_base = t.text;
+    k.c.icon_muted = t.text_secondary;
+    k.c.icon_faint = t.text_secondary;
+    k.c.icon_accent = l.theme.accent;
+    k.c.icon_inverse = t.bg;
+    k.c.icon_contrast = t.text;
+    k.c.border_muted = t.separator;
+    k.c.border_base = t.card_border;
+    k.c.border_strong = t.card_border;
+    k.c.border_focus = l.theme.accent;
+    k.c.border_weak = t.separator;
+    k.c.border_hover = t.card_border;
+    k.c.border_active = l.theme.accent;
+    k.c.hover = t.hover;
+    k.c.pressed = t.press;
+    k.c.scrim = Color::BLACK.alpha(0.35);
+    k.c.knob = t.knob;
+    k.c.knob_on = t.knob;
+    k.c.surface_base = t.card;
+    k.c.surface_weak = t.bg;
+    k.c.surface_hover = t.hover;
+    k.c.surface_raised = t.card;
+    k.c.surface_raised_base = t.card;
+    k.c.surface_raised_hover = t.card;
+    k.c.surface_float = t.card;
+    k.c.surface_disabled = t.bg;
+    k.c.std_border = t.card_border;
+    k.c.std_icon = t.text;
+    k.c.std_icon_invert = t.bg;
+    k.c.std_icon_strong = t.text;
+    k.c.std_text = t.text;
+    let ui = l.styles.ui_body;
+    k.ty.ui = ui;
+    k.ty.ui_medium = TextStyle {
+        weight: 500.0,
+        ..ui
+    };
+    k.ty.ui_compact = TextStyle {
+        line_height: ui.size * 1.25,
+        ..ui
+    };
+    k.ty.small = l.styles.ui_label;
+    k.ty.small_medium = TextStyle {
+        weight: 500.0,
+        ..l.styles.ui_label
+    };
+    k.ty.body = ui;
+    k.ty.body_medium = TextStyle {
+        weight: 500.0,
+        ..ui
+    };
+    k.ty.text_small = ui;
+    k.ty.text_small_medium = TextStyle {
+        weight: 500.0,
+        ..ui
+    };
+    k.ty.text_xsmall = l.styles.ui_label;
+    k.ty.text_xsmall_medium = TextStyle {
+        weight: 500.0,
+        ..l.styles.ui_label
+    };
+    k.ty.mono = TextStyle::new(ui.size, 400.0)
+        .family(Family::Mono)
+        .lh(ui.line_px());
+    k
+}
+
+fn settings_section(key: &str, title: &str, rows: Vec<El>, l: Look) -> El {
+    let t = l.theme.t;
+    let mut card = col()
+        .w_full()
+        .min_w(0.0)
+        .padding(4.0)
+        .radius(10.0)
+        .fill(t.card)
+        .border(1.0, t.card_border);
+    for (index, row) in rows.into_iter().enumerate() {
+        if index > 0 {
+            card = card.child(
+                el().h(1.0).mx(12.0).fill(t.separator).a11y_hidden(),
+            );
+        }
+        card = card.child(row);
+    }
+    col()
+        .key(format!("settings-section-{key}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            text(title)
+                .font(l.styles.ui_section)
+                .color(t.text_secondary)
+                .ml(8.0),
+        )
+        .child(card)
+}
+
+fn settings_row(key: &str, label: &str, control: El, l: Look) -> El {
+    let t = l.theme.t;
+    row()
+        .key(format!("settings-row-{key}"))
+        .w_full()
+        .min_w(0.0)
+        .min_h(44.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(12.0)
+        .center_y()
+        .justify_between()
+        .child(
+            text(label)
+                .font(l.styles.ui_body)
+                .color(t.text)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(control)
+}
+
+fn settings_button(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    selected: bool,
+    l: Look,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let t = l.theme.t;
+    el()
+        .key(key.into())
+        .min_h(28.0)
+        .px(10.0)
+        .py(4.0)
+        .center()
+        .radius(6.0)
+        .fill(if selected {
+            l.theme.accent.alpha(0.18)
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(1.0, if selected { l.theme.accent } else { t.card_border })
+        .hover(t.hover)
+        .press(t.press)
+        .focusable(true)
+        .child(
+            text(label.into())
+                .font(l.styles.ui_label)
+                .color(if selected { t.text } else { t.text_secondary }),
+        )
+        .on_press(move |s: &mut State, tx: &mut Tx| on_press(s, tx))
+}
+
+fn format_size(value: f32) -> String {
+    if (value.fract()).abs() < 0.05 {
+        format!("{value:.0} pt")
+    } else {
+        format!("{value:.1} pt")
+    }
+}
+
+fn settings_stepper(key: &str, value: f32, field: SizeField, l: Look) -> El {
+    let t = l.theme.t;
+    row()
+        .key(format!("settings-stepper-{key}"))
+        .gap(6.0)
+        .center_y()
+        .child(settings_button(
+            format!("{key}-minus"),
+            "−",
+            false,
+            l,
+            move |s, tx| adjust_text_size(s, -1.0, tx, field),
+        ))
+        .child(
+            row()
+                .w((l.styles.ui_label.size * 4.5).max(54.0))
+                .center()
+                .child(
+                    text(format_size(value))
+                        .font(l.styles.ui_label)
+                        .color(t.text),
+                ),
+        )
+        .child(settings_button(
+            format!("{key}-plus"),
+            "+",
+            false,
+            l,
+            move |s, tx| adjust_text_size(s, 1.0, tx, field),
+        ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn font_picker(
+    kit: &rune_kit::Kit,
+    overlays: &mut Vec<El>,
+    key: &'static str,
+    label: &'static str,
+    default_label: &'static str,
+    current: Option<&str>,
+    options: &[rune_kit::ComboboxOption],
+    state: &rune_kit::ComboboxState,
+    access: fn(&mut State) -> &mut rune_kit::ComboboxState,
+    choose: fn(&mut State, Option<String>, &mut Tx),
+) -> El {
+    let current_id = current.unwrap_or(DEFAULT_FONT_ID);
+    let current_label = current.unwrap_or(default_label);
+    rune_kit::Combobox::new(key, state, options, move |s: &mut State| access(s))
+        .label(label)
+        .current(Some(current_id))
+        .current_label(Some(current_label))
+        .placeholder(default_label)
+        .search_placeholder("Search installed fonts…")
+        .width(220.0)
+        .placement(rune_kit::Placement::BottomEnd)
+        .on_choose(move |s: &mut State, chosen: &str, tx: &mut Tx| {
+            access(s).close();
+            let value = (chosen != DEFAULT_FONT_ID).then(|| chosen.to_owned());
+            choose(s, value, tx);
+        })
+        .build(kit, overlays)
+}
+
+fn settings_view(s: &State, l: Look, width: f32, overlays: &mut Vec<El>) -> El {
+    let t = l.theme.t;
+    let kit = settings_kit(l);
+    let theme_id = s
+        .settings
+        .theme_file
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| DEFAULT_THEME_ID.to_owned());
+    let theme_label = match &s.settings.theme_file {
+        Some(path) => s
+            .theme_files
+            .iter()
+            .find(|file| file.path == *path)
+            .map(|file| file.label.clone())
+            .or_else(|| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "Custom".to_owned()),
+        None => "Built-in".to_owned(),
+    };
+    let mut theme_options = vec![rune_kit::ComboboxOption::new(DEFAULT_THEME_ID, "Built-in")];
+    for file in &s.theme_files {
+        theme_options.push(rune_kit::ComboboxOption::new(
+            file.path.to_string_lossy().into_owned(),
+            file.label.clone(),
+        ));
+    }
+    if let Some(path) = &s.settings.theme_file
+        && !theme_options
+            .iter()
+            .any(|option| option.id == path.to_string_lossy())
+    {
+        theme_options.push(
+            rune_kit::ComboboxOption::new(path.to_string_lossy().into_owned(), theme_label.clone())
+                .detail("Loaded theme file"),
+        );
+    }
+    let theme_picker = rune_kit::Combobox::new(
+        "theme-picker",
+        &s.pickers.theme,
+        &theme_options,
+        |s: &mut State| &mut s.pickers.theme,
+    )
+    .label("Theme")
+    .current(Some(theme_id.as_str()))
+    .current_label(Some(theme_label.as_str()))
+    .placeholder("Built-in")
+    .width(220.0)
+    .placement(rune_kit::Placement::BottomEnd)
+    .on_choose(|s: &mut State, chosen: &str, tx: &mut Tx| {
+        s.pickers.theme.close();
+        s.settings.theme_file =
+            (chosen != DEFAULT_THEME_ID).then(|| PathBuf::from(chosen));
+        apply_settings_changes(s, tx);
+    })
+    .build(&kit, overlays);
+
+    let scheme = row()
+        .key("theme-scheme")
+        .gap(6.0)
+        .center_y()
+        .child(settings_button(
+            "theme-dark",
+            "Dark",
+            s.settings.dark,
+            l,
+            |s, tx| {
+                s.settings.dark = true;
+                apply_settings_changes(s, tx);
+            },
+        ))
+        .child(settings_button(
+            "theme-light",
+            "Light",
+            !s.settings.dark,
+            l,
+            |s, tx| {
+                s.settings.dark = false;
+                apply_settings_changes(s, tx);
+            },
+        ));
+    let reload = settings_button(
+        "themes-reload",
+        "Reload",
+        false,
+        l,
+        |s, tx| reload_themes(s, tx),
+    );
+    let mut appearance_rows = vec![
+        settings_row("theme-scheme-row", "Color scheme", scheme, l),
+        settings_row("theme-file-row", "Theme file", theme_picker, l),
+        settings_row("themes-reload-row", "Theme folder", reload, l),
+    ];
+    let dirs = theme_dirs()
+        .into_iter()
+        .map(|dir| dir.display().to_string())
+        .collect::<Vec<_>>()
+        .join("  ·  ");
+    appearance_rows.push(
+        row().px(12.0).pb(8.0).child(
+            text(format!("Drop .json themes in: {dirs}"))
+                .font(l.styles.ui_label)
+                .color(t.text_secondary)
+                .wrap_anywhere()
+                .w_full()
+                .min_w(0.0),
+        ),
+    );
+    if let Some(error) = &s.settings_error {
+        appearance_rows.push(
+            row().px(12.0).pb(8.0).child(
+                text(error.clone())
+                    .font(l.styles.ui_label)
+                    .color(rune::oklch(0.68, 0.18, 25.0))
+                    .wrap_anywhere()
+                    .w_full()
+                    .min_w(0.0),
+            ),
+        );
+    }
+
+    let size_rows = vec![
+        settings_row(
+            "ui-size-row",
+            "UI text size",
+            settings_stepper("ui-size", s.settings.ui_size, SizeField::Ui, l),
+            l,
+        ),
+        settings_row(
+            "conversation-size-row",
+            "Conversation text size",
+            settings_stepper(
+                "conversation-size",
+                s.settings.conversation_size,
+                SizeField::Conversation,
+                l,
+            ),
+            l,
+        ),
+        settings_row(
+            "composer-size-row",
+            "Composer text size",
+            settings_stepper(
+                "composer-size",
+                s.settings.composer_size,
+                SizeField::Composer,
+                l,
+            ),
+            l,
+        ),
+    ];
+
+    let ui_font = font_picker(
+        &kit,
+        overlays,
+        "ui-font",
+        "UI font",
+        "Default (Inter)",
+        s.settings.ui_font.as_deref(),
+        &s.font_options,
+        &s.pickers.ui,
+        |s| &mut s.pickers.ui,
+        |s, value, tx| {
+            s.settings.ui_font = value;
+            apply_settings_changes(s, tx);
+        },
+    );
+    let composer_font = font_picker(
+        &kit,
+        overlays,
+        "composer-font",
+        "Composer font",
+        "Default (Inter)",
+        s.settings.composer_font.as_deref(),
+        &s.font_options,
+        &s.pickers.composer,
+        |s| &mut s.pickers.composer,
+        |s, value, tx| {
+            s.settings.composer_font = value;
+            apply_settings_changes(s, tx);
+        },
+    );
+    let conversation_font = font_picker(
+        &kit,
+        overlays,
+        "conversation-font",
+        "Conversation font",
+        "Default (Inter)",
+        s.settings.conversation_font.as_deref(),
+        &s.font_options,
+        &s.pickers.conversation,
+        |s| &mut s.pickers.conversation,
+        |s, value, tx| {
+            s.settings.conversation_font = value;
+            apply_settings_changes(s, tx);
+        },
+    );
+    let mono_font = font_picker(
+        &kit,
+        overlays,
+        "mono-font",
+        "Monospace font",
+        "Default (System Mono)",
+        s.settings.mono_font.as_deref(),
+        &s.mono_font_options,
+        &s.pickers.mono,
+        |s| &mut s.pickers.mono,
+        |s, value, tx| {
+            s.settings.mono_font = value;
+            apply_settings_changes(s, tx);
+        },
+    );
+    let font_rows = vec![
+        settings_row("ui-font-row", "UI font", ui_font, l),
+        settings_row("composer-font-row", "Composer font", composer_font, l),
+        settings_row(
+            "conversation-font-row",
+            "Conversation font",
+            conversation_font,
+            l,
+        ),
+        settings_row("mono-font-row", "Monospace font", mono_font, l),
+    ];
+
+    let footer = row()
+        .key("settings-footer")
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(settings_button(
+            "settings-reset",
+            "Reset to defaults",
+            false,
+            l,
+            |s, tx| reset_settings(s, tx),
+        ))
+        .child(
+            text(format!(
+                "Saved to {}",
+                settings_path().display()
+            ))
+            .font(l.styles.ui_label)
+            .color(t.text_secondary)
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap_anywhere(),
+        );
+
+    col()
+        .key("settings-view")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .fill(t.bg)
+        .child(
+            row()
+                .w_full()
+                .min_h(52.0)
+                .px(24.0)
+                .py(12.0)
+                .center_y()
+                .fill(t.card)
+                .child(text("Settings").font(l.styles.ui_title).color(t.text).max_lines(1)),
+        )
+        .child(
+            col()
+                .key("settings-scroll")
+                .w(width)
+                .min_w(0.0)
+                .shrink()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    col()
+                        .key("settings-content")
+                        .w_full()
+                        .min_w(0.0)
+                        .padding(24.0)
+                        .gap(16.0)
+                        .child(settings_section(
+                            "appearance",
+                            "Appearance",
+                            appearance_rows,
+                            l,
+                        ))
+                        .child(settings_section("text-size", "Text size", size_rows, l))
+                        .child(settings_section("fonts", "Fonts", font_rows, l))
+                        .child(footer),
+                ),
+        )
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let t = tok::theme(true);
+    let l = s.look();
+    let t = l.theme.t;
     let mut sidebar = col()
         .key("sidebar")
         .w(220.0)
@@ -1787,30 +3098,63 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .fill(t.card)
         .scroll(ScrollSpec::default());
 
-    sidebar = sidebar.child(running_sessions(&s.running, t));
-    sidebar = sidebar.child(projects_list(s, t));
+    sidebar = sidebar.child(
+        row()
+            .key("settings-nav")
+            .min_h(32.0)
+            .px(10.0)
+            .center_y()
+            .radius(6.0)
+            .fill(if s.show_settings {
+                t.hover
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(
+                text("Settings")
+                    .font(l.styles.ui_body)
+                    .color(t.text)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .on_press(|s: &mut State| {
+                if s.show_settings {
+                    s.show_settings = false;
+                } else {
+                    open_settings(s);
+                }
+            }),
+    );
+    sidebar = sidebar.child(running_sessions(&s.running, l));
+    sidebar = sidebar.child(projects_list(s, l));
     if !s.pending.is_empty() && s.running.is_empty() && s.projects.is_empty() {
-        sidebar = sidebar.child(note("Loading…", t));
+        sidebar = sidebar.child(note("Loading…", l));
     }
     if let Some(error) = &s.error {
-        sidebar = sidebar.child(note(error, t));
+        sidebar = sidebar.child(note(error, l));
     }
 
     let (window_width, _) = cx.window_size();
-    let main = match &s.open_session {
-        Some(session_id) => session_view(s, session_id, t, window_width - 220.0),
-        None => el().key("main").grow(1.0).h_full(),
+    let mut overlays = Vec::new();
+    let main = if s.show_settings {
+        settings_view(s, l, window_width - 220.0, &mut overlays)
+    } else {
+        match &s.open_session {
+            Some(session_id) => session_view(s, session_id, l, window_width - 220.0),
+            None => el().key("main").grow(1.0).h_full(),
+        }
     };
 
     // Explicit `transition` registers Rune's layer-effects hook. The default presence fade
     // (opacity on mounts/unmounts) emits an isolated `Kind::Layer` without registering it.
-    row()
+    let base = row()
         .transition(Transition::opacity())
         .w_full()
         .h_full()
         .fill(t.bg)
         .child(sidebar)
-        .child(main)
+        .child(main);
+    rune_kit::root(base, overlays)
 }
 
 fn main() {
