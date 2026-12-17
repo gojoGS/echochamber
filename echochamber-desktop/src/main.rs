@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 
 use echo_sdk::client::EchochamberClient;
@@ -26,6 +26,7 @@ const DEFAULT_FONT_ID: &str = "__default__";
 const DEFAULT_THEME_ID: &str = "__builtin__";
 const MIN_TEXT_SIZE: f32 = 8.0;
 const MAX_TEXT_SIZE: f32 = 32.0;
+const BUILTIN_THEMES_JSON: &str = include_str!("builtin_themes.json");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Request {
@@ -76,6 +77,7 @@ struct AppSettings {
     conversation_size: f32,
     composer_size: f32,
     dark: bool,
+    theme_id: Option<String>,
     theme_file: Option<PathBuf>,
     ui_font: Option<String>,
     composer_font: Option<String>,
@@ -90,6 +92,7 @@ impl Default for AppSettings {
             conversation_size: 13.0,
             composer_size: 13.0,
             dark: true,
+            theme_id: None,
             theme_file: None,
             ui_font: None,
             composer_font: None,
@@ -149,6 +152,12 @@ fn settings_from_value(v: &Value) -> AppSettings {
         conversation_size: size("conversation_size", defaults.conversation_size),
         composer_size: size("composer_size", defaults.composer_size),
         dark: v.get("dark").and_then(Value::as_bool).unwrap_or(defaults.dark),
+        theme_id: v
+            .get("theme_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
         theme_file: v
             .get("theme_file")
             .and_then(Value::as_str)
@@ -168,6 +177,7 @@ fn settings_to_value(s: &AppSettings) -> Value {
         "conversation_size": s.conversation_size,
         "composer_size": s.composer_size,
         "dark": s.dark,
+        "theme_id": s.theme_id,
         "theme_file": s.theme_file.as_ref().map(|path| path.to_string_lossy().into_owned()),
         "ui_font": s.ui_font,
         "composer_font": s.composer_font,
@@ -537,14 +547,73 @@ fn load_theme_file(path: &Path, dark: bool) -> Result<AppTheme, String> {
     Ok(theme_from_colors(dark, &colors))
 }
 
+struct BuiltinTheme {
+    id: String,
+    name: String,
+    source: String,
+    dark: AppTheme,
+    light: AppTheme,
+}
+
+fn builtin_themes() -> &'static [BuiltinTheme] {
+    static THEMES: OnceLock<Vec<BuiltinTheme>> = OnceLock::new();
+    THEMES.get_or_init(|| {
+        let value: Value = serde_json::from_str(BUILTIN_THEMES_JSON)
+            .expect("builtin_themes.json must be valid JSON");
+        let Some(entries) = value.get("themes").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .filter_map(|entry| {
+                let id = entry.get("id")?.as_str()?.to_owned();
+                let name = entry.get("name")?.as_str()?.to_owned();
+                let source = entry.get("source")?.as_str()?.to_owned();
+                let dark_colors = parse_flat_theme(entry, true).ok()?;
+                let light_colors = parse_flat_theme(entry, false).ok()?;
+                let dark = theme_from_colors(true, &dark_colors);
+                let light = theme_from_colors(false, &light_colors);
+                Some(BuiltinTheme {
+                    id,
+                    name,
+                    source,
+                    dark,
+                    light,
+                })
+            })
+            .collect()
+    })
+}
+
+fn builtin_theme(id: &str, dark: bool) -> Result<AppTheme, String> {
+    let theme = builtin_themes()
+        .iter()
+        .find(|theme| theme.id == id)
+        .ok_or_else(|| format!("Unknown built-in theme \"{id}\""))?;
+    Ok(if dark { theme.dark } else { theme.light })
+}
+
+fn builtin_theme_label(id: &str) -> Option<String> {
+    builtin_themes()
+        .iter()
+        .find(|theme| theme.id == id)
+        .map(|theme| format!("{} · {}", theme.source, theme.name))
+}
+
 fn load_app_theme(settings: &AppSettings) -> (AppTheme, Option<String>) {
-    let Some(path) = settings.theme_file.as_ref() else {
-        return (AppTheme::builtin(settings.dark), None);
-    };
-    match load_theme_file(path, settings.dark) {
-        Ok(theme) => (theme, None),
-        Err(error) => (AppTheme::builtin(settings.dark), Some(error)),
+    if let Some(path) = settings.theme_file.as_ref() {
+        return match load_theme_file(path, settings.dark) {
+            Ok(theme) => (theme, None),
+            Err(error) => (AppTheme::builtin(settings.dark), Some(error)),
+        };
     }
+    if let Some(id) = settings.theme_id.as_deref() {
+        return match builtin_theme(id, settings.dark) {
+            Ok(theme) => (theme, None),
+            Err(error) => (AppTheme::builtin(settings.dark), Some(error)),
+        };
+    }
+    (AppTheme::builtin(settings.dark), None)
 }
 
 fn named_family(name: Option<&str>) -> Family {
@@ -2793,14 +2862,8 @@ fn font_picker(
 fn settings_view(s: &State, l: Look, width: f32, overlays: &mut Vec<El>) -> El {
     let t = l.theme.t;
     let kit = settings_kit(l);
-    let theme_id = s
-        .settings
-        .theme_file
-        .as_ref()
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|| DEFAULT_THEME_ID.to_owned());
-    let theme_label = match &s.settings.theme_file {
-        Some(path) => s
+    let (theme_id, theme_label) = if let Some(path) = &s.settings.theme_file {
+        let label = s
             .theme_files
             .iter()
             .find(|file| file.path == *path)
@@ -2810,10 +2873,21 @@ fn settings_view(s: &State, l: Look, width: f32, overlays: &mut Vec<El>) -> El {
                     .and_then(|name| name.to_str())
                     .map(str::to_owned)
             })
-            .unwrap_or_else(|| "Custom".to_owned()),
-        None => "Built-in".to_owned(),
+            .unwrap_or_else(|| "Custom".to_owned());
+        (path.to_string_lossy().into_owned(), label)
+    } else if let Some(id) = &s.settings.theme_id {
+        let label = builtin_theme_label(id).unwrap_or_else(|| format!("Unknown ({id})"));
+        (id.clone(), label)
+    } else {
+        (DEFAULT_THEME_ID.to_owned(), "Built-in".to_owned())
     };
     let mut theme_options = vec![rune_kit::ComboboxOption::new(DEFAULT_THEME_ID, "Built-in")];
+    for theme in builtin_themes() {
+        theme_options.push(
+            rune_kit::ComboboxOption::new(theme.id.clone(), theme.name.clone())
+                .detail(theme.source.clone()),
+        );
+    }
     for file in &s.theme_files {
         theme_options.push(rune_kit::ComboboxOption::new(
             file.path.to_string_lossy().into_owned(),
@@ -2830,6 +2904,14 @@ fn settings_view(s: &State, l: Look, width: f32, overlays: &mut Vec<El>) -> El {
                 .detail("Loaded theme file"),
         );
     }
+    if let Some(id) = &s.settings.theme_id
+        && !theme_options.iter().any(|option| option.id == *id)
+    {
+        theme_options.push(
+            rune_kit::ComboboxOption::new(id.clone(), theme_label.clone())
+                .detail("Unknown built-in theme"),
+        );
+    }
     let theme_picker = rune_kit::Combobox::new(
         "theme-picker",
         &s.pickers.theme,
@@ -2840,12 +2922,20 @@ fn settings_view(s: &State, l: Look, width: f32, overlays: &mut Vec<El>) -> El {
     .current(Some(theme_id.as_str()))
     .current_label(Some(theme_label.as_str()))
     .placeholder("Built-in")
-    .width(220.0)
+    .width(280.0)
     .placement(rune_kit::Placement::BottomEnd)
     .on_choose(|s: &mut State, chosen: &str, tx: &mut Tx| {
         s.pickers.theme.close();
-        s.settings.theme_file =
-            (chosen != DEFAULT_THEME_ID).then(|| PathBuf::from(chosen));
+        if chosen == DEFAULT_THEME_ID {
+            s.settings.theme_id = None;
+            s.settings.theme_file = None;
+        } else if builtin_themes().iter().any(|theme| theme.id == chosen) {
+            s.settings.theme_id = Some(chosen.to_owned());
+            s.settings.theme_file = None;
+        } else {
+            s.settings.theme_id = None;
+            s.settings.theme_file = Some(PathBuf::from(chosen));
+        }
         apply_settings_changes(s, tx);
     })
     .build(&kit, overlays);
