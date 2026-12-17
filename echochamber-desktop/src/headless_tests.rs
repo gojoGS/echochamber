@@ -853,7 +853,7 @@ fn model_info(
 #[test]
 fn headless_composer_agent_model_and_thinking_pickers() {
     let _lock = lock();
-    let _config = TestConfig::new();
+    let config = TestConfig::new();
     let mut rt = runtime((1100.0, 1200.0));
     seed_conversation(&mut rt);
     rt.update(|s, _| {
@@ -990,13 +990,67 @@ fn headless_composer_agent_model_and_thinking_pickers() {
     assert_eq!(agent_display_label(&rt.state), "Plan");
     rt.update(|s, _| s.pending.clear());
 
-    // Model picker lists enabled chat models, shows providers, and preserves supported thinking.
+    // Model picker lists enabled chat models, focuses its search field, and filters by query.
     rt.click("composer-model");
     rt.frame(0.0);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("composer-model-search"),
+        "opening the model picker focuses search"
+    );
     assert!(rt.find("composer-option-item-0").is_some());
     assert!(rt.find("composer-option-item-1").is_some());
     assert!(rt.find("composer-option-item-2").is_none());
-    rt.click("composer-option-item-1");
+    paste_text(&mut rt, "claude");
+    assert_eq!(
+        model_choice_rows(&rt.state)
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>(),
+        ["claude-opus-5"]
+    );
+    assert!(rt.find("composer-option-item-0").is_some());
+    assert!(rt.find("composer-option-item-1").is_none());
+    key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.session_options.popup.is_none());
+    assert_eq!(focused_key(&rt).as_deref(), Some("composer"));
+
+    // Reopening clears the query; starring a model keeps the popup open and moves it first.
+    rt.click("composer-model");
+    rt.frame(0.0);
+    assert_eq!(rt.state.session_options.model_search.text, "");
+    assert!(rt.find("composer-option-item-0").is_some());
+    assert!(rt.find("composer-option-item-1").is_some());
+    rt.click("composer-model-star-1");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.settings.favorite_models,
+        ["opencode/claude-opus-5"]
+    );
+    assert_eq!(
+        config.settings()["favorite_models"],
+        serde_json::json!(["opencode/claude-opus-5"])
+    );
+    assert!(
+        rt.state.session_options.popup.is_some(),
+        "starring a model keeps the picker open"
+    );
+    assert!(
+        !rt
+            .state
+            .pending
+            .values()
+            .any(|request| matches!(request, Request::SwitchModel { .. })),
+        "starring a model does not switch to it"
+    );
+    assert_eq!(
+        model_choice_rows(&rt.state)
+            .iter()
+            .map(|model| model.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Claude Opus 5", "Muse Ember 1.1"]
+    );
+    rt.click("composer-option-item-0");
     rt.frame(0.0);
     let request = rt
         .state
@@ -1114,4 +1168,13 @@ fn headless_composer_agent_model_and_thinking_pickers() {
     key(&mut rt, Key::Escape, Mods::default());
     assert!(rt.state.session_options.popup.is_none());
     assert!(rt.find("composer-option-popup").is_none());
+
+    // Favorite models persist across app restarts.
+    drop(rt);
+    let mut reloaded = runtime((1100.0, 1200.0));
+    reloaded.frame(0.0);
+    assert_eq!(
+        reloaded.state.settings.favorite_models,
+        ["opencode/claude-opus-5"]
+    );
 }

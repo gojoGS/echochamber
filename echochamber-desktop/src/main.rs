@@ -109,10 +109,28 @@ static ICON_CHEVRON_RIGHT: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m9 18 6-6-6-6"/>"#,
 };
 
+static ICON_ARROW_RIGHT: Icon = Icon {
+    name: "echochamber-arrow-right",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></g>"#,
+};
+
 static ICON_CLOSE: Icon = Icon {
     name: "echochamber-close",
     view: 24.0,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></g>"#,
+};
+
+static ICON_STAR: Icon = Icon {
+    name: "echochamber-star",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m12 2.75 2.85 5.78 6.38.93-4.62 4.5 1.09 6.35L12 17.32l-5.7 2.99 1.09-6.35-4.62-4.5 6.38-.93Z"/>"#,
+};
+
+static ICON_STAR_FILLED: Icon = Icon {
+    name: "echochamber-star-filled",
+    view: 24.0,
+    body: r#"<path fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" d="m12 2.75 2.85 5.78 6.38.93-4.62 4.5 1.09 6.35L12 17.32l-5.7 2.99 1.09-6.35-4.62-4.5 6.38-.93Z"/>"#,
 };
 
 const IMAGE_THUMB_W: f32 = 112.0;
@@ -578,6 +596,7 @@ struct AppSettings {
     mono_font: Option<String>,
     shortcuts: Shortcuts,
     pinned_projects: Vec<String>,
+    favorite_models: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -596,6 +615,7 @@ impl Default for AppSettings {
             mono_font: None,
             shortcuts: Shortcuts::default(),
             pinned_projects: Vec::new(),
+            favorite_models: Vec::new(),
         }
     }
 }
@@ -694,6 +714,21 @@ fn settings_from_value(v: &Value) -> AppSettings {
                     .collect()
             })
             .unwrap_or_default(),
+        favorite_models: v
+            .get("favorite_models")
+            .and_then(Value::as_array)
+            .map(|items| {
+                let mut seen = HashSet::new();
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .filter(|id| seen.insert((*id).to_owned()))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -712,6 +747,7 @@ fn settings_to_value(s: &AppSettings) -> Value {
         "mono_font": s.mono_font,
         "shortcuts": s.shortcuts.to_value(),
         "pinned_projects": s.pinned_projects,
+        "favorite_models": s.favorite_models,
     })
 }
 
@@ -1312,11 +1348,13 @@ struct SessionOptionsState {
     default_model: Option<ModelInfo>,
     providers: Vec<ProviderInfo>,
     popup: Option<ComposerOptionPicker>,
+    model_search: TextEdit,
 }
 
 impl SessionOptionsState {
     fn close_popup(&mut self) {
         self.popup = None;
+        self.model_search = TextEdit::default();
     }
 }
 
@@ -1889,6 +1927,77 @@ fn thinking_display_label(s: &State) -> String {
     thinking_variant_label(variant)
 }
 
+fn model_favorite_key(provider_id: &str, id: &str) -> String {
+    format!("{provider_id}/{id}")
+}
+
+fn model_is_favorite(s: &State, provider_id: &str, id: &str) -> bool {
+    let key = model_favorite_key(provider_id, id);
+    s.settings.favorite_models.iter().any(|item| item == &key)
+}
+
+fn toggle_favorite_model(s: &mut State, provider_id: String, id: String) {
+    let key = model_favorite_key(&provider_id, &id);
+    if let Some(index) = s
+        .settings
+        .favorite_models
+        .iter()
+        .position(|item| item == &key)
+    {
+        s.settings.favorite_models.remove(index);
+    } else {
+        s.settings.favorite_models.push(key);
+    }
+    if let Err(error) = save_settings(&s.settings) {
+        s.settings_error = Some(error);
+    }
+}
+
+fn model_matches_query(s: &State, model: &ModelInfo, query: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let provider = provider_label(s, &model.provider_id);
+    fuzzy_score(query, &model.name)
+        .into_iter()
+        .chain(fuzzy_score(query, &model.id))
+        .chain(fuzzy_score(query, &model.provider_id))
+        .chain(fuzzy_score(query, &provider))
+        .max()
+}
+
+fn model_choice_rows(s: &State) -> Vec<&ModelInfo> {
+    let query = s.session_options.model_search.text.trim();
+    let mut rows: Vec<(usize, &ModelInfo, bool, i32)> = Vec::new();
+    for (index, model) in s.session_options.models.iter().enumerate() {
+        if !model.enabled
+            || model
+                .kind
+                .as_deref()
+                .is_some_and(|kind| kind != "chat")
+        {
+            continue;
+        }
+        let Some(score) = model_matches_query(s, model, query) else {
+            continue;
+        };
+        let favorite = model_is_favorite(s, &model.provider_id, &model.id);
+        rows.push((index, model, favorite, score));
+    }
+    rows.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| {
+                if query.is_empty() {
+                    Ordering::Equal
+                } else {
+                    b.3.cmp(&a.3)
+                }
+            })
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    rows.into_iter().map(|(_, model, _, _)| model).collect()
+}
+
 fn toggle_composer_option_popup(s: &mut State, picker: ComposerOptionPicker) {
     if s.session_options.popup == Some(picker) {
         s.session_options.close_popup();
@@ -1898,6 +2007,9 @@ fn toggle_composer_option_popup(s: &mut State, picker: ComposerOptionPicker) {
     if s.session_options.failed {
         s.session_options.failed = false;
         s.session_options.attempted_key = None;
+    }
+    if picker == ComposerOptionPicker::Model {
+        s.session_options.model_search = TextEdit::default();
     }
     s.session_options.popup = Some(picker);
 }
@@ -5561,6 +5673,7 @@ fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         && event.mods.is_empty()
     {
         s.session_options.close_popup();
+        tx.focus("composer", true);
         return true;
     }
     if s.autocomplete.trigger.is_some() && handle_autocomplete_key(s, event) {
@@ -5787,8 +5900,9 @@ fn composer_option_row(
     display: String,
     detail: String,
     selected: bool,
+    trailing: Option<El>,
     l: Look,
-    on_press: impl Fn(&mut State) + 'static,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     let t = l.theme.t;
     let mut item = row()
@@ -5828,7 +5942,43 @@ fn composer_option_row(
                 .truncate(),
         );
     }
-    item.on_press(on_press)
+    if let Some(trailing) = trailing {
+        item = item.child(trailing);
+    }
+    item.on_press(move |s: &mut State, tx: &mut Tx| on_press(s, tx))
+}
+
+fn model_star_button(
+    index: usize,
+    favorite: bool,
+    provider_id: String,
+    id: String,
+    l: Look,
+) -> El {
+    let t = l.theme.t;
+    el()
+        .key(format!("composer-model-star-{index}"))
+        .size(24.0, 24.0)
+        .center()
+        .radius(4.0)
+        .preserve_focus_on_press(true)
+        .hit()
+        .child(
+            icon(
+                if favorite {
+                    &ICON_STAR_FILLED
+                } else {
+                    &ICON_STAR
+                },
+                14.0,
+            )
+            .color(if favorite {
+                l.theme.accent
+            } else {
+                t.text_secondary
+            }),
+        )
+        .on_press(move |s: &mut State| toggle_favorite_model(s, provider_id.clone(), id.clone()))
 }
 
 fn composer_option_empty(panel: El, message: &str, l: Look) -> El {
@@ -5886,6 +6036,27 @@ fn composer_options_popup(s: &State, l: Look, fallback_width: f32) -> Option<El>
             l,
         ));
     }
+    let search_field = if picker == ComposerOptionPicker::Model {
+        Some(
+            text_input(&s.session_options.model_search, l.styles.ui_body)
+                .key("composer-model-search")
+                .label("Search models")
+                .placeholder("Search models…", t.text_secondary)
+                .color(t.text)
+                .single_line()
+                .w_full()
+                .min_w(0.0)
+                .h(32.0)
+                .padding(6.0)
+                .radius(6.0)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .on_edit(|s: &mut State| &mut s.session_options.model_search),
+        )
+    } else {
+        None
+    };
+    let mut empty_message = "No options available";
     let mut items = Vec::new();
     match picker {
         ComposerOptionPicker::Agent => {
@@ -5910,8 +6081,12 @@ fn composer_options_popup(s: &State, l: Look, fallback_width: f32) -> Option<El>
                     display,
                     detail,
                     selected,
+                    None,
                     l,
-                    move |s| choose_session_agent(s, id.clone()),
+                    move |s: &mut State, tx: &mut Tx| {
+                        choose_session_agent(s, id.clone());
+                        tx.focus("composer", true);
+                    },
                 ));
             }
             if items.is_empty() {
@@ -5920,13 +6095,14 @@ fn composer_options_popup(s: &State, l: Look, fallback_width: f32) -> Option<El>
         }
         ComposerOptionPicker::Model => {
             let current = current_model_ref(s);
-            for model in s.session_options.models.iter().filter(|model| {
+            let has_models = s.session_options.models.iter().any(|model| {
                 model.enabled
                     && model
                         .kind
                         .as_deref()
                         .is_none_or(|kind| kind == "chat")
-            }) {
+            });
+            for model in model_choice_rows(s) {
                 let index = items.len();
                 let display = if model.name.trim().is_empty() {
                     model.id.clone()
@@ -5934,23 +6110,37 @@ fn composer_options_popup(s: &State, l: Look, fallback_width: f32) -> Option<El>
                     model.name.clone()
                 };
                 let detail = provider_label(s, &model.provider_id);
+                let favorite = model_is_favorite(s, &model.provider_id, &model.id);
                 let selected = current.as_ref().is_some_and(|current| {
                     current.provider_id == model.provider_id && current.id == model.id
                 });
                 let provider_id = model.provider_id.clone();
                 let id = model.id.clone();
+                let star = model_star_button(
+                    index,
+                    favorite,
+                    provider_id.clone(),
+                    id.clone(),
+                    l,
+                );
                 items.push(composer_option_row(
                     index,
                     display,
                     detail,
                     selected,
+                    Some(star),
                     l,
-                    move |s| choose_session_model(s, provider_id.clone(), id.clone()),
+                    move |s: &mut State, tx: &mut Tx| {
+                        choose_session_model(s, provider_id.clone(), id.clone());
+                        tx.focus("composer", true);
+                    },
                 ));
             }
-            if items.is_empty() {
-                return Some(composer_option_empty(panel, "No models available", l));
-            }
+            empty_message = if has_models {
+                "No matching models"
+            } else {
+                "No models available"
+            };
         }
         ComposerOptionPicker::Thinking => {
             let current = current_model_ref(s);
@@ -5991,14 +6181,25 @@ fn composer_options_popup(s: &State, l: Look, fallback_width: f32) -> Option<El>
                     display,
                     detail,
                     selected,
+                    None,
                     l,
-                    move |s| choose_thinking_variant(s, value.clone()),
+                    move |s: &mut State, tx: &mut Tx| {
+                        choose_thinking_variant(s, value.clone());
+                        tx.focus("composer", true);
+                    },
                 ));
             }
             if items.is_empty() {
-                return Some(composer_option_empty(panel, "No thinking levels available", l));
+                empty_message = "No thinking levels available";
             }
         }
+    }
+    let mut content = panel;
+    if let Some(search) = search_field {
+        content = content.child(search);
+    }
+    if items.is_empty() {
+        return Some(composer_option_empty(content, empty_message, l));
     }
     let list = col()
         .key("composer-option-list")
@@ -6014,7 +6215,7 @@ fn composer_options_popup(s: &State, l: Look, fallback_width: f32) -> Option<El>
                 .gap(2.0)
                 .children(items),
         );
-    Some(panel.child(list))
+    Some(content.child(list))
 }
 
 fn composer_option_chip(
@@ -6023,7 +6224,7 @@ fn composer_option_chip(
     value: String,
     open: bool,
     l: Look,
-    on_press: impl Fn(&mut State) + 'static,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     let t = l.theme.t;
     row()
@@ -6045,6 +6246,13 @@ fn composer_option_chip(
                 .max_lines(1)
                 .truncate(),
         )
+        .child(
+            icon(&ICON_ARROW_RIGHT, 12.0).color(if open {
+                l.theme.accent
+            } else {
+                t.text_secondary
+            }),
+        )
         .on_press(on_press)
 }
 
@@ -6065,7 +6273,9 @@ fn composer_options_bar(s: &State, l: Look) -> El {
                 agent_display_label(s),
                 popup == Some(ComposerOptionPicker::Agent),
                 l,
-                |s| toggle_composer_option_popup(s, ComposerOptionPicker::Agent),
+                |s: &mut State, _tx: &mut Tx| {
+                    toggle_composer_option_popup(s, ComposerOptionPicker::Agent)
+                },
             )
             .max_w(200.0),
         )
@@ -6076,7 +6286,12 @@ fn composer_options_bar(s: &State, l: Look) -> El {
                 model_display_label(s),
                 popup == Some(ComposerOptionPicker::Model),
                 l,
-                |s| toggle_composer_option_popup(s, ComposerOptionPicker::Model),
+                |s: &mut State, tx: &mut Tx| {
+                    toggle_composer_option_popup(s, ComposerOptionPicker::Model);
+                    if s.session_options.popup == Some(ComposerOptionPicker::Model) {
+                        tx.focus_when_shown("composer-model-search", false);
+                    }
+                },
             )
             .max_w(360.0),
         )
@@ -6087,7 +6302,9 @@ fn composer_options_bar(s: &State, l: Look) -> El {
                 thinking_display_label(s),
                 popup == Some(ComposerOptionPicker::Thinking),
                 l,
-                |s| toggle_composer_option_popup(s, ComposerOptionPicker::Thinking),
+                |s: &mut State, _tx: &mut Tx| {
+                    toggle_composer_option_popup(s, ComposerOptionPicker::Thinking)
+                },
             )
             .max_w(180.0),
         )
