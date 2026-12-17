@@ -666,6 +666,7 @@ dependencies = [
 name = "echochamber-desktop"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "echo-sdk",
  "opencode-sdk",
  "rune",

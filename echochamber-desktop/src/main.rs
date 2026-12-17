@@ -11,8 +11,9 @@ use opencode_sdk::{
 };
 use rune::tok::{self, Theme};
 use rune::{
-    AppSpec, Color, ColorScheme, Cx, Cycle, El, Family, GrowthSpec, Icon, LoopSpec, ScrollSpec,
-    Span, TextEdit, TextStyle, Transition, Tx, Waker, col, el, icon, row, text, text_input,
+    AppSpec, Color, ColorScheme, Cx, Cycle, El, Family, GrowthSpec, Icon, Image, ImageCache,
+    Key, KeyEvent, LoopSpec, ScrollSpec, Span, SurfaceFit, TextEdit, TextStyle, Transition,
+    Tx, Waker, col, el, icon, row, text, text_input,
 };
 use rune_kit::syntax::{Highlighter, Syntax, SyntaxTheme, lang_for_path};
 use serde_json::Value;
@@ -82,6 +83,29 @@ static ICON_WRITE: Icon = Icon {
     view: 24.0,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></g>"#,
 };
+
+static ICON_CHEVRON_LEFT: Icon = Icon {
+    name: "echochamber-chevron-left",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m15 18-6-6 6-6"/>"#,
+};
+
+static ICON_CHEVRON_RIGHT: Icon = Icon {
+    name: "echochamber-chevron-right",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m9 18 6-6-6-6"/>"#,
+};
+
+static ICON_CLOSE: Icon = Icon {
+    name: "echochamber-close",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></g>"#,
+};
+
+const IMAGE_THUMB_W: f32 = 112.0;
+const IMAGE_THUMB_H: f32 = 80.0;
+const IMAGE_SCALE: f32 = 2.0;
+const IMAGE_FULL_BOX: [f32; 2] = [1400.0, 1000.0];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AgentStepKind {
@@ -181,6 +205,9 @@ enum ConversationRowKind {
     Group {
         parts: Vec<PartRef>,
         label: String,
+    },
+    Images {
+        keys: Vec<String>,
     },
 }
 
@@ -891,6 +918,18 @@ struct Pickers {
     theme: rune_kit::ComboboxState,
 }
 
+struct ReadImage {
+    name: String,
+    thumb: Image,
+    full: Option<Image>,
+    bytes: Arc<[u8]>,
+}
+
+struct ImageOverlay {
+    keys: Vec<String>,
+    index: usize,
+}
+
 struct State {
     services: Option<Services>,
     cmd_tx: mpsc::Sender<Cmd>,
@@ -905,6 +944,9 @@ struct State {
     open_session: Option<String>,
     session: Option<Session>,
     messages: Vec<SessionMessage>,
+    read_images: HashMap<String, ReadImage>,
+    image_cache: Option<ImageCache>,
+    image_overlay: Option<ImageOverlay>,
     open_blocks: HashSet<String>,
     composer: TextEdit,
     error: Option<String>,
@@ -949,6 +991,9 @@ impl State {
             open_session: None,
             session: None,
             messages: Vec::new(),
+            read_images: HashMap::new(),
+            image_cache: None,
+            image_overlay: None,
             open_blocks: HashSet::new(),
             composer: TextEdit::default(),
             error: None,
@@ -970,6 +1015,68 @@ impl State {
         Look {
             theme: self.app_theme,
             styles: self.styles,
+        }
+    }
+
+    fn sync_read_images(&mut self) {
+        let Some(cache) = self.image_cache.as_ref() else {
+            return;
+        };
+        let mut present = HashSet::new();
+        for message in &self.messages {
+            if message.kind != MessageKind::Assistant {
+                continue;
+            }
+            for (part_index, part) in message.content.iter().enumerate() {
+                for item in read_image_items(part) {
+                    let key = read_image_key(&message.id, part_index, item.item_index);
+                    present.insert(key.clone());
+                    if self.read_images.contains_key(&key) {
+                        continue;
+                    }
+                    let Some(bytes) = decode_data_uri(item.uri) else {
+                        continue;
+                    };
+                    let bytes: Arc<[u8]> = bytes.into();
+                    let thumb = cache.load_scaled(bytes.clone(), IMAGE_THUMB_W, IMAGE_SCALE);
+                    self.read_images.insert(
+                        key,
+                        ReadImage {
+                            name: item.name.to_owned(),
+                            thumb,
+                            full: None,
+                            bytes,
+                        },
+                    );
+                }
+            }
+        }
+        self.read_images.retain(|key, _| present.contains(key));
+        let missing_overlay = self.image_overlay.as_ref().is_some_and(|overlay| {
+            overlay
+                .keys
+                .iter()
+                .any(|key| !self.read_images.contains_key(key))
+        });
+        if missing_overlay {
+            self.image_overlay = None;
+        }
+    }
+
+    fn ensure_full_image(&mut self, key: &str) {
+        let Some(cache) = self.image_cache.as_ref() else {
+            return;
+        };
+        let Some(asset) = self.read_images.get_mut(key) else {
+            return;
+        };
+        if asset.full.is_none() {
+            asset.full = Some(cache.load_resized(
+                asset.bytes.clone(),
+                [IMAGE_FULL_BOX[0], IMAGE_FULL_BOX[1]],
+                IMAGE_SCALE,
+                SurfaceFit::Fit,
+            ));
         }
     }
 
@@ -1160,6 +1267,7 @@ fn setup(s: &mut State, waker: Waker) {
         let waker = waker.clone();
         thread::spawn(move || worker(cmd_rx, res_tx, client, waker));
     }
+    s.image_cache = Some(ImageCache::new(waker));
     s.request(Request::Running);
     s.request(Request::Projects);
 }
@@ -1226,8 +1334,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 session_id,
                 messages,
             }) => {
-                if s.open_session.as_deref() == Some(session_id.as_str()) {
-                    set_if_changed(&mut s.messages, messages, &mut changed);
+                if s.open_session.as_deref() == Some(session_id.as_str())
+                    && s.messages != messages
+                {
+                    s.messages = messages;
+                    s.sync_read_images();
+                    changed = true;
                 }
             }
             Ok(Payload::Prompted) => {
@@ -1328,6 +1440,8 @@ fn open_session(s: &mut State, session_id: String) {
     s.open_session = Some(session_id.clone());
     s.session = None;
     s.messages.clear();
+    s.read_images.clear();
+    s.image_overlay = None;
     s.request(Request::Session(session_id.clone()));
     s.request(Request::Messages(session_id));
 }
@@ -2538,6 +2652,117 @@ fn tool_label(part: &MessageContent) -> String {
     }
 }
 
+struct ReadImageItem<'a> {
+    item_index: usize,
+    name: &'a str,
+    uri: &'a str,
+}
+
+fn read_image_key(message_id: &str, part_index: usize, item_index: usize) -> String {
+    format!("{message_id}:{part_index}:{item_index}")
+}
+
+fn read_image_items(part: &MessageContent) -> Vec<ReadImageItem<'_>> {
+    let mut out = Vec::new();
+    if part.kind != ContentKind::Tool
+        || part.extra.get("name").and_then(Value::as_str) != Some("read")
+    {
+        return out;
+    }
+    let Some(state) = part.extra.get("state") else {
+        return out;
+    };
+    let fallback_name = state
+        .get("input")
+        .and_then(|input| input.get("path").or_else(|| input.get("filePath")))
+        .and_then(Value::as_str)
+        .unwrap_or("image");
+    let Some(items) = state.get("content").and_then(Value::as_array) else {
+        return out;
+    };
+    for (item_index, item) in items.iter().enumerate() {
+        let mime = item.get("mime").and_then(Value::as_str).unwrap_or("");
+        let Some(uri) = item
+            .get("uri")
+            .or_else(|| item.get("url"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        if !mime.starts_with("image/") && !uri.starts_with("data:image/") {
+            continue;
+        }
+        if !uri.starts_with("data:image/") {
+            continue;
+        }
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(fallback_name);
+        out.push(ReadImageItem {
+            item_index,
+            name,
+            uri,
+        });
+    }
+    out
+}
+
+fn read_image_keys(message_id: &str, part_index: usize, part: &MessageContent) -> Vec<String> {
+    read_image_items(part)
+        .into_iter()
+        .map(|item| read_image_key(message_id, part_index, item.item_index))
+        .collect()
+}
+
+fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let rest = uri.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    if !meta
+        .split(';')
+        .any(|part| part.eq_ignore_ascii_case("base64"))
+    {
+        return None;
+    }
+    let engine = base64::engine::general_purpose::STANDARD;
+    engine.decode(payload.as_bytes()).ok().or_else(|| {
+        let cleaned: Vec<u8> = payload
+            .bytes()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
+        engine.decode(&cleaned).ok()
+    })
+}
+
+fn open_image_overlay(s: &mut State, keys: Vec<String>, index: usize) {
+    if keys.is_empty() {
+        return;
+    }
+    let index = index.min(keys.len() - 1);
+    let key = keys[index].clone();
+    s.image_overlay = Some(ImageOverlay { keys, index });
+    s.ensure_full_image(&key);
+}
+
+fn step_image_overlay(s: &mut State, delta: isize) {
+    let Some(overlay) = s.image_overlay.as_mut() else {
+        return;
+    };
+    let len = overlay.keys.len();
+    if len < 2 {
+        return;
+    }
+    overlay.index = (overlay.index as isize + delta).rem_euclid(len as isize) as usize;
+    let key = overlay.keys[overlay.index].clone();
+    s.ensure_full_image(&key);
+}
+
+fn close_image_overlay(s: &mut State) {
+    s.image_overlay = None;
+}
+
 fn toggle_drawer(s: &mut State, key: String) {
     if !s.open_blocks.remove(&key) {
         s.open_blocks.insert(key);
@@ -2575,6 +2800,202 @@ fn drawer_header(key: &str, label: String, open: bool, kind: AgentStepKind, l: L
         .on_press(move |s: &mut State| toggle_drawer(s, toggle.clone()))
 }
 
+fn image_thumbnails(s: &State, l: Look, prefix: &str, keys: &[String]) -> El {
+    let t = l.theme.t;
+    let visible: Vec<&String> = keys
+        .iter()
+        .filter(|key| s.read_images.contains_key(*key))
+        .collect();
+    let overlay_keys = Rc::new(
+        visible
+            .iter()
+            .map(|key| (*key).clone())
+            .collect::<Vec<String>>(),
+    );
+    let mut strip = row()
+        .key(format!("thumbs-{prefix}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .px(8.0)
+        .py(2.0)
+        .flex_wrap()
+        .center_y();
+    for (index, key) in visible.into_iter().enumerate() {
+        let Some(asset) = s.read_images.get(key) else {
+            continue;
+        };
+        let open_keys = Rc::clone(&overlay_keys);
+        let label = format!("View image {}", asset.name);
+        strip = strip.child(
+            el()
+                .key(format!("thumb-{prefix}-{index}"))
+                .size(IMAGE_THUMB_W, IMAGE_THUMB_H)
+                .radius(6.0)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .pixels_fit(asset.thumb.pixels(), SurfaceFit::Fit)
+                .label(label)
+                .on_press(move |s: &mut State| {
+                    open_image_overlay(s, open_keys.as_ref().clone(), index);
+                }),
+        );
+    }
+    strip
+}
+
+fn overlay_icon_button(key: &str, label: &str, glyph: &'static Icon, l: Look) -> El {
+    let t = l.theme.t;
+    el()
+        .key(key)
+        .role("button")
+        .label(label.to_owned())
+        .size(44.0, 44.0)
+        .center()
+        .radius(22.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .hover(t.hover)
+        .press(t.press)
+        .focusable(true)
+        .child(icon(glyph, 20.0).color(t.text))
+}
+
+fn image_overlay_view(
+    s: &State,
+    l: Look,
+    window_width: f32,
+    window_height: f32,
+) -> Option<El> {
+    let overlay = s.image_overlay.as_ref()?;
+    let count = overlay.keys.len();
+    if count == 0 {
+        return None;
+    }
+    let index = overlay.index.min(count - 1);
+    let key = overlay.keys.get(index)?;
+    let asset = s.read_images.get(key)?;
+    let t = l.theme.t;
+    let picture = asset
+        .full
+        .as_ref()
+        .filter(|image| image.is_ready())
+        .unwrap_or(&asset.thumb);
+    let size = picture
+        .intrinsic_size()
+        .or_else(|| {
+            picture
+                .size()
+                .map(|[width, height]| [width as f32, height as f32])
+        })
+        .unwrap_or([16.0, 9.0]);
+    let ratio = (size[0] / size[1].max(1.0)).clamp(0.01, 100.0);
+    let avail_w = (window_width - 160.0).max(120.0);
+    let avail_h = (window_height - 160.0).max(120.0);
+    let (image_w, image_h) = if avail_w / avail_h > ratio {
+        (avail_h * ratio, avail_h)
+    } else {
+        (avail_w, avail_w / ratio)
+    };
+    let image_x = ((window_width - image_w) * 0.5).max(0.0);
+    let image_y = ((window_height - image_h) * 0.5).max(0.0);
+    let mut root = el()
+        .key("image-overlay")
+        .role("dialog")
+        .label(format!("Image {} of {}: {}", index + 1, count, asset.name))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .focusable(true)
+        .no_focus_ring()
+        .instant_changes()
+        .transition(Transition::none())
+        .modal_tx(true, |s: &mut State, _| close_image_overlay(s))
+        .on_key(|s: &mut State, event: &KeyEvent, _tx: &mut Tx| match event.key {
+            Key::Left => {
+                step_image_overlay(s, -1);
+                true
+            }
+            Key::Right => {
+                step_image_overlay(s, 1);
+                true
+            }
+            _ => false,
+        });
+    root = root.child(
+        el()
+            .key("image-overlay-backdrop")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(Color::BLACK.alpha(if l.theme.dark { 0.82 } else { 0.72 }))
+            .on_background_press(close_image_overlay)
+            .transition(Transition::none()),
+    );
+    root = root.child(
+        el()
+            .key("image-overlay-picture")
+            .absolute(image_x, image_y)
+            .size(image_w, image_h)
+            .radius(8.0)
+            .fill(t.bg)
+            .pixels_fit(picture.pixels(), SurfaceFit::Fit)
+            .no_window_drag()
+            .transition(Transition::none()),
+    );
+    if count > 1 {
+        let nav_y = ((window_height - 44.0) * 0.5).max(8.0);
+        root = root
+            .child(
+                overlay_icon_button(
+                    "image-overlay-prev",
+                    "Previous image",
+                    &ICON_CHEVRON_LEFT,
+                    l,
+                )
+                .absolute(16.0, nav_y)
+                .on_press(|s: &mut State| step_image_overlay(s, -1)),
+            )
+            .child(
+                overlay_icon_button(
+                    "image-overlay-next",
+                    "Next image",
+                    &ICON_CHEVRON_RIGHT,
+                    l,
+                )
+                .absolute((window_width - 60.0).max(16.0), nav_y)
+                .on_press(|s: &mut State| step_image_overlay(s, 1)),
+            )
+            .child(
+                row()
+                    .key("image-overlay-counter")
+                    .absolute(0.0, (window_height - 56.0).max(8.0))
+                    .w_full()
+                    .justify_center()
+                    .child(
+                        row()
+                            .px(10.0)
+                            .py(4.0)
+                            .radius(14.0)
+                            .fill(t.card)
+                            .border(1.0, t.card_border)
+                            .child(
+                                text(format!("{} / {}", index + 1, count))
+                                    .font(l.styles.ui_label)
+                                    .color(t.text),
+                            ),
+                    ),
+            );
+    }
+    root = root.child(
+        overlay_icon_button("image-overlay-close", "Close image", &ICON_CLOSE, l)
+            .absolute((window_width - 60.0).max(16.0), 16.0)
+            .autofocus()
+            .on_press(|s: &mut State| close_image_overlay(s)),
+    );
+    Some(root)
+}
+
 /// A collapsed step. Its markdown body is built only while open so large groups stay cheap.
 fn drawer(
     key: String,
@@ -2584,11 +3005,15 @@ fn drawer(
     l: Look,
     width: f32,
     markdown: MarkdownMode,
+    extra: Option<El>,
     body: impl FnOnce() -> String,
 ) -> El {
     let t = l.theme.t;
     let header = drawer_header(&key, label, open, kind, l);
     let mut block = col().w_full().min_w(0.0).gap(4.0).child(header);
+    if let Some(extra) = extra {
+        block = block.child(extra);
+    }
     if open {
         let body = body();
         if !body.trim().is_empty() {
@@ -2689,15 +3114,49 @@ fn flush_pending(
     });
 }
 
+fn finish_turn_images(
+    rows: &mut Vec<ConversationRow>,
+    turn_start: usize,
+    turn_id: &mut Option<String>,
+    turn_images: &mut Vec<String>,
+) {
+    if turn_images.is_empty() {
+        turn_id.take();
+        return;
+    }
+    let id = turn_id
+        .take()
+        .unwrap_or_else(|| format!("turn-{}", rows.len()));
+    let images = std::mem::take(turn_images);
+    let start = turn_start.min(rows.len());
+    let insert_at = rows[start..]
+        .iter()
+        .rposition(|row| matches!(row.kind, ConversationRowKind::AssistantText { .. }))
+        .map_or(rows.len(), |offset| start + offset);
+    rows.insert(
+        insert_at,
+        ConversationRow {
+            key: format!("images-{id}"),
+            kind: ConversationRowKind::Images { keys: images },
+        },
+    );
+}
+
 fn conversation_descriptors(messages: &[SessionMessage]) -> Vec<ConversationRow> {
     let mut rows = Vec::new();
     let mut pending: Vec<PartRef> = Vec::new();
     let mut pending_key: Option<String> = None;
+    let mut turn_images: Vec<String> = Vec::new();
+    let mut turn_id: Option<String> = None;
+    let mut turn_start = 0usize;
 
     for (message_index, message) in messages.iter().enumerate() {
         match message.kind {
             MessageKind::User => {
                 flush_pending(&mut rows, messages, &mut pending, &mut pending_key);
+                finish_turn_images(&mut rows, turn_start, &mut turn_id, &mut turn_images);
+                turn_start = rows.len();
+                turn_id = Some(message.id.clone());
                 if message.text.is_some() {
                     rows.push(ConversationRow {
                         key: format!("user-{}", message.id),
@@ -2708,6 +3167,9 @@ fn conversation_descriptors(messages: &[SessionMessage]) -> Vec<ConversationRow>
                 }
             }
             MessageKind::Assistant => {
+                if turn_id.is_none() {
+                    turn_id = Some(message.id.clone());
+                }
                 for (part_index, part) in message.content.iter().enumerate() {
                     match part.kind {
                         ContentKind::Text => {
@@ -2730,15 +3192,28 @@ fn conversation_descriptors(messages: &[SessionMessage]) -> Vec<ConversationRow>
                                 message: message_index,
                                 part: part_index,
                             });
+                            if part.kind == ContentKind::Tool {
+                                turn_images.extend(read_image_keys(
+                                    &message.id,
+                                    part_index,
+                                    part,
+                                ));
+                            }
                         }
                         ContentKind::Other => {}
                     }
                 }
             }
+            MessageKind::Idle => {
+                flush_pending(&mut rows, messages, &mut pending, &mut pending_key);
+                finish_turn_images(&mut rows, turn_start, &mut turn_id, &mut turn_images);
+                turn_start = rows.len();
+            }
             _ => {}
         }
     }
     flush_pending(&mut rows, messages, &mut pending, &mut pending_key);
+    finish_turn_images(&mut rows, turn_start, &mut turn_id, &mut turn_images);
     rows
 }
 
@@ -2784,6 +3259,9 @@ fn conversation_row(
                 )
             })
             .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
+        ConversationRowKind::Images { keys } => {
+            image_thumbnails(s, l, &descriptor.key, keys)
+        }
         ConversationRowKind::Group { parts, label } => {
             let open = s.open_blocks.contains(&descriptor.key);
             let contents: Vec<&MessageContent> = parts
@@ -2821,12 +3299,21 @@ fn conversation_row(
                                 l,
                                 step_width,
                                 s.settings.markdown,
+                                None,
                                 move || body.unwrap_or_default(),
                             ));
                         }
                         ContentKind::Tool => {
                             let label = tool_label(part);
                             let kind = part_step_kind(part);
+                            let image_keys = read_image_keys(
+                                &s.messages[part_ref.message].id,
+                                part_ref.part,
+                                part,
+                            );
+                            let extra = (!image_keys.is_empty()).then(|| {
+                                image_thumbnails(s, l, &step_key, &image_keys)
+                            });
                             steps = steps.child(drawer(
                                 step_key,
                                 label,
@@ -2835,6 +3322,7 @@ fn conversation_row(
                                 l,
                                 step_width,
                                 s.settings.markdown,
+                                extra,
                                 || tool_markdown(part),
                             ));
                         }
@@ -3620,7 +4108,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         sidebar = sidebar.child(note(error, l));
     }
 
-    let (window_width, _) = cx.window_size();
+    let (window_width, window_height) = cx.window_size();
     let mut overlays = Vec::new();
     let main = if s.show_settings {
         settings_view(s, l, window_width - 220.0, &mut overlays)
@@ -3630,6 +4118,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             None => el().key("main").grow(1.0).h_full(),
         }
     };
+    if let Some(overlay) = image_overlay_view(s, l, window_width, window_height) {
+        overlays.push(overlay);
+    }
 
     // Explicit `transition` registers Rune's layer-effects hook. The default presence fade
     // (opacity on mounts/unmounts) emits an isolated `Kind::Layer` without registering it.
