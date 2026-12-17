@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,8 +13,9 @@ use opencode_sdk::{
 use rune::tok::{self, Theme};
 use rune::{
     AppSpec, Color, ColorScheme, Cx, Cycle, El, Family, GrowthSpec, Icon, Image, ImageCache, Key,
-    KeyEvent, Keybind, Live, LoopSpec, Mods, ScrollSpec, Span, SurfaceFit, TextEdit, TextStyle,
-    Transition, Tx, Waker, auto_grow, col, el, icon, row, text, text_input,
+    KeyEvent, Keybind, Live, LoopSpec, Mods, PointerPress, PopupItem, PopupMenu,
+    PopupMenuRequest, ScrollSpec, Span, SurfaceFit, TextEdit, TextStyle, Transition, Tx, Waker,
+    auto_grow, col, el, icon, row, text, text_input,
 };
 use rune_kit::syntax::{Highlighter, Syntax, SyntaxTheme, lang_for_path};
 use serde_json::Value;
@@ -448,6 +450,7 @@ struct AppSettings {
     conversation_font: Option<String>,
     mono_font: Option<String>,
     shortcuts: Shortcuts,
+    pinned_projects: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -465,6 +468,7 @@ impl Default for AppSettings {
             conversation_font: None,
             mono_font: None,
             shortcuts: Shortcuts::default(),
+            pinned_projects: Vec::new(),
         }
     }
 }
@@ -537,6 +541,21 @@ fn settings_from_value(v: &Value) -> AppSettings {
         conversation_font: font("conversation_font"),
         mono_font: font("mono_font"),
         shortcuts: Shortcuts::from_value(v.get("shortcuts")),
+        pinned_projects: v
+            .get("pinned_projects")
+            .and_then(Value::as_array)
+            .map(|items| {
+                let mut seen = HashSet::new();
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .filter(|id| seen.insert((*id).to_owned()))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -554,6 +573,7 @@ fn settings_to_value(s: &AppSettings) -> Value {
         "conversation_font": s.conversation_font,
         "mono_font": s.mono_font,
         "shortcuts": s.shortcuts.to_value(),
+        "pinned_projects": s.pinned_projects,
     })
 }
 
@@ -1082,7 +1102,10 @@ struct Cmd {
 
 enum Payload {
     Running(Vec<Session>),
-    Projects(Vec<Project>),
+    Projects {
+        projects: Vec<Project>,
+        latest_finished: HashMap<String, f64>,
+    },
     ProjectSessions {
         project_id: String,
         sessions: Vec<ProjectSession>,
@@ -1137,6 +1160,7 @@ struct State {
     pending: HashMap<u64, Request>,
     running: Vec<Session>,
     projects: Vec<Project>,
+    project_latest_finished: HashMap<String, f64>,
     expanded_projects: HashSet<String>,
     project_sessions: HashMap<String, Vec<ProjectSession>>,
     open_session: Option<String>,
@@ -1161,6 +1185,7 @@ struct State {
     theme_files: Vec<ThemeFile>,
     settings_error: Option<String>,
     show_settings: bool,
+    popup_menu: Option<PopupMenuRequest>,
     font_options: Vec<rune_kit::ComboboxOption>,
     mono_font_options: Vec<rune_kit::ComboboxOption>,
     font_options_loaded: bool,
@@ -1200,6 +1225,7 @@ impl State {
             pending: HashMap::new(),
             running: Vec::new(),
             projects: Vec::new(),
+            project_latest_finished: HashMap::new(),
             expanded_projects: HashSet::new(),
             project_sessions: HashMap::new(),
             open_session: None,
@@ -1224,6 +1250,7 @@ impl State {
             theme_files: discover_theme_files(),
             settings_error,
             show_settings: false,
+            popup_menu: None,
             font_options: Vec::new(),
             mono_font_options: Vec::new(),
             font_options_loaded: false,
@@ -1395,7 +1422,7 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
                 project_ids.insert(session.project_id.as_str());
             }
             let mut seen = HashSet::new();
-            let projects = projects
+            let projects: Vec<Project> = projects
                 .into_iter()
                 .filter(|project| {
                     directories.contains(project.canonical.as_str())
@@ -1403,7 +1430,41 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
                 })
                 .filter(|project| seen.insert(project.canonical.clone()))
                 .collect();
-            Ok(Payload::Projects(projects))
+            let mut latest_by_id: HashMap<&str, f64> = HashMap::new();
+            let mut latest_by_dir: HashMap<&str, f64> = HashMap::new();
+            for session in &sessions {
+                let Some(idle) = session.time.idle else {
+                    continue;
+                };
+                for slot in [
+                    latest_by_id.entry(session.project_id.as_str()).or_insert(idle),
+                    latest_by_dir
+                        .entry(session.location.directory.as_str())
+                        .or_insert(idle),
+                ] {
+                    if idle > *slot {
+                        *slot = idle;
+                    }
+                }
+            }
+            let mut latest_finished = HashMap::new();
+            for project in &projects {
+                let mut latest = latest_by_id.get(project.id.as_str()).copied();
+                for directory in std::iter::once(project.canonical.as_str())
+                    .chain(project.sandboxes.iter().map(String::as_str))
+                {
+                    if let Some(idle) = latest_by_dir.get(directory).copied() {
+                        latest = Some(latest.map_or(idle, |current| current.max(idle)));
+                    }
+                }
+                if let Some(idle) = latest {
+                    latest_finished.insert(project.id.clone(), idle);
+                }
+            }
+            Ok(Payload::Projects {
+                projects,
+                latest_finished,
+            })
         }
         Request::ProjectSessions {
             project_id,
@@ -1517,8 +1578,16 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let ok = result.is_ok();
         match result {
             Ok(Payload::Running(running)) => set_if_changed(&mut s.running, running, &mut changed),
-            Ok(Payload::Projects(projects)) => {
+            Ok(Payload::Projects {
+                projects,
+                latest_finished,
+            }) => {
                 set_if_changed(&mut s.projects, projects, &mut changed);
+                set_if_changed(
+                    &mut s.project_latest_finished,
+                    latest_finished,
+                    &mut changed,
+                );
                 let valid: HashSet<String> =
                     s.projects.iter().map(|project| project.id.clone()).collect();
                 let expanded = s.expanded_projects.len();
@@ -1838,6 +1907,99 @@ fn session_dot(session: &Session, running: bool, l: Look) -> El {
     }
 }
 
+fn project_label(project: &Project) -> String {
+    project
+        .name
+        .clone()
+        .or_else(|| {
+            Path::new(&project.canonical)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| project.canonical.clone())
+}
+
+fn project_is_pinned(s: &State, project_id: &str) -> bool {
+    s.settings
+        .pinned_projects
+        .iter()
+        .any(|pinned| pinned == project_id)
+}
+
+fn ordered_projects(s: &State) -> Vec<&Project> {
+    let pinned_order: HashMap<&str, usize> = s
+        .settings
+        .pinned_projects
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (id.as_str(), index))
+        .collect();
+    let mut projects: Vec<&Project> = s.projects.iter().collect();
+    projects.sort_by(|a, b| {
+        match (
+            pinned_order.get(a.id.as_str()),
+            pinned_order.get(b.id.as_str()),
+        ) {
+            (Some(a_index), Some(b_index)) => return a_index.cmp(b_index),
+            (Some(_), None) => return Ordering::Less,
+            (None, Some(_)) => return Ordering::Greater,
+            (None, None) => {}
+        }
+        let a_latest = s
+            .project_latest_finished
+            .get(&a.id)
+            .copied()
+            .unwrap_or(f64::NEG_INFINITY);
+        let b_latest = s
+            .project_latest_finished
+            .get(&b.id)
+            .copied()
+            .unwrap_or(f64::NEG_INFINITY);
+        b_latest
+            .total_cmp(&a_latest)
+            .then_with(|| {
+                project_label(a)
+                    .to_lowercase()
+                    .cmp(&project_label(b).to_lowercase())
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    projects
+}
+
+fn toggle_project_pin(s: &mut State, project_id: String) {
+    if let Some(index) = s
+        .settings
+        .pinned_projects
+        .iter()
+        .position(|pinned| pinned == &project_id)
+    {
+        s.settings.pinned_projects.remove(index);
+    } else {
+        s.settings.pinned_projects.push(project_id);
+    }
+    if let Err(error) = save_settings(&s.settings) {
+        s.settings_error = Some(error);
+    }
+}
+
+fn open_project_menu(s: &mut State, tx: &mut Tx, project_id: String, press: PointerPress) {
+    let pinned = project_is_pinned(s, &project_id);
+    let menu = PopupMenu::new().item(PopupItem::new(
+        "toggle-pin",
+        if pinned { "Unpin project" } else { "Pin project" },
+    ));
+    tx.popup_menu(menu, press, move |s: &mut State, picked, _tx| {
+        if picked == Some("toggle-pin") {
+            toggle_project_pin(s, project_id.clone());
+        }
+    });
+}
+
+fn on_popup_menu(s: &mut State, request: PopupMenuRequest, _tx: &mut Tx) {
+    s.popup_menu = Some(request);
+}
+
 fn projects_list(s: &State, l: Look) -> El {
     let t = l.theme.t;
     let mut root = col();
@@ -1845,41 +2007,49 @@ fn projects_list(s: &State, l: Look) -> El {
     if s.projects.is_empty() {
         root = root.child(note("No projects", l));
     }
-    for project in &s.projects {
-        let label = project
-            .name
-            .clone()
-            .or_else(|| {
-                Path::new(&project.canonical)
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-            .unwrap_or_else(|| project.canonical.clone());
+    for project in ordered_projects(s) {
+        let label = project_label(project);
         let id = project.id.clone();
+        let pinned = project_is_pinned(s, &id);
         let open = s.expanded_projects.contains(&id);
         let toggle_id = id.clone();
+        let menu_id = id.clone();
+        let mut row_el = row()
+            .key(format!("project-{}", project.id))
+            .min_h(32.0)
+            .px(10.0)
+            .gap(6.0)
+            .center_y()
+            .radius(6.0)
+            .child(
+                text(if open { "▾" } else { "▸" })
+                    .font(l.styles.ui_label)
+                    .color(t.text_secondary),
+            )
+            .child(
+                text(label)
+                    .font(l.styles.ui_body)
+                    .color(t.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .max_lines(1),
+            );
+        if pinned {
+            row_el = row_el.child(
+                el()
+                    .key(format!("project-pin-{}", project.id))
+                    .size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(l.theme.accent)
+                    .a11y_hidden(),
+            );
+        }
         root = root.child(
-            row()
-                .key(format!("project-{}", project.id))
-                .min_h(32.0)
-                .px(10.0)
-                .gap(6.0)
-                .center_y()
-                .radius(6.0)
-                .child(
-                    text(if open { "▾" } else { "▸" })
-                        .font(l.styles.ui_label)
-                        .color(t.text_secondary),
-                )
-                .child(
-                    text(label)
-                        .font(l.styles.ui_body)
-                        .color(t.text)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .max_lines(1),
-                )
-                .on_press(move |s: &mut State| toggle_project(s, toggle_id.clone())),
+            row_el
+                .on_press(move |s: &mut State| toggle_project(s, toggle_id.clone()))
+                .on_secondary_press(move |s: &mut State, press: PointerPress, tx: &mut Tx| {
+                    open_project_menu(s, tx, menu_id.clone(), press);
+                }),
         );
         if !open {
             continue;
@@ -5016,6 +5186,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(overlay) = image_overlay_view(s, l, window_width, window_height) {
         overlays.push(overlay);
     }
+    if let Some(request) = &s.popup_menu
+        && request.is_open()
+    {
+        let kit = settings_kit(l);
+        let _ = rune_kit::Menu::from_popup_menu(
+            "context-menu",
+            request,
+            |s: &mut State, picked, tx: &mut Tx| {
+                s.popup_menu = None;
+                tx.resolve_popup_menu(picked);
+            },
+        )
+        .build(&kit, &mut overlays);
+    }
 
     // Explicit `transition` registers Rune's layer-effects hook. The default presence fade
     // (opacity on mounts/unmounts) emits an isolated `Kind::Layer` without registering it.
@@ -5046,5 +5230,6 @@ fn main() {
     }
     .with_init(move || State::new(EchochamberClient::new(client)))
     .on_key_capture(on_key_capture)
+    .on_popup_menu(on_popup_menu)
     .run();
 }
