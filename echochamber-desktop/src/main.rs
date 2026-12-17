@@ -11,8 +11,8 @@ use opencode_sdk::{
 };
 use rune::tok::{self, Theme};
 use rune::{
-    AppSpec, Color, ColorScheme, Cx, El, Family, GrowthSpec, Icon, LoopSpec, ScrollSpec, Span,
-    TextEdit, TextStyle, Transition, Tx, Waker, col, el, icon, row, text, text_input,
+    AppSpec, Color, ColorScheme, Cx, Cycle, El, Family, GrowthSpec, Icon, LoopSpec, ScrollSpec,
+    Span, TextEdit, TextStyle, Transition, Tx, Waker, col, el, icon, row, text, text_input,
 };
 use rune_kit::syntax::{Highlighter, Syntax, SyntaxTheme, lang_for_path};
 use serde_json::Value;
@@ -27,6 +27,19 @@ const DEFAULT_THEME_ID: &str = "__builtin__";
 const MIN_TEXT_SIZE: f32 = 8.0;
 const MAX_TEXT_SIZE: f32 = 32.0;
 const BUILTIN_THEMES_JSON: &str = include_str!("builtin_themes.json");
+const RUNNING_DOT_BLINK: Cycle = Cycle {
+    period: 1.4,
+    phase: 0.0,
+    stops: &[
+        (0.0, 1.0),
+        (0.25, 0.65),
+        (0.5, 0.22),
+        (0.75, 0.65),
+        (1.0, 1.0),
+    ],
+    still: 1.0,
+    fps: 12.0,
+};
 
 static ICON_GEAR: Icon = Icon {
     name: "echochamber-gear",
@@ -1401,7 +1414,8 @@ fn session_dot(session: &Session, running: bool, l: Look) -> El {
             .size(size, size)
             .radius(size * 0.5)
             .fill(l.theme.accent)
-            .looping(LoopSpec::opacity(1.2, 0.0, 0.25, 1.0).essential(true))
+            .a11y_hidden()
+            .looping(LoopSpec::cycle(RUNNING_DOT_BLINK).essential(true))
     } else if session_is_unread(session) {
         el()
             .size(size, size)
