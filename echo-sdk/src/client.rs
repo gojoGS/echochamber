@@ -1,7 +1,7 @@
 use opencode_sdk::{
     AgentInfo, CommandInfo, Error, FileSystemEntry, MessageKind, MessageOrder, MessageQuery,
-    OpencodeClient, Project, ReferenceInfo, Session, SessionCommandInput, SessionMessage,
-    SessionPromptInput, SessionQuery, SkillInfo,
+    ModelInfo, ModelRef, OpencodeClient, Project, ProviderInfo, ReferenceInfo, Session,
+    SessionCommandInput, SessionMessage, SessionPromptInput, SessionQuery, SkillInfo,
 };
 
 #[derive(Clone)]
@@ -78,6 +78,26 @@ impl EchochamberClient {
 
     pub fn list_agents(&self, directory: Option<&str>) -> Result<Vec<AgentInfo>, Error> {
         self.oc_client.agent_list(directory)
+    }
+
+    pub fn list_models(&self, directory: Option<&str>) -> Result<Vec<ModelInfo>, Error> {
+        self.oc_client.model_list(directory)
+    }
+
+    pub fn default_model(&self, directory: Option<&str>) -> Result<Option<ModelInfo>, Error> {
+        self.oc_client.model_default(directory)
+    }
+
+    pub fn list_providers(&self, directory: Option<&str>) -> Result<Vec<ProviderInfo>, Error> {
+        self.oc_client.provider_list(directory)
+    }
+
+    pub fn switch_agent(&self, session_id: &str, agent: &str) -> Result<(), Error> {
+        self.oc_client.session_switch_agent(session_id, agent)
+    }
+
+    pub fn switch_model(&self, session_id: &str, model: &ModelRef) -> Result<(), Error> {
+        self.oc_client.session_switch_model(session_id, model)
     }
 
     pub fn list_skills(&self, directory: Option<&str>) -> Result<Vec<SkillInfo>, Error> {

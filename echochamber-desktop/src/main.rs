@@ -9,9 +9,9 @@ use std::thread;
 use echo_sdk::client::EchochamberClient;
 use opencode_sdk::{
     AgentInfo, CommandInfo, ContentKind, FileSystemEntry, FileSystemKind, MessageContent,
-    MessageKind, OpencodeClient, Project, PromptAgentAttachment, PromptFileAttachment,
-    PromptMention, PromptSkillAttachment, ReferenceInfo, Session, SessionCommandInput,
-    SessionMessage, SessionPromptInput, SkillInfo,
+    MessageKind, ModelInfo, ModelRef, OpencodeClient, Project, PromptAgentAttachment,
+    PromptFileAttachment, PromptMention, PromptSkillAttachment, ProviderInfo, ReferenceInfo,
+    Session, SessionCommandInput, SessionMessage, SessionPromptInput, SkillInfo,
 };
 use rune::tok::{self, Theme};
 use rune::{
@@ -205,6 +205,17 @@ enum Request {
     AutocompleteFiles {
         directory: Option<String>,
         query: String,
+    },
+    SessionOptions {
+        directory: Option<String>,
+    },
+    SwitchAgent {
+        session: String,
+        agent: String,
+    },
+    SwitchModel {
+        session: String,
+        model: ModelRef,
     },
 }
 
@@ -1255,6 +1266,21 @@ enum Payload {
         query: String,
         entries: Vec<FileSystemEntry>,
     },
+    SessionOptions {
+        directory: Option<String>,
+        agents: Vec<AgentInfo>,
+        models: Vec<ModelInfo>,
+        default_model: Option<ModelInfo>,
+        providers: Vec<ProviderInfo>,
+    },
+    AgentSwitched {
+        session_id: String,
+        agent: String,
+    },
+    ModelSwitched {
+        session_id: String,
+        model: ModelRef,
+    },
 }
 
 struct Res {
@@ -1267,6 +1293,31 @@ struct Services {
     client: EchochamberClient,
     cmd_rx: mpsc::Receiver<Cmd>,
     res_tx: mpsc::Sender<Res>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComposerOptionPicker {
+    Agent,
+    Model,
+    Thinking,
+}
+
+#[derive(Default)]
+struct SessionOptionsState {
+    key: Option<String>,
+    attempted_key: Option<String>,
+    failed: bool,
+    agents: Vec<AgentInfo>,
+    models: Vec<ModelInfo>,
+    default_model: Option<ModelInfo>,
+    providers: Vec<ProviderInfo>,
+    popup: Option<ComposerOptionPicker>,
+}
+
+impl SessionOptionsState {
+    fn close_popup(&mut self) {
+        self.popup = None;
+    }
 }
 
 #[derive(Default)]
@@ -1318,6 +1369,7 @@ struct State {
     shortcut_errors: [Option<String>; ShortcutAction::COUNT],
     composer: TextEdit,
     autocomplete: AutocompleteState,
+    session_options: SessionOptionsState,
     composer_mentions: Vec<ComposerMention>,
     error: Option<String>,
     settings: AppSettings,
@@ -1385,6 +1437,7 @@ impl State {
             shortcut_errors: std::array::from_fn(|_| None),
             composer: TextEdit::default(),
             autocomplete: AutocompleteState::default(),
+            session_options: SessionOptionsState::default(),
             composer_mentions: Vec::new(),
             error: None,
             settings,
@@ -1641,6 +1694,7 @@ fn sync_autocomplete(s: &mut State) -> bool {
     if s.autocomplete.trigger.as_ref() != Some(&trigger_value) {
         s.autocomplete.trigger = Some(trigger_value.clone());
         s.autocomplete.selected = 0;
+        s.session_options.close_popup();
     }
 
     if s.autocomplete.catalog_key.as_deref() != Some(key.as_str()) {
@@ -1691,6 +1745,232 @@ fn sync_autocomplete(s: &mut State) -> bool {
         s.autocomplete.files.clear();
     }
     changed
+}
+
+fn session_options_ready(s: &State) -> bool {
+    let directory = composer_directory(s);
+    let key = directory_key(&directory);
+    s.session_options.key.as_deref() == Some(key.as_str())
+}
+
+fn sync_session_options(s: &mut State) -> bool {
+    let Some(session_id) = s.open_session.as_deref() else {
+        return false;
+    };
+    let Some(session) = s
+        .session
+        .as_ref()
+        .filter(|session| session.id == session_id)
+    else {
+        return false;
+    };
+    let directory = Some(session.location.directory.clone());
+    let key = directory_key(&directory);
+    let mut changed = false;
+    if s.session_options.key.is_some() && s.session_options.key.as_deref() != Some(key.as_str()) {
+        let options = &mut s.session_options;
+        options.key = None;
+        options.agents.clear();
+        options.models.clear();
+        options.default_model = None;
+        options.providers.clear();
+        options.popup = None;
+        changed = true;
+    }
+    if s.session_options.attempted_key.as_deref() == Some(key.as_str()) {
+        return changed;
+    }
+    s.session_options.attempted_key = Some(key);
+    s.session_options.failed = false;
+    s.request(Request::SessionOptions { directory });
+    changed
+}
+
+fn provider_label(s: &State, provider_id: &str) -> String {
+    s.session_options
+        .providers
+        .iter()
+        .find(|provider| provider.id == provider_id)
+        .map(|provider| {
+            if provider.name.trim().is_empty() {
+                provider.id.clone()
+            } else {
+                provider.name.clone()
+            }
+        })
+        .unwrap_or_else(|| provider_id.to_owned())
+}
+
+fn current_model_ref(s: &State) -> Option<ModelRef> {
+    if let Some(model) = s.session.as_ref().and_then(|session| session.model.clone()) {
+        return Some(model);
+    }
+    s.session_options
+        .default_model
+        .as_ref()
+        .map(|model| ModelRef {
+            id: model.id.clone(),
+            provider_id: model.provider_id.clone(),
+            variant: None,
+        })
+}
+
+fn current_model_info(s: &State) -> Option<&ModelInfo> {
+    let current = current_model_ref(s)?;
+    s.session_options
+        .models
+        .iter()
+        .find(|model| model.id == current.id && model.provider_id == current.provider_id)
+        .or_else(|| {
+            s.session_options
+                .default_model
+                .as_ref()
+                .filter(|model| {
+                    model.id == current.id && model.provider_id == current.provider_id
+                })
+        })
+}
+
+fn thinking_variant_id(variant: Option<&str>) -> Option<&str> {
+    variant.filter(|variant| !variant.is_empty() && *variant != "default")
+}
+
+fn thinking_variant_label(variant: Option<&str>) -> String {
+    match thinking_variant_id(variant) {
+        None => "Default".to_owned(),
+        Some("none") => "None".to_owned(),
+        Some("minimal") => "Minimal".to_owned(),
+        Some("low") => "Low".to_owned(),
+        Some("medium") => "Medium".to_owned(),
+        Some("high") => "High".to_owned(),
+        Some("xhigh") => "Extra High".to_owned(),
+        Some("max") => "Max".to_owned(),
+        Some(other) => other.to_owned(),
+    }
+}
+
+fn agent_display_label(s: &State) -> String {
+    let Some(id) = s.session.as_ref().and_then(|session| session.agent.as_deref()) else {
+        return "Default".to_owned();
+    };
+    s.session_options
+        .agents
+        .iter()
+        .find(|agent| agent.id == id)
+        .map(|agent| {
+            if agent.name.trim().is_empty() {
+                agent.id.clone()
+            } else {
+                agent.name.clone()
+            }
+        })
+        .unwrap_or_else(|| id.to_owned())
+}
+
+fn model_display_label(s: &State) -> String {
+    current_model_info(s)
+        .map(|model| {
+            if model.name.trim().is_empty() {
+                model.id.clone()
+            } else {
+                model.name.clone()
+            }
+        })
+        .or_else(|| current_model_ref(s).map(|model| model.id))
+        .unwrap_or_else(|| "Default".to_owned())
+}
+
+fn thinking_display_label(s: &State) -> String {
+    let variant = s
+        .session
+        .as_ref()
+        .and_then(|session| session.model.as_ref())
+        .and_then(|model| model.variant.as_deref());
+    thinking_variant_label(variant)
+}
+
+fn toggle_composer_option_popup(s: &mut State, picker: ComposerOptionPicker) {
+    if s.session_options.popup == Some(picker) {
+        s.session_options.close_popup();
+        return;
+    }
+    s.autocomplete.close_popup();
+    if s.session_options.failed {
+        s.session_options.failed = false;
+        s.session_options.attempted_key = None;
+    }
+    s.session_options.popup = Some(picker);
+}
+
+fn choose_session_agent(s: &mut State, agent: String) {
+    s.session_options.close_popup();
+    let Some(session_id) = s.open_session.clone() else {
+        return;
+    };
+    if s.session.as_ref().and_then(|session| session.agent.as_deref()) == Some(agent.as_str()) {
+        return;
+    }
+    s.enqueue(Request::SwitchAgent {
+        session: session_id,
+        agent,
+    });
+}
+
+fn choose_session_model(s: &mut State, provider_id: String, id: String) {
+    s.session_options.close_popup();
+    let Some(session_id) = s.open_session.clone() else {
+        return;
+    };
+    let current = current_model_ref(s);
+    if current
+        .as_ref()
+        .is_some_and(|model| model.provider_id == provider_id && model.id == id)
+    {
+        return;
+    }
+    let previous_variant = current
+        .as_ref()
+        .and_then(|model| thinking_variant_id(model.variant.as_deref()))
+        .map(str::to_owned);
+    let variant = previous_variant.filter(|variant| {
+        s.session_options
+            .models
+            .iter()
+            .find(|model| model.provider_id == provider_id && model.id == id)
+            .is_some_and(|model| model.variants.iter().any(|item| item.id == *variant))
+    });
+    let model = ModelRef {
+        id,
+        provider_id,
+        variant,
+    };
+    s.enqueue(Request::SwitchModel {
+        session: session_id,
+        model,
+    });
+}
+
+fn choose_thinking_variant(s: &mut State, variant: Option<String>) {
+    s.session_options.close_popup();
+    let Some(session_id) = s.open_session.clone() else {
+        return;
+    };
+    let Some(current) = current_model_ref(s) else {
+        return;
+    };
+    let variant = variant.filter(|variant| thinking_variant_id(Some(variant)).is_some());
+    if thinking_variant_id(current.variant.as_deref()) == variant.as_deref() {
+        return;
+    }
+    let model = ModelRef {
+        id: current.id,
+        provider_id: current.provider_id,
+        variant,
+    };
+    s.enqueue(Request::SwitchModel {
+        session: session_id,
+        model,
+    });
 }
 
 fn common_prefix_len(left: &str, right: &str) -> usize {
@@ -2314,6 +2594,42 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
                 entries,
             })
             .map_err(|error| error.to_string()),
+        Request::SessionOptions { directory } => {
+            let location = directory.as_deref();
+            let agents = client
+                .list_agents(location)
+                .map_err(|error| error.to_string())?;
+            let models = client
+                .list_models(location)
+                .map_err(|error| error.to_string())?;
+            let default_model = client
+                .default_model(location)
+                .map_err(|error| error.to_string())?;
+            let providers = client
+                .list_providers(location)
+                .map_err(|error| error.to_string())?;
+            Ok(Payload::SessionOptions {
+                directory: directory.clone(),
+                agents,
+                models,
+                default_model,
+                providers,
+            })
+        }
+        Request::SwitchAgent { session, agent } => client
+            .switch_agent(session, agent)
+            .map(|()| Payload::AgentSwitched {
+                session_id: session.clone(),
+                agent: agent.clone(),
+            })
+            .map_err(|error| error.to_string()),
+        Request::SwitchModel { session, model } => client
+            .switch_model(session, model)
+            .map(|()| Payload::ModelSwitched {
+                session_id: session.clone(),
+                model: model.clone(),
+            })
+            .map_err(|error| error.to_string()),
     }
 }
 
@@ -2490,6 +2806,53 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     }
                 }
             }
+            Ok(Payload::SessionOptions {
+                directory,
+                agents,
+                models,
+                default_model,
+                providers,
+            }) => {
+                if directory == composer_directory(s) {
+                    let key = directory_key(&directory);
+                    let options = &mut s.session_options;
+                    let changed_options = options.key.as_deref() != Some(key.as_str())
+                        || options.agents != agents
+                        || options.models != models
+                        || options.default_model != default_model
+                        || options.providers != providers
+                        || options.failed;
+                    options.key = Some(key);
+                    options.failed = false;
+                    options.agents = agents;
+                    options.models = models;
+                    options.default_model = default_model;
+                    options.providers = providers;
+                    if changed_options {
+                        changed = true;
+                    }
+                }
+            }
+            Ok(Payload::AgentSwitched { session_id, agent }) => {
+                if s.open_session.as_deref() == Some(session_id.as_str())
+                    && let Some(session) = s.session.as_mut()
+                    && session.id == session_id
+                    && session.agent.as_deref() != Some(agent.as_str())
+                {
+                    session.agent = Some(agent);
+                    changed = true;
+                }
+            }
+            Ok(Payload::ModelSwitched { session_id, model }) => {
+                if s.open_session.as_deref() == Some(session_id.as_str())
+                    && let Some(session) = s.session.as_mut()
+                    && session.id == session_id
+                    && session.model.as_ref() != Some(&model)
+                {
+                    session.model = Some(model);
+                    changed = true;
+                }
+            }
             Err(error) => match &cmd.request {
                 Request::AutocompleteFiles { directory, query } => {
                     let key = (directory_key(directory), query.clone());
@@ -2497,6 +2860,15 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                         s.autocomplete.files_pending = false;
                         s.autocomplete.files_failed = true;
                         changed = true;
+                    }
+                }
+                Request::SessionOptions { directory } => {
+                    if directory == &composer_directory(s) {
+                        let options = &mut s.session_options;
+                        if !options.failed {
+                            options.failed = true;
+                            changed = true;
+                        }
                     }
                 }
                 _ => {
@@ -2530,6 +2902,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     tx.wake_at(s.last_refresh + REFRESH_SECS);
 
     if sync_autocomplete(s) {
+        changed = true;
+    }
+    if sync_session_options(s) {
         changed = true;
     }
 
@@ -2604,6 +2979,7 @@ fn commit_all_shortcut_edits(s: &mut State) {
 fn open_settings(s: &mut State) {
     s.show_settings = true;
     s.autocomplete.close_popup();
+    s.session_options.close_popup();
     clear_inspect(s);
     s.focused_target = None;
     reset_shortcut_edits(s);
@@ -2663,6 +3039,7 @@ fn reload_themes(s: &mut State, tx: &mut Tx) {
 fn open_session(s: &mut State, session_id: String) {
     s.show_settings = false;
     s.autocomplete.close_popup();
+    s.session_options.close_popup();
     s.autocomplete.dismissed = None;
     s.open_session = Some(session_id.clone());
     s.session = None;
@@ -4165,6 +4542,8 @@ fn open_image_overlay(s: &mut State, keys: Vec<String>, index: usize) {
     let key = keys[index].clone();
     clear_inspect(s);
     s.focused_target = None;
+    s.autocomplete.close_popup();
+    s.session_options.close_popup();
     s.image_overlay = Some(ImageOverlay { keys, index });
     s.ensure_full_image(&key);
 }
@@ -5177,6 +5556,13 @@ fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus("messages-scroll", false);
         return true;
     }
+    if s.session_options.popup.is_some()
+        && event.key == Key::Escape
+        && event.mods.is_empty()
+    {
+        s.session_options.close_popup();
+        return true;
+    }
     if s.autocomplete.trigger.is_some() && handle_autocomplete_key(s, event) {
         return true;
     }
@@ -5396,6 +5782,317 @@ fn autocomplete_popup(s: &State, l: Look, fallback_width: f32) -> Option<El> {
     Some(panel)
 }
 
+fn composer_option_row(
+    index: usize,
+    display: String,
+    detail: String,
+    selected: bool,
+    l: Look,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let t = l.theme.t;
+    let mut item = row()
+        .key(format!("composer-option-item-{index}"))
+        .w_full()
+        .min_w(0.0)
+        .min_h(32.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .fill(if selected {
+            t.hover
+        } else {
+            Color::TRANSPARENT
+        })
+        .preserve_focus_on_press(true)
+        .hit()
+        .child(
+            text(display)
+                .font(l.styles.ui_body)
+                .color(t.text)
+                .min_w(80.0)
+                .max_lines(1)
+                .truncate(),
+        );
+    if detail.is_empty() {
+        item = item.child(el().grow(1.0));
+    } else {
+        item = item.child(
+            text(detail)
+                .font(l.styles.ui_label)
+                .color(t.text_secondary)
+                .grow(1.0)
+                .min_w(0.0)
+                .max_lines(1)
+                .truncate(),
+        );
+    }
+    item.on_press(on_press)
+}
+
+fn composer_option_empty(panel: El, message: &str, l: Look) -> El {
+    let t = l.theme.t;
+    panel.child(
+        el()
+            .key("composer-option-empty")
+            .min_h(32.0)
+            .px(8.0)
+            .center_y()
+            .child(
+                text(message.to_owned())
+                    .font(l.styles.ui_label)
+                    .color(t.text_secondary),
+            ),
+    )
+}
+
+fn composer_options_popup(s: &State, l: Look, fallback_width: f32) -> Option<El> {
+    let picker = s.session_options.popup?;
+    let t = l.theme.t;
+    let (anchor_key, min_width) = match picker {
+        ComposerOptionPicker::Agent => ("composer-agent", 240.0),
+        ComposerOptionPicker::Model => ("composer-model", 340.0),
+        ComposerOptionPicker::Thinking => ("composer-thinking", 220.0),
+    };
+    let width = rune::memo::layout_with(anchor_key, |rect| rect[2].to_bits())
+        .map(f32::from_bits)
+        .filter(|width| width.is_finite() && *width > 0.0)
+        .unwrap_or(min_width)
+        .max(min_width)
+        .min(fallback_width.max(min_width));
+    let panel = col()
+        .key("composer-option-popup")
+        .w(width)
+        .min_w(0.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(10.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(8.0, 24.0, t.shadow)
+        .shadow(0.0, 1.0, t.edge)
+        .preserve_focus_on_press(true)
+        .hit()
+        .anchored_fit(anchor_key, Side::Top, Align::Start, 6.0);
+    if !session_options_ready(s) {
+        return Some(composer_option_empty(
+            panel,
+            if s.session_options.failed {
+                "Could not load options"
+            } else {
+                "Loading…"
+            },
+            l,
+        ));
+    }
+    let mut items = Vec::new();
+    match picker {
+        ComposerOptionPicker::Agent => {
+            let current_agent = s
+                .session
+                .as_ref()
+                .and_then(|session| session.agent.as_deref());
+            for agent in s.session_options.agents.iter().filter(|agent| {
+                !agent.hidden && agent.mode.as_deref() != Some("subagent")
+            }) {
+                let index = items.len();
+                let display = if agent.name.trim().is_empty() {
+                    agent.id.clone()
+                } else {
+                    agent.name.clone()
+                };
+                let detail = agent.description.clone().unwrap_or_default();
+                let selected = current_agent == Some(agent.id.as_str());
+                let id = agent.id.clone();
+                items.push(composer_option_row(
+                    index,
+                    display,
+                    detail,
+                    selected,
+                    l,
+                    move |s| choose_session_agent(s, id.clone()),
+                ));
+            }
+            if items.is_empty() {
+                return Some(composer_option_empty(panel, "No agents available", l));
+            }
+        }
+        ComposerOptionPicker::Model => {
+            let current = current_model_ref(s);
+            for model in s.session_options.models.iter().filter(|model| {
+                model.enabled
+                    && model
+                        .kind
+                        .as_deref()
+                        .is_none_or(|kind| kind == "chat")
+            }) {
+                let index = items.len();
+                let display = if model.name.trim().is_empty() {
+                    model.id.clone()
+                } else {
+                    model.name.clone()
+                };
+                let detail = provider_label(s, &model.provider_id);
+                let selected = current.as_ref().is_some_and(|current| {
+                    current.provider_id == model.provider_id && current.id == model.id
+                });
+                let provider_id = model.provider_id.clone();
+                let id = model.id.clone();
+                items.push(composer_option_row(
+                    index,
+                    display,
+                    detail,
+                    selected,
+                    l,
+                    move |s| choose_session_model(s, provider_id.clone(), id.clone()),
+                ));
+            }
+            if items.is_empty() {
+                return Some(composer_option_empty(panel, "No models available", l));
+            }
+        }
+        ComposerOptionPicker::Thinking => {
+            let current = current_model_ref(s);
+            let current_variant = current
+                .as_ref()
+                .and_then(|model| thinking_variant_id(model.variant.as_deref()));
+            let mut choices: Vec<Option<String>> = vec![None];
+            if let Some(model) = current_model_info(s) {
+                for variant in &model.variants {
+                    if thinking_variant_id(Some(variant.id.as_str())).is_some()
+                        && !choices
+                            .iter()
+                            .any(|choice| choice.as_deref() == Some(variant.id.as_str()))
+                    {
+                        choices.push(Some(variant.id.clone()));
+                    }
+                }
+            }
+            if let Some(current_variant) = current_variant
+                && !choices
+                    .iter()
+                    .any(|choice| choice.as_deref() == Some(current_variant))
+            {
+                choices.push(Some(current_variant.to_owned()));
+            }
+            for choice in &choices {
+                let index = items.len();
+                let display = thinking_variant_label(choice.as_deref());
+                let detail = if choice.is_none() {
+                    "Use model default".to_owned()
+                } else {
+                    String::new()
+                };
+                let selected = current_variant == choice.as_deref();
+                let value = choice.clone();
+                items.push(composer_option_row(
+                    index,
+                    display,
+                    detail,
+                    selected,
+                    l,
+                    move |s| choose_thinking_variant(s, value.clone()),
+                ));
+            }
+            if items.is_empty() {
+                return Some(composer_option_empty(panel, "No thinking levels available", l));
+            }
+        }
+    }
+    let list = col()
+        .key("composer-option-list")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .max_h(360.0)
+        .scroll(ScrollSpec::default())
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .children(items),
+        );
+    Some(panel.child(list))
+}
+
+fn composer_option_chip(
+    key: &str,
+    label: &str,
+    value: String,
+    open: bool,
+    l: Look,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let t = l.theme.t;
+    row()
+        .key(key)
+        .min_w(0.0)
+        .min_h(26.0)
+        .px(8.0)
+        .gap(5.0)
+        .center_y()
+        .radius(6.0)
+        .fill(if open { t.press } else { t.control_track })
+        .preserve_focus_on_press(true)
+        .hit()
+        .child(text(label).font(l.styles.ui_label).color(t.text_secondary))
+        .child(
+            text(value)
+                .font(l.styles.ui_label)
+                .color(t.text)
+                .max_lines(1)
+                .truncate(),
+        )
+        .on_press(on_press)
+}
+
+fn composer_options_bar(s: &State, l: Look) -> El {
+    let popup = s.session_options.popup;
+    row()
+        .key("composer-options")
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .pb(10.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            composer_option_chip(
+                "composer-agent",
+                "Agent",
+                agent_display_label(s),
+                popup == Some(ComposerOptionPicker::Agent),
+                l,
+                |s| toggle_composer_option_popup(s, ComposerOptionPicker::Agent),
+            )
+            .max_w(200.0),
+        )
+        .child(
+            composer_option_chip(
+                "composer-model",
+                "Model",
+                model_display_label(s),
+                popup == Some(ComposerOptionPicker::Model),
+                l,
+                |s| toggle_composer_option_popup(s, ComposerOptionPicker::Model),
+            )
+            .max_w(360.0),
+        )
+        .child(
+            composer_option_chip(
+                "composer-thinking",
+                "Thinking",
+                thinking_display_label(s),
+                popup == Some(ComposerOptionPicker::Thinking),
+                l,
+                |s| toggle_composer_option_popup(s, ComposerOptionPicker::Thinking),
+            )
+            .max_w(180.0),
+        )
+}
+
 fn composer(s: &State, l: Look) -> El {
     let t = l.theme.t;
     let spans = Highlighter::builtin().shared_spans(
@@ -5429,7 +6126,7 @@ fn composer(s: &State, l: Look) -> El {
         .fill(l.theme.accent)
         .child(text("Send").font(l.styles.ui_label).color(t.bg))
         .on_press(|s: &mut State| send_prompt(s));
-    row()
+    let composer_row = row()
         .key("composer-row")
         .w_full()
         .gap(8.0)
@@ -5437,7 +6134,14 @@ fn composer(s: &State, l: Look) -> El {
         .center_y()
         .fill(t.card)
         .child(field)
-        .child(send)
+        .child(send);
+    col()
+        .key("composer-shell")
+        .w_full()
+        .min_w(0.0)
+        .fill(t.card)
+        .child(composer_row)
+        .child(composer_options_bar(s, l))
 }
 
 fn session_view(s: &State, session_id: &str, l: Look, width: f32) -> El {
@@ -6209,6 +6913,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         && s.open_session.is_some()
         && let Some(popup) =
             autocomplete_popup(s, l, (window_width - 220.0 - 120.0).max(260.0))
+    {
+        overlays.push(popup);
+    }
+    if !s.show_settings
+        && s.open_session.is_some()
+        && let Some(popup) =
+            composer_options_popup(s, l, (window_width - 220.0 - 48.0).max(240.0))
     {
         overlays.push(popup);
     }

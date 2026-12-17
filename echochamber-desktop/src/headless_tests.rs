@@ -829,3 +829,289 @@ fn headless_autocomplete_commands_navigation_and_execution() {
     key(&mut rt, Key::Enter, Mods::default());
     assert_eq!(rt.state.composer.text, "/init ");
 }
+
+fn model_info(
+    id: &str,
+    provider_id: &str,
+    name: &str,
+    variants: &[&str],
+) -> ModelInfo {
+    ModelInfo {
+        id: id.to_owned(),
+        model_id: id.to_owned(),
+        provider_id: provider_id.to_owned(),
+        name: name.to_owned(),
+        kind: Some("chat".to_owned()),
+        variants: variants
+            .iter()
+            .map(|id| opencode_sdk::ModelVariant { id: (*id).to_owned() })
+            .collect(),
+        enabled: true,
+    }
+}
+
+#[test]
+fn headless_composer_agent_model_and_thinking_pickers() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1100.0, 1200.0));
+    seed_conversation(&mut rt);
+    rt.update(|s, _| {
+        let session = s.session.as_mut().expect("seeded session");
+        session.agent = Some("build".to_owned());
+        session.model = Some(ModelRef {
+            id: "muse-ember-1.1".to_owned(),
+            provider_id: "opencode-go".to_owned(),
+            variant: Some("high".to_owned()),
+        });
+    });
+    rt.frame(0.0);
+
+    // Loading the session queues the agent/model/provider catalog for its directory.
+    let directory = Some("/tmp/p1".to_owned());
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(request, Request::SessionOptions { directory: dir } if dir == &directory)
+    }));
+    deliver(
+        &mut rt,
+        Request::SessionOptions { directory: directory.clone() },
+        Ok(Payload::SessionOptions {
+            directory: directory.clone(),
+            agents: vec![
+                AgentInfo {
+                    id: "build".to_owned(),
+                    name: "Build".to_owned(),
+                    description: Some("Default agent".to_owned()),
+                    mode: Some("primary".to_owned()),
+                    hidden: false,
+                },
+                AgentInfo {
+                    id: "plan".to_owned(),
+                    name: "Plan".to_owned(),
+                    description: Some("Plan changes".to_owned()),
+                    mode: Some("primary".to_owned()),
+                    hidden: false,
+                },
+                AgentInfo {
+                    id: "explore".to_owned(),
+                    name: "Explore".to_owned(),
+                    description: None,
+                    mode: Some("subagent".to_owned()),
+                    hidden: false,
+                },
+                AgentInfo {
+                    id: "compaction".to_owned(),
+                    name: "Compaction".to_owned(),
+                    description: None,
+                    mode: Some("primary".to_owned()),
+                    hidden: true,
+                },
+            ],
+            models: vec![
+                model_info(
+                    "muse-ember-1.1",
+                    "opencode-go",
+                    "Muse Ember 1.1",
+                    &["low", "high", "max"],
+                ),
+                model_info(
+                    "claude-opus-5",
+                    "opencode",
+                    "Claude Opus 5",
+                    &["low", "high"],
+                ),
+                ModelInfo {
+                    enabled: false,
+                    ..model_info("disabled", "opencode", "Disabled", &[])
+                },
+            ],
+            default_model: Some(model_info(
+                "deepseek-v4.1-flash",
+                "opencode-go",
+                "DeepSeek V4.1 Flash",
+                &["low", "high"],
+            )),
+            providers: vec![
+                ProviderInfo {
+                    id: "opencode-go".to_owned(),
+                    name: "OpenCode Go".to_owned(),
+                },
+                ProviderInfo {
+                    id: "opencode".to_owned(),
+                    name: "OpenCode API".to_owned(),
+                },
+            ],
+        }),
+    );
+
+    // The selector bar sits below the composer row and shows the session values.
+    let (composer, _) = rt.presented("composer").expect("composer field");
+    let (options, _) = rt.presented("composer-options").expect("composer options bar");
+    assert!(options[1] >= composer[1] + composer[3] - 0.5);
+    assert!(rt.find("composer-agent").is_some());
+    assert!(rt.find("composer-model").is_some());
+    assert!(rt.find("composer-thinking").is_some());
+    assert_eq!(agent_display_label(&rt.state), "Build");
+    assert_eq!(model_display_label(&rt.state), "Muse Ember 1.1");
+    assert_eq!(thinking_display_label(&rt.state), "High");
+
+    // Agent picker excludes subagents and hidden agents, floats above its chip, and switches.
+    rt.click("composer-agent");
+    rt.frame(0.0);
+    let (agent_chip, _) = rt.presented("composer-agent").expect("agent chip");
+    let (popup, _) = rt.presented("composer-option-popup").expect("agent popup");
+    assert!(popup[1] + popup[3] <= agent_chip[1] + 0.5);
+    assert!(rt.find("composer-option-item-0").is_some());
+    assert!(rt.find("composer-option-item-1").is_some());
+    assert!(rt.find("composer-option-item-2").is_none());
+    rt.click("composer-option-item-1");
+    rt.frame(0.0);
+    assert!(rt.state.session_options.popup.is_none());
+    assert!(matches!(
+        rt.state.pending.values().find(|request| matches!(request, Request::SwitchAgent { .. })),
+        Some(Request::SwitchAgent { session, agent }) if session == "s1" && agent == "plan"
+    ));
+    let request = rt
+        .state
+        .pending
+        .values()
+        .find(|request| matches!(request, Request::SwitchAgent { .. }))
+        .cloned()
+        .unwrap();
+    deliver(
+        &mut rt,
+        request,
+        Ok(Payload::AgentSwitched {
+            session_id: "s1".to_owned(),
+            agent: "plan".to_owned(),
+        }),
+    );
+    assert_eq!(rt.state.session.as_ref().unwrap().agent.as_deref(), Some("plan"));
+    assert_eq!(agent_display_label(&rt.state), "Plan");
+    rt.update(|s, _| s.pending.clear());
+
+    // Model picker lists enabled chat models, shows providers, and preserves supported thinking.
+    rt.click("composer-model");
+    rt.frame(0.0);
+    assert!(rt.find("composer-option-item-0").is_some());
+    assert!(rt.find("composer-option-item-1").is_some());
+    assert!(rt.find("composer-option-item-2").is_none());
+    rt.click("composer-option-item-1");
+    rt.frame(0.0);
+    let request = rt
+        .state
+        .pending
+        .values()
+        .find(|request| matches!(request, Request::SwitchModel { .. }))
+        .cloned()
+        .expect("switch model request");
+    assert!(matches!(
+        &request,
+        Request::SwitchModel { session, model }
+            if session == "s1"
+                && model.provider_id == "opencode"
+                && model.id == "claude-opus-5"
+                && model.variant.as_deref() == Some("high")
+    ));
+    let model = ModelRef {
+        id: "claude-opus-5".to_owned(),
+        provider_id: "opencode".to_owned(),
+        variant: Some("high".to_owned()),
+    };
+    deliver(
+        &mut rt,
+        request,
+        Ok(Payload::ModelSwitched {
+            session_id: "s1".to_owned(),
+            model,
+        }),
+    );
+    assert_eq!(model_display_label(&rt.state), "Claude Opus 5");
+    rt.update(|s, _| s.pending.clear());
+
+    // Thinking picker offers Default plus the selected model's variants.
+    rt.click("composer-thinking");
+    rt.frame(0.0);
+    assert_eq!(thinking_display_label(&rt.state), "High");
+    assert!(rt.find("composer-option-item-0").is_some());
+    assert!(rt.find("composer-option-item-1").is_some());
+    assert!(rt.find("composer-option-item-2").is_some());
+    assert!(rt.find("composer-option-item-3").is_none());
+    rt.click("composer-option-item-1");
+    rt.frame(0.0);
+    let request = rt
+        .state
+        .pending
+        .values()
+        .find(|request| matches!(request, Request::SwitchModel { .. }))
+        .cloned()
+        .expect("switch thinking request");
+    assert!(
+        matches!(
+            &request,
+            Request::SwitchModel { session, model }
+                if session == "s1"
+                    && model.provider_id == "opencode"
+                    && model.id == "claude-opus-5"
+                    && model.variant.as_deref() == Some("low")
+        ),
+        "unexpected request: {request:?}"
+    );
+    deliver(
+        &mut rt,
+        request,
+        Ok(Payload::ModelSwitched {
+            session_id: "s1".to_owned(),
+            model: ModelRef {
+                id: "claude-opus-5".to_owned(),
+                provider_id: "opencode".to_owned(),
+                variant: Some("low".to_owned()),
+            },
+        }),
+    );
+    assert_eq!(thinking_display_label(&rt.state), "Low");
+    rt.update(|s, _| s.pending.clear());
+
+    // Choosing Default clears the variant from the model reference.
+    rt.click("composer-thinking");
+    rt.frame(0.0);
+    rt.click("composer-option-item-0");
+    rt.frame(0.0);
+    let request = rt
+        .state
+        .pending
+        .values()
+        .find(|request| matches!(request, Request::SwitchModel { .. }))
+        .cloned()
+        .expect("default thinking request");
+    assert!(
+        matches!(
+            &request,
+            Request::SwitchModel { session, model }
+                if session == "s1" && model.variant.is_none()
+        ),
+        "unexpected request: {request:?}"
+    );
+    deliver(
+        &mut rt,
+        request,
+        Ok(Payload::ModelSwitched {
+            session_id: "s1".to_owned(),
+            model: ModelRef {
+                id: "claude-opus-5".to_owned(),
+                provider_id: "opencode".to_owned(),
+                variant: None,
+            },
+        }),
+    );
+    assert_eq!(thinking_display_label(&rt.state), "Default");
+    rt.update(|s, _| s.pending.clear());
+
+    // Escape dismisses the picker popup without changing anything.
+    rt.click("composer-thinking");
+    rt.frame(0.0);
+    assert!(rt.find("composer-option-popup").is_some());
+    key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.session_options.popup.is_none());
+    assert!(rt.find("composer-option-popup").is_none());
+}

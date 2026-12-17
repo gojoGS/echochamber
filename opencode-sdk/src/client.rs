@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 use crate::error::Error;
 use crate::types::{
     AgentInfo, CommandInfo, CreateSessionInput, CreateWorktreeInput, FileSystemEntry,
-    FileSystemKind, InfoResponse, InvalidRequestErrorEncoded, MessageKind, MessageOrder, ModelRef,
-    Project, ProjectNotFoundErrorEncoded, ReferenceInfo, Session, SessionActive,
-    SessionCommandInput, SessionMessage, SessionMessagesPage, SessionNotFoundErrorEncoded,
-    SessionPromptInput, SessionsPage, SkillInfo, UnauthorizedErrorEncoded, Worktree,
-    WorktreeErrorEncoded,
+    FileSystemKind, InfoResponse, InvalidRequestErrorEncoded, MessageKind, MessageOrder, ModelInfo,
+    ModelRef, Project, ProjectNotFoundErrorEncoded, ProviderInfo, ReferenceInfo, Session,
+    SessionActive, SessionCommandInput, SessionMessage, SessionMessagesPage,
+    SessionNotFoundErrorEncoded, SessionPromptInput, SessionsPage, SkillInfo,
+    UnauthorizedErrorEncoded, Worktree, WorktreeErrorEncoded,
 };
 
 /// Filters for `GET /api/session`.
@@ -502,6 +502,40 @@ impl OpencodeClient {
         )
     }
 
+    /// `POST /api/session/{sessionID}/agent` (`session.switchAgent`): changes the agent the
+    /// session uses from its next model call on. Returns 204.
+    pub fn session_switch_agent(&self, session_id: &str, agent: &str) -> Result<(), Error> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            agent: &'a str,
+        }
+
+        self.post_session_input(
+            &format!("/api/session/{session_id}/agent"),
+            &Body { agent },
+            204,
+        )
+    }
+
+    /// `POST /api/session/{sessionID}/model` (`session.switchModel`): changes the model and
+    /// optional thinking variant the session uses from its next model call on. Returns 204.
+    pub fn session_switch_model(
+        &self,
+        session_id: &str,
+        model: &ModelRef,
+    ) -> Result<(), Error> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            model: &'a ModelRef,
+        }
+
+        self.post_session_input(
+            &format!("/api/session/{session_id}/model"),
+            &Body { model },
+            204,
+        )
+    }
+
     fn post_session_input<B: Serialize>(
         &self,
         path: &str,
@@ -546,6 +580,30 @@ impl OpencodeClient {
     pub fn agent_list(&self, directory: Option<&str>) -> Result<Vec<AgentInfo>, Error> {
         let params = location_params(directory);
         self.get_list("/api/agent", &params)
+    }
+
+    /// `GET /api/model`: chat models available for `directory` (or the server's default).
+    pub fn model_list(&self, directory: Option<&str>) -> Result<Vec<ModelInfo>, Error> {
+        let params = location_params(directory);
+        self.get_list("/api/model", &params)
+    }
+
+    /// `GET /api/model/default`: the model used when a session has no explicit selection.
+    pub fn model_default(&self, directory: Option<&str>) -> Result<Option<ModelInfo>, Error> {
+        #[derive(Deserialize)]
+        struct DefaultModelEnvelope {
+            data: Option<ModelInfo>,
+        }
+
+        let envelope: DefaultModelEnvelope =
+            self.get_api("/api/model/default", &location_params(directory))?;
+        Ok(envelope.data)
+    }
+
+    /// `GET /api/provider`: active providers available for `directory`.
+    pub fn provider_list(&self, directory: Option<&str>) -> Result<Vec<ProviderInfo>, Error> {
+        let params = location_params(directory);
+        self.get_list("/api/provider", &params)
     }
 
     /// `GET /api/skill`: skills registered for `directory` (or the server's default).
