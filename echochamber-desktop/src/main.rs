@@ -11,9 +11,9 @@ use opencode_sdk::{
 };
 use rune::tok::{self, Theme};
 use rune::{
-    AppSpec, Color, ColorScheme, Cx, Cycle, El, Family, GrowthSpec, Icon, Image, ImageCache,
-    Key, KeyEvent, LoopSpec, ScrollSpec, Span, SurfaceFit, TextEdit, TextStyle, Transition,
-    Tx, Waker, col, el, icon, row, text, text_input,
+    AppSpec, Color, ColorScheme, Cx, Cycle, El, Family, GrowthSpec, Icon, Image, ImageCache, Key,
+    KeyEvent, Keybind, Live, LoopSpec, ScrollSpec, Span, SurfaceFit, TextEdit, TextStyle,
+    Transition, Tx, Waker, auto_grow, col, el, icon, row, text, text_input,
 };
 use rune_kit::syntax::{Highlighter, Syntax, SyntaxTheme, lang_for_path};
 use serde_json::Value;
@@ -40,6 +40,14 @@ const RUNNING_DOT_BLINK: Cycle = Cycle {
     ],
     still: 1.0,
     fps: 12.0,
+};
+
+const FOCUS_OUTLINE_BLINK: Cycle = Cycle {
+    period: 1.6,
+    phase: 0.0,
+    stops: &[(0.0, 1.0), (0.5, 0.3), (1.0, 1.0)],
+    still: 1.0,
+    fps: 24.0,
 };
 
 static ICON_GEAR: Icon = Icon {
@@ -240,6 +248,162 @@ impl MarkdownMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortcutAction {
+    SendMessage,
+    FocusConversation,
+    FocusComposer,
+    ScrollHalfDown,
+    ScrollHalfUp,
+    ScrollBottom,
+    ScrollTop,
+    NextMessage,
+    PreviousMessage,
+    FirstMessage,
+    LastMessage,
+}
+
+impl ShortcutAction {
+    const ALL: [Self; 11] = [
+        Self::SendMessage,
+        Self::FocusConversation,
+        Self::FocusComposer,
+        Self::ScrollHalfDown,
+        Self::ScrollHalfUp,
+        Self::ScrollBottom,
+        Self::ScrollTop,
+        Self::NextMessage,
+        Self::PreviousMessage,
+        Self::FirstMessage,
+        Self::LastMessage,
+    ];
+    const COUNT: usize = Self::ALL.len();
+
+    fn index(self) -> usize {
+        match self {
+            Self::SendMessage => 0,
+            Self::FocusConversation => 1,
+            Self::FocusComposer => 2,
+            Self::ScrollHalfDown => 3,
+            Self::ScrollHalfUp => 4,
+            Self::ScrollBottom => 5,
+            Self::ScrollTop => 6,
+            Self::NextMessage => 7,
+            Self::PreviousMessage => 8,
+            Self::FirstMessage => 9,
+            Self::LastMessage => 10,
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::SendMessage => "send_message",
+            Self::FocusConversation => "focus_conversation",
+            Self::FocusComposer => "focus_composer",
+            Self::ScrollHalfDown => "scroll_half_down",
+            Self::ScrollHalfUp => "scroll_half_up",
+            Self::ScrollBottom => "scroll_bottom",
+            Self::ScrollTop => "scroll_top",
+            Self::NextMessage => "next_message",
+            Self::PreviousMessage => "previous_message",
+            Self::FirstMessage => "first_message",
+            Self::LastMessage => "last_message",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::SendMessage => "Send message",
+            Self::FocusConversation => "Focus conversation",
+            Self::FocusComposer => "Focus composer",
+            Self::ScrollHalfDown => "Scroll down half screen",
+            Self::ScrollHalfUp => "Scroll up half screen",
+            Self::ScrollBottom => "Scroll to bottom",
+            Self::ScrollTop => "Scroll to top",
+            Self::NextMessage => "Next message",
+            Self::PreviousMessage => "Previous message",
+            Self::FirstMessage => "First message",
+            Self::LastMessage => "Last message",
+        }
+    }
+
+    fn default_spec(self) -> &'static str {
+        match self {
+            Self::SendMessage => "ctrl+enter",
+            Self::FocusConversation => "alt+c",
+            Self::FocusComposer => "alt+e",
+            Self::ScrollHalfDown => "ctrl+d",
+            Self::ScrollHalfUp => "ctrl+u",
+            Self::ScrollBottom => "ctrl+b",
+            Self::ScrollTop => "ctrl+t",
+            Self::NextMessage => "alt+n",
+            Self::PreviousMessage => "alt+p",
+            Self::FirstMessage => "alt+f",
+            Self::LastMessage => "alt+l",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Shortcuts {
+    specs: [String; ShortcutAction::COUNT],
+}
+
+impl Default for Shortcuts {
+    fn default() -> Self {
+        Self {
+            specs: std::array::from_fn(|index| {
+                ShortcutAction::ALL[index].default_spec().to_owned()
+            }),
+        }
+    }
+}
+
+impl Shortcuts {
+    fn spec(&self, action: ShortcutAction) -> &str {
+        &self.specs[action.index()]
+    }
+
+    fn set(&mut self, action: ShortcutAction, spec: String) {
+        self.specs[action.index()] = spec;
+    }
+
+    fn from_value(value: Option<&Value>) -> Self {
+        let mut shortcuts = Self::default();
+        let Some(map) = value.and_then(Value::as_object) else {
+            return shortcuts;
+        };
+        for action in ShortcutAction::ALL {
+            if let Some(spec) = map.get(action.id()).and_then(Value::as_str) {
+                shortcuts.set(action, spec.trim().to_owned());
+            }
+        }
+        shortcuts
+    }
+
+    fn to_value(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        for action in ShortcutAction::ALL {
+            map.insert(
+                action.id().to_owned(),
+                Value::String(self.spec(action).to_owned()),
+            );
+        }
+        Value::Object(map)
+    }
+}
+
+fn compile_shortcuts(shortcuts: &Shortcuts) -> [Option<Keybind>; ShortcutAction::COUNT] {
+    std::array::from_fn(|index| {
+        let action = ShortcutAction::ALL[index];
+        shortcuts
+            .spec(action)
+            .parse::<Keybind>()
+            .ok()
+            .filter(|binding| !binding.chords().is_empty())
+    })
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct AppSettings {
     ui_size: f32,
@@ -253,6 +417,7 @@ struct AppSettings {
     composer_font: Option<String>,
     conversation_font: Option<String>,
     mono_font: Option<String>,
+    shortcuts: Shortcuts,
 }
 
 impl Default for AppSettings {
@@ -269,6 +434,7 @@ impl Default for AppSettings {
             composer_font: None,
             conversation_font: None,
             mono_font: None,
+            shortcuts: Shortcuts::default(),
         }
     }
 }
@@ -340,6 +506,7 @@ fn settings_from_value(v: &Value) -> AppSettings {
         composer_font: font("composer_font"),
         conversation_font: font("conversation_font"),
         mono_font: font("mono_font"),
+        shortcuts: Shortcuts::from_value(v.get("shortcuts")),
     }
 }
 
@@ -356,6 +523,7 @@ fn settings_to_value(s: &AppSettings) -> Value {
         "composer_font": s.composer_font,
         "conversation_font": s.conversation_font,
         "mono_font": s.mono_font,
+        "shortcuts": s.shortcuts.to_value(),
     })
 }
 
@@ -948,6 +1116,11 @@ struct State {
     image_cache: Option<ImageCache>,
     image_overlay: Option<ImageOverlay>,
     open_blocks: HashSet<String>,
+    focused_target: Option<String>,
+    scroll_live: Live<[f32; 2]>,
+    compiled_shortcuts: [Option<Keybind>; ShortcutAction::COUNT],
+    shortcut_edits: [TextEdit; ShortcutAction::COUNT],
+    shortcut_errors: [Option<String>; ShortcutAction::COUNT],
     composer: TextEdit,
     error: Option<String>,
     settings: AppSettings,
@@ -970,6 +1143,15 @@ impl State {
         let settings = load_settings();
         let (app_theme, settings_error) = load_app_theme(&settings);
         let styles = Styles::from_settings(&settings);
+        let compiled_shortcuts = compile_shortcuts(&settings.shortcuts);
+        let shortcut_edits = std::array::from_fn(|index| {
+            TextEdit::new(
+                settings
+                    .shortcuts
+                    .spec(ShortcutAction::ALL[index])
+                    .to_owned(),
+            )
+        });
         let ui_font = css_font(settings.ui_font.as_deref(), "Inter");
         let mono_font = css_font(settings.mono_font.as_deref(), "ui-monospace");
         rune::text::choose_families(&ui_font, &mono_font);
@@ -995,6 +1177,11 @@ impl State {
             image_cache: None,
             image_overlay: None,
             open_blocks: HashSet::new(),
+            focused_target: None,
+            scroll_live: Live::new([0.0, 0.0]),
+            compiled_shortcuts,
+            shortcut_edits,
+            shortcut_errors: std::array::from_fn(|_| None),
             composer: TextEdit::default(),
             error: None,
             settings,
@@ -1339,6 +1526,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 {
                     s.messages = messages;
                     s.sync_read_images();
+                    ensure_focused_target_valid(s);
                     changed = true;
                 }
             }
@@ -1382,8 +1570,75 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+fn reset_shortcut_edits(s: &mut State) {
+    for index in 0..ShortcutAction::COUNT {
+        let action = ShortcutAction::ALL[index];
+        s.shortcut_edits[index] = TextEdit::new(s.settings.shortcuts.spec(action).to_owned());
+        s.shortcut_errors[index] = None;
+    }
+    s.compiled_shortcuts = compile_shortcuts(&s.settings.shortcuts);
+}
+
+fn validate_shortcut_edit(s: &mut State, action: ShortcutAction) {
+    let index = action.index();
+    let spec = s.shortcut_edits[index].text.trim();
+    s.shortcut_errors[index] = spec.parse::<Keybind>().err().map(|error| error.to_string());
+}
+
+fn save_shortcut_settings(s: &mut State) {
+    match save_settings(&s.settings) {
+        Ok(()) => {
+            if s.settings_error.as_deref().is_some_and(|error| {
+                error.starts_with("Could not save settings")
+                    || error.starts_with("Could not create settings")
+            }) {
+                s.settings_error = None;
+            }
+        }
+        Err(error) => s.settings_error = Some(error),
+    }
+}
+
+fn commit_shortcut_edit_inner(s: &mut State, action: ShortcutAction) -> bool {
+    let index = action.index();
+    let spec = s.shortcut_edits[index].text.trim().to_owned();
+    match spec.parse::<Keybind>() {
+        Ok(binding) => {
+            s.shortcut_errors[index] = None;
+            if s.settings.shortcuts.spec(action) == spec {
+                return false;
+            }
+            s.settings.shortcuts.set(action, spec);
+            s.compiled_shortcuts[index] = (!binding.chords().is_empty()).then_some(binding);
+            true
+        }
+        Err(error) => {
+            s.shortcut_errors[index] = Some(error.to_string());
+            false
+        }
+    }
+}
+
+fn commit_shortcut_edit(s: &mut State, action: ShortcutAction, _tx: &mut Tx) {
+    if commit_shortcut_edit_inner(s, action) {
+        save_shortcut_settings(s);
+    }
+}
+
+fn commit_all_shortcut_edits(s: &mut State) {
+    let mut changed = false;
+    for action in ShortcutAction::ALL {
+        changed |= commit_shortcut_edit_inner(s, action);
+    }
+    if changed {
+        save_shortcut_settings(s);
+    }
+}
+
 fn open_settings(s: &mut State) {
     s.show_settings = true;
+    s.focused_target = None;
+    reset_shortcut_edits(s);
     s.pickers.theme.close();
     s.ensure_font_options();
     s.theme_files = discover_theme_files();
@@ -1393,6 +1648,7 @@ fn apply_settings_changes(s: &mut State, tx: &mut Tx) {
     s.styles = Styles::from_settings(&s.settings);
     let (app_theme, theme_error) = load_app_theme(&s.settings);
     s.app_theme = app_theme;
+    s.compiled_shortcuts = compile_shortcuts(&s.settings.shortcuts);
     let save_error = save_settings(&s.settings).err();
     s.settings_error = theme_error.or(save_error);
     apply_font_families(&s.settings, tx);
@@ -1422,6 +1678,7 @@ fn adjust_text_size(s: &mut State, delta: f32, tx: &mut Tx, field: SizeField) {
 
 fn reset_settings(s: &mut State, tx: &mut Tx) {
     s.settings = AppSettings::default();
+    reset_shortcut_edits(s);
     apply_settings_changes(s, tx);
     s.pickers.ui.close();
     s.pickers.composer.close();
@@ -1442,6 +1699,7 @@ fn open_session(s: &mut State, session_id: String) {
     s.messages.clear();
     s.read_images.clear();
     s.image_overlay = None;
+    s.focused_target = None;
     s.request(Request::Session(session_id.clone()));
     s.request(Request::Messages(session_id));
 }
@@ -2338,6 +2596,17 @@ fn highlighted(key: String, body: &str, l: Look, width: f32) -> El {
     root
 }
 
+fn focus_ring_overlay(key: &str, radius: f32, l: Look) -> El {
+    el().key(format!("focus-ring-{key}"))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .radius(radius)
+        .outline(3.0, 1.0, l.theme.accent)
+        .looping(LoopSpec::cycle(FOCUS_OUTLINE_BLINK))
+        .inert()
+}
+
 fn bubble(
     key: String,
     author: &str,
@@ -2347,6 +2616,7 @@ fn bubble(
     l: Look,
     width: f32,
     markdown: MarkdownMode,
+    focused: bool,
 ) -> El {
     let t = l.theme.t;
     let content_width = (width - 24.0).max(80.0);
@@ -2355,26 +2625,27 @@ fn bubble(
     } else {
         t.text_secondary
     };
-    let mut card = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(4.0)
-        .padding(12.0)
-        .radius(8.0);
+    let focus = focused.then(|| focus_ring_overlay(&key, 8.0, l));
+    let mut card = col().w_full().min_w(0.0).gap(4.0).padding(12.0).radius(8.0);
     card = if is_user {
         card.fill(l.theme.accent.alpha(if l.theme.dark { 0.16 } else { 0.10 }))
             .border(1.0, l.theme.accent.alpha(0.45))
     } else {
         card.fill(t.card)
     };
-    card.child(
-        row()
-            .gap(6.0)
-            .center_y()
-            .child(icon(author_icon, 14.0).color(author_color))
-            .child(text(author).font(l.styles.ui_label).color(author_color)),
-    )
-    .child(markdown_body(key, body, l, content_width, markdown))
+    card = card
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(icon(author_icon, 14.0).color(author_color))
+                .child(text(author).font(l.styles.ui_label).color(author_color)),
+        )
+        .child(markdown_body(key, body, l, content_width, markdown));
+    if let Some(overlay) = focus {
+        card = card.child(overlay);
+    }
+    card
 }
 
 fn fence(lang: &str, body: &str) -> String {
@@ -2742,6 +3013,7 @@ fn open_image_overlay(s: &mut State, keys: Vec<String>, index: usize) {
     }
     let index = index.min(keys.len() - 1);
     let key = keys[index].clone();
+    s.focused_target = None;
     s.image_overlay = Some(ImageOverlay { keys, index });
     s.ensure_full_image(&key);
 }
@@ -2767,13 +3039,22 @@ fn toggle_drawer(s: &mut State, key: String) {
     if !s.open_blocks.remove(&key) {
         s.open_blocks.insert(key);
     }
+    ensure_focused_target_valid(s);
 }
 
-fn drawer_header(key: &str, label: String, open: bool, kind: AgentStepKind, l: Look) -> El {
+fn drawer_header(
+    key: &str,
+    label: String,
+    open: bool,
+    kind: AgentStepKind,
+    l: Look,
+    focused: bool,
+) -> El {
     let t = l.theme.t;
     let toggle = key.to_owned();
     let color = kind.color(l.theme.dark);
-    row()
+    let focus = focused.then(|| focus_ring_overlay(key, 6.0, l));
+    let mut header = row()
         .key(format!("drawer-{key}"))
         .w_full()
         .min_w(0.0)
@@ -2797,10 +3078,14 @@ fn drawer_header(key: &str, label: String, open: bool, kind: AgentStepKind, l: L
                 .min_w(0.0)
                 .max_lines(1),
         )
-        .on_press(move |s: &mut State| toggle_drawer(s, toggle.clone()))
+        .on_press(move |s: &mut State| toggle_drawer(s, toggle.clone()));
+    if let Some(overlay) = focus {
+        header = header.child(overlay);
+    }
+    header
 }
 
-fn image_thumbnails(s: &State, l: Look, prefix: &str, keys: &[String]) -> El {
+fn image_thumbnails(s: &State, l: Look, prefix: &str, keys: &[String], focused: bool) -> El {
     let t = l.theme.t;
     let visible: Vec<&String> = keys
         .iter()
@@ -2841,7 +3126,16 @@ fn image_thumbnails(s: &State, l: Look, prefix: &str, keys: &[String]) -> El {
                 }),
         );
     }
-    strip
+    if !focused {
+        return strip;
+    }
+    let mut wrap = col()
+        .key(format!("thumbs-focus-{prefix}"))
+        .w_full()
+        .min_w(0.0)
+        .child(strip);
+    wrap = wrap.child(focus_ring_overlay(&format!("thumbs-{prefix}"), 6.0, l));
+    wrap
 }
 
 fn overlay_icon_button(key: &str, label: &str, glyph: &'static Icon, l: Look) -> El {
@@ -3006,10 +3300,11 @@ fn drawer(
     width: f32,
     markdown: MarkdownMode,
     extra: Option<El>,
+    focused: bool,
     body: impl FnOnce() -> String,
 ) -> El {
     let t = l.theme.t;
-    let header = drawer_header(&key, label, open, kind, l);
+    let header = drawer_header(&key, label, open, kind, l, focused);
     let mut block = col().w_full().min_w(0.0).gap(4.0).child(header);
     if let Some(extra) = extra {
         block = block.child(extra);
@@ -3217,12 +3512,8 @@ fn conversation_descriptors(messages: &[SessionMessage]) -> Vec<ConversationRow>
     rows
 }
 
-fn conversation_row(
-    s: &State,
-    descriptor: &ConversationRow,
-    l: Look,
-    width: f32,
-) -> El {
+fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32) -> El {
+    let row_focused = s.focused_target.as_deref() == Some(descriptor.key.as_str());
     match &descriptor.kind {
         ConversationRowKind::User { message } => s
             .messages
@@ -3238,6 +3529,7 @@ fn conversation_row(
                     l,
                     width,
                     s.settings.markdown,
+                    row_focused,
                 )
             })
             .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
@@ -3256,11 +3548,12 @@ fn conversation_row(
                     l,
                     width,
                     s.settings.markdown,
+                    row_focused,
                 )
             })
             .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
         ConversationRowKind::Images { keys } => {
-            image_thumbnails(s, l, &descriptor.key, keys)
+            image_thumbnails(s, l, &descriptor.key, keys, row_focused)
         }
         ConversationRowKind::Group { parts, label } => {
             let open = s.open_blocks.contains(&descriptor.key);
@@ -3273,7 +3566,14 @@ fn conversation_row(
                 })
                 .collect();
             let group_kind = group_step_kind(&contents);
-            let header = drawer_header(&descriptor.key, label.clone(), open, group_kind, l);
+            let header = drawer_header(
+                &descriptor.key,
+                label.clone(),
+                open,
+                group_kind,
+                l,
+                row_focused,
+            );
             let mut block = col().w_full().min_w(0.0).gap(4.0).child(header);
             if open {
                 let step_width = (width - 16.0).max(100.0);
@@ -3288,6 +3588,7 @@ fn conversation_row(
                     };
                     let step_key = format!("{}/step-{index}", descriptor.key);
                     let step_open = s.open_blocks.contains(&step_key);
+                    let step_focused = s.focused_target.as_deref() == Some(step_key.as_str());
                     match part.kind {
                         ContentKind::Reasoning => {
                             let body = part.text.clone();
@@ -3300,6 +3601,7 @@ fn conversation_row(
                                 step_width,
                                 s.settings.markdown,
                                 None,
+                                step_focused,
                                 move || body.unwrap_or_default(),
                             ));
                         }
@@ -3311,9 +3613,8 @@ fn conversation_row(
                                 part_ref.part,
                                 part,
                             );
-                            let extra = (!image_keys.is_empty()).then(|| {
-                                image_thumbnails(s, l, &step_key, &image_keys)
-                            });
+                            let extra = (!image_keys.is_empty())
+                                .then(|| image_thumbnails(s, l, &step_key, &image_keys, false));
                             steps = steps.child(drawer(
                                 step_key,
                                 label,
@@ -3323,6 +3624,7 @@ fn conversation_row(
                                 step_width,
                                 s.settings.markdown,
                                 extra,
+                                step_focused,
                                 || tool_markdown(part),
                             ));
                         }
@@ -3336,7 +3638,150 @@ fn conversation_row(
     }
 }
 
+fn conversation_targets(messages: &[SessionMessage], open_blocks: &HashSet<String>) -> Vec<String> {
+    let descriptors = conversation_descriptors(messages);
+    let mut targets = Vec::new();
+    for descriptor in descriptors {
+        if let ConversationRowKind::Group { parts, .. } = &descriptor.kind {
+            targets.push(descriptor.key.clone());
+            if open_blocks.contains(&descriptor.key) {
+                for (index, part_ref) in parts.iter().enumerate() {
+                    let visible = messages
+                        .get(part_ref.message)
+                        .and_then(|message| message.content.get(part_ref.part))
+                        .is_some_and(|part| {
+                            matches!(part.kind, ContentKind::Reasoning | ContentKind::Tool)
+                        });
+                    if visible {
+                        targets.push(format!("{}/step-{index}", descriptor.key));
+                    }
+                }
+            }
+        } else {
+            targets.push(descriptor.key);
+        }
+    }
+    targets
+}
+
+fn ensure_focused_target_valid(s: &mut State) {
+    let stale = s.focused_target.as_ref().is_some_and(|focused| {
+        !conversation_targets(&s.messages, &s.open_blocks)
+            .iter()
+            .any(|target| target == focused)
+    });
+    if stale {
+        s.focused_target = None;
+    }
+}
+
+fn focus_conversation(s: &mut State, tx: &mut Tx) {
+    let targets = conversation_targets(&s.messages, &s.open_blocks);
+    if targets.is_empty() {
+        s.focused_target = None;
+        tx.focus("messages-scroll", false);
+        return;
+    }
+    if !s
+        .focused_target
+        .as_ref()
+        .is_some_and(|focused| targets.iter().any(|target| target == focused))
+    {
+        s.focused_target = targets.last().cloned();
+    }
+    tx.focus("messages-scroll", false);
+    if let Some(target) = s.focused_target.clone() {
+        tx.scroll_center_unless_visible_in_instant("messages-scroll", target);
+    }
+}
+
+fn set_focused_message(s: &mut State, tx: &mut Tx, target: String) {
+    s.focused_target = Some(target.clone());
+    tx.focus("messages-scroll", false);
+    tx.scroll_center_unless_visible_in_instant("messages-scroll", target);
+}
+
+fn focus_message_by_delta(s: &mut State, tx: &mut Tx, delta: isize) {
+    let targets = conversation_targets(&s.messages, &s.open_blocks);
+    if targets.is_empty() {
+        s.focused_target = None;
+        tx.focus("messages-scroll", false);
+        return;
+    }
+    let current = s
+        .focused_target
+        .as_ref()
+        .and_then(|focused| targets.iter().position(|target| target == focused));
+    let next = match (current, delta.is_negative()) {
+        (Some(index), false) => (index + delta as usize).min(targets.len() - 1),
+        (Some(index), true) => index.saturating_sub((-delta) as usize),
+        (None, false) => 0,
+        (None, true) => targets.len() - 1,
+    };
+    set_focused_message(s, tx, targets[next].clone());
+}
+
+fn focus_first_message(s: &mut State, tx: &mut Tx) {
+    let targets = conversation_targets(&s.messages, &s.open_blocks);
+    if let Some(target) = targets.first().cloned() {
+        set_focused_message(s, tx, target);
+    } else {
+        s.focused_target = None;
+        tx.focus("messages-scroll", false);
+    }
+}
+
+fn focus_last_message(s: &mut State, tx: &mut Tx) {
+    let targets = conversation_targets(&s.messages, &s.open_blocks);
+    if let Some(target) = targets.last().cloned() {
+        set_focused_message(s, tx, target);
+    } else {
+        s.focused_target = None;
+        tx.focus("messages-scroll", false);
+    }
+}
+
+fn scroll_messages_half(s: &State, tx: &mut Tx, direction: f32) {
+    let [offset, viewport] = s.scroll_live.get();
+    let viewport = if viewport > 0.0 { viewport } else { 600.0 };
+    let target = (offset + direction * viewport * 0.5).max(0.0);
+    tx.scroll_to_y("messages-scroll", target);
+}
+
+fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.show_settings || s.image_overlay.is_some() || s.open_session.is_none() {
+        return false;
+    }
+    for action in ShortcutAction::ALL {
+        let matched = s.compiled_shortcuts[action.index()]
+            .as_ref()
+            .is_some_and(|binding| binding.matches_tx(event, tx));
+        if !matched {
+            continue;
+        }
+        match action {
+            ShortcutAction::SendMessage => send_prompt(s),
+            ShortcutAction::FocusConversation => focus_conversation(s, tx),
+            ShortcutAction::FocusComposer => {
+                s.focused_target = None;
+                tx.focus("composer", true);
+            }
+            ShortcutAction::ScrollHalfDown => scroll_messages_half(s, tx, 1.0),
+            ShortcutAction::ScrollHalfUp => scroll_messages_half(s, tx, -1.0),
+            ShortcutAction::ScrollBottom => tx.scroll_to_bottom_instant("messages-scroll"),
+            ShortcutAction::ScrollTop => tx.scroll_to_y("messages-scroll", 0.0),
+            ShortcutAction::NextMessage => focus_message_by_delta(s, tx, 1),
+            ShortcutAction::PreviousMessage => focus_message_by_delta(s, tx, -1),
+            ShortcutAction::FirstMessage => focus_first_message(s, tx),
+            ShortcutAction::LastMessage => focus_last_message(s, tx),
+        }
+        return true;
+    }
+    false
+}
+
 fn messages_view(s: &State, l: Look, width: f32) -> El {
+    let scroll_live = s.scroll_live.clone();
     let scroll = col()
         .key("messages-scroll")
         .w(width)
@@ -3344,7 +3789,22 @@ fn messages_view(s: &State, l: Look, width: f32) -> El {
         .shrink()
         .grow(1.0)
         .min_h(0.0)
-        .scroll(ScrollSpec::stick_bottom());
+        .scroll(ScrollSpec::stick_bottom())
+        .focusable(true)
+        .no_focus_ring()
+        .on_scroll_offset(move |pos| {
+            let height = if pos.viewport[1] > 0.0 {
+                pos.viewport[1]
+            } else {
+                pos.drawn[1]
+            };
+            scroll_live.set([pos.offset[1], height]);
+        })
+        .on_focus_change(|s: &mut State, focused, _tx| {
+            if !focused {
+                s.focused_target = None;
+            }
+        });
     if s.messages.is_empty() {
         return scroll.child(
             col()
@@ -3396,16 +3856,15 @@ fn composer(s: &State, l: Look) -> El {
         .label("Message")
         .placeholder("Message…", t.text_secondary)
         .color(t.text)
-        .single_line()
-        .grow(1.0)
+        .return_inserts_newline(true)
+        .w_full()
         .min_w(0.0)
-        .h((l.styles.composer.line_px() + 22.0).max(40.0))
         .padding(10.0)
         .radius(8.0)
         .fill(t.bg)
         .spans_shared(spans)
-        .on_edit(|s: &mut State| &mut s.composer)
-        .on_submit(|s: &mut State, _| send_prompt(s));
+        .on_edit(|s: &mut State| &mut s.composer);
+    let field = auto_grow(field, 1, 10).grow(1.0).min_w(0.0);
     let send = el()
         .key("send")
         .h((l.styles.composer.line_px() + 22.0)
@@ -3977,6 +4436,79 @@ fn settings_view(s: &State, l: Look, width: f32, overlays: &mut Vec<El>) -> El {
         settings_row("mono-font-row", "Monospace font", mono_font, l),
     ];
 
+    let error_color = rune::oklch(0.68, 0.18, 25.0);
+    let mut shortcut_rows = Vec::with_capacity(ShortcutAction::COUNT);
+    for action in ShortcutAction::ALL {
+        let index = action.index();
+        let error = s.shortcut_errors[index].clone();
+        let field = text_input(&s.shortcut_edits[index], l.styles.ui_body)
+            .key(format!("shortcut-{}", action.id()))
+            .label(action.label())
+            .placeholder(action.default_spec(), t.text_secondary)
+            .color(t.text)
+            .single_line()
+            .w(240.0)
+            .h(32.0)
+            .padding(6.0)
+            .radius(6.0)
+            .fill(t.bg)
+            .border(
+                1.0,
+                if error.is_some() {
+                    error_color
+                } else {
+                    t.card_border
+                },
+            )
+            .on_edit(move |s: &mut State| &mut s.shortcut_edits[index])
+            .on_input_change(move |s: &mut State, _tx: &mut Tx| {
+                validate_shortcut_edit(s, action);
+            })
+            .on_focus_change(move |s: &mut State, focused, tx| {
+                if !focused {
+                    commit_shortcut_edit(s, action, tx);
+                }
+            })
+            .on_submit(move |s: &mut State, tx: &mut Tx| {
+                commit_shortcut_edit(s, action, tx);
+            });
+        let mut control = col().w(240.0).gap(2.0).child(field);
+        if let Some(error) = error {
+            control = control.child(
+                text(error)
+                    .font(l.styles.ui_label)
+                    .color(error_color)
+                    .wrap_anywhere()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+        shortcut_rows.push(
+            row()
+                .key(format!("shortcut-row-{}", action.id()))
+                .w_full()
+                .min_w(0.0)
+                .min_h(44.0)
+                .px(12.0)
+                .py(8.0)
+                .gap(12.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text(action.label()).font(l.styles.ui_body).color(t.text))
+                        .child(
+                            text(format!("Default: {}", action.default_spec()))
+                                .font(l.styles.ui_label)
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(control),
+        );
+    }
+
     let footer = row()
         .key("settings-footer")
         .w_full()
@@ -4041,6 +4573,7 @@ fn settings_view(s: &State, l: Look, width: f32, overlays: &mut Vec<El>) -> El {
                         ))
                         .child(settings_section("text-size", "Text size", size_rows, l))
                         .child(settings_section("fonts", "Fonts", font_rows, l))
+                        .child(settings_section("shortcuts", "Shortcuts", shortcut_rows, l))
                         .child(footer),
                 ),
         )
@@ -4093,6 +4626,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             )
             .on_press(|s: &mut State| {
                 if s.show_settings {
+                    commit_all_shortcut_edits(s);
                     s.show_settings = false;
                 } else {
                     open_settings(s);
@@ -4150,6 +4684,6 @@ fn main() {
         ..AppSpec::without_init("EchoChamber", (960.0, 640.0), view)
     }
     .with_init(move || State::new(EchochamberClient::new(client)))
+    .on_key_capture(on_key_capture)
     .run();
 }
-
