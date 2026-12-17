@@ -11,8 +11,8 @@ use opencode_sdk::{
 };
 use rune::tok::{self, Theme};
 use rune::{
-    AppSpec, Color, ColorScheme, Cx, El, Family, GrowthSpec, ScrollSpec, Span, TextEdit, TextStyle,
-    Transition, Tx, Waker, col, el, row, text, text_input,
+    AppSpec, Color, ColorScheme, Cx, El, Family, GrowthSpec, Icon, LoopSpec, ScrollSpec, Span,
+    TextEdit, TextStyle, Transition, Tx, Waker, col, el, icon, row, text, text_input,
 };
 use rune_kit::syntax::{Highlighter, Syntax, SyntaxTheme, lang_for_path};
 use serde_json::Value;
@@ -27,6 +27,109 @@ const DEFAULT_THEME_ID: &str = "__builtin__";
 const MIN_TEXT_SIZE: f32 = 8.0;
 const MAX_TEXT_SIZE: f32 = 32.0;
 const BUILTIN_THEMES_JSON: &str = include_str!("builtin_themes.json");
+
+static ICON_GEAR: Icon = Icon {
+    name: "echochamber-gear",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1Z"/></g>"#,
+};
+
+static ICON_PERSON: Icon = Icon {
+    name: "echochamber-person",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></g>"#,
+};
+
+static ICON_BOT: Icon = Icon {
+    name: "echochamber-bot",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M12 8V4H8"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M9 13v2"/><path d="M15 13v2"/></g>"#,
+};
+
+static ICON_THINKING: Icon = Icon {
+    name: "echochamber-thinking",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></g>"#,
+};
+
+static ICON_TOOL: Icon = Icon {
+    name: "echochamber-tool",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-2.83-2.83l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></g>"#,
+};
+
+static ICON_READ: Icon = Icon {
+    name: "echochamber-read",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></g>"#,
+};
+
+static ICON_WRITE: Icon = Icon {
+    name: "echochamber-write",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></g>"#,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentStepKind {
+    Thinking,
+    ToolCall,
+    Read,
+    Write,
+}
+
+impl AgentStepKind {
+    fn icon(self) -> &'static Icon {
+        match self {
+            Self::Thinking => &ICON_THINKING,
+            Self::ToolCall => &ICON_TOOL,
+            Self::Read => &ICON_READ,
+            Self::Write => &ICON_WRITE,
+        }
+    }
+
+    fn color(self, dark: bool) -> Color {
+        let lightness = if dark { 0.79 } else { 0.54 };
+        match self {
+            Self::Thinking => rune::oklch(lightness, 0.09, 300.0),
+            Self::ToolCall => rune::oklch(lightness, 0.09, 240.0),
+            Self::Read => rune::oklch(lightness, 0.09, 160.0),
+            Self::Write => rune::oklch(lightness, 0.11, 45.0),
+        }
+    }
+}
+
+fn tool_step_kind(name: &str) -> AgentStepKind {
+    match name {
+        "read" => AgentStepKind::Read,
+        "write" | "edit" | "patch" | "apply_patch" => AgentStepKind::Write,
+        _ => AgentStepKind::ToolCall,
+    }
+}
+
+fn part_step_kind(part: &MessageContent) -> AgentStepKind {
+    match part.kind {
+        ContentKind::Reasoning => AgentStepKind::Thinking,
+        ContentKind::Tool => {
+            let name = part.extra.get("name").and_then(Value::as_str).unwrap_or("tool");
+            tool_step_kind(name)
+        }
+        _ => AgentStepKind::ToolCall,
+    }
+}
+
+fn group_step_kind(parts: &[&MessageContent]) -> AgentStepKind {
+    let mut kind = None;
+    for part in parts {
+        let next = part_step_kind(part);
+        match kind {
+            None => kind = Some(next),
+            Some(current) if current != next => return AgentStepKind::ToolCall,
+            Some(_) => {}
+        }
+    }
+    kind.unwrap_or(AgentStepKind::ToolCall)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Request {
@@ -1285,6 +1388,34 @@ fn running_sessions(running: &[Session], l: Look) -> El {
     root
 }
 
+fn session_is_unread(session: &Session) -> bool {
+    session.time.idle.is_some_and(|idle| {
+        session.time.viewed.is_none_or(|viewed| viewed < idle)
+    })
+}
+
+fn session_dot(session: &Session, running: bool, l: Look) -> El {
+    let size = 8.0;
+    if running {
+        el()
+            .size(size, size)
+            .radius(size * 0.5)
+            .fill(l.theme.accent)
+            .looping(LoopSpec::opacity(1.2, 0.0, 0.25, 1.0).essential(true))
+    } else if session_is_unread(session) {
+        el()
+            .size(size, size)
+            .radius(size * 0.5)
+            .fill(l.theme.accent)
+    } else {
+        el()
+            .size(size, size)
+            .radius(size * 0.5)
+            .fill(Color::TRANSPARENT)
+            .border(1.5, l.theme.t.text_secondary)
+    }
+}
+
 fn projects_list(s: &State, l: Look) -> El {
     let t = l.theme.t;
     let mut root = col();
@@ -1343,6 +1474,10 @@ fn projects_list(s: &State, l: Look) -> El {
                         .title
                         .clone()
                         .unwrap_or_else(|| ps.session.id.clone());
+                    let running = s
+                        .running
+                        .iter()
+                        .any(|session| session.id == ps.session.id);
                     nested = nested.child(
                         row()
                             .key(format!("project-session-{}-{}", id, ps.session.id))
@@ -1351,7 +1486,7 @@ fn projects_list(s: &State, l: Look) -> El {
                             .gap(6.0)
                             .center_y()
                             .radius(6.0)
-                            .child(el().w(10.0).h(1.0))
+                            .child(session_dot(&ps.session, running, l))
                             .child(
                                 text(session_label)
                                     .font(l.styles.ui_body)
@@ -2075,22 +2210,43 @@ fn highlighted(key: String, body: &str, l: Look, width: f32) -> El {
     root
 }
 
-fn bubble(key: String, author: &str, body: &str, l: Look, width: f32, markdown: MarkdownMode) -> El {
+fn bubble(
+    key: String,
+    author: &str,
+    author_icon: &'static Icon,
+    is_user: bool,
+    body: &str,
+    l: Look,
+    width: f32,
+    markdown: MarkdownMode,
+) -> El {
     let t = l.theme.t;
     let content_width = (width - 24.0).max(80.0);
-    col()
+    let author_color = if is_user {
+        l.theme.accent
+    } else {
+        t.text_secondary
+    };
+    let mut card = col()
         .w_full()
         .min_w(0.0)
         .gap(4.0)
         .padding(12.0)
-        .radius(8.0)
-        .fill(t.card)
-        .child(
-            text(author)
-                .font(l.styles.ui_label)
-                .color(t.text_secondary),
-        )
-        .child(markdown_body(key, body, l, content_width, markdown))
+        .radius(8.0);
+    card = if is_user {
+        card.fill(l.theme.accent.alpha(if l.theme.dark { 0.16 } else { 0.10 }))
+            .border(1.0, l.theme.accent.alpha(0.45))
+    } else {
+        card.fill(t.card)
+    };
+    card.child(
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(icon(author_icon, 14.0).color(author_color))
+            .child(text(author).font(l.styles.ui_label).color(author_color)),
+    )
+    .child(markdown_body(key, body, l, content_width, markdown))
 }
 
 fn fence(lang: &str, body: &str) -> String {
@@ -2374,9 +2530,10 @@ fn toggle_drawer(s: &mut State, key: String) {
     }
 }
 
-fn drawer_header(key: &str, label: String, open: bool, l: Look) -> El {
+fn drawer_header(key: &str, label: String, open: bool, kind: AgentStepKind, l: Look) -> El {
     let t = l.theme.t;
     let toggle = key.to_owned();
+    let color = kind.color(l.theme.dark);
     row()
         .key(format!("drawer-{key}"))
         .w_full()
@@ -2385,16 +2542,18 @@ fn drawer_header(key: &str, label: String, open: bool, l: Look) -> El {
         .gap(8.0)
         .center_y()
         .radius(6.0)
-        .fill(t.card)
+        .fill(color.alpha(if l.theme.dark { 0.12 } else { 0.14 }))
+        .border(1.0, color.alpha(0.30))
         .child(
             text(if open { "▾" } else { "▸" })
                 .font(l.styles.ui_label)
                 .color(t.text_secondary),
         )
+        .child(icon(kind.icon(), 14.0).color(color))
         .child(
             text(label)
                 .font(l.styles.ui_label)
-                .color(t.text_secondary)
+                .color(color)
                 .grow(1.0)
                 .min_w(0.0)
                 .max_lines(1),
@@ -2407,13 +2566,14 @@ fn drawer(
     key: String,
     label: String,
     open: bool,
+    kind: AgentStepKind,
     l: Look,
     width: f32,
     markdown: MarkdownMode,
     body: impl FnOnce() -> String,
 ) -> El {
     let t = l.theme.t;
-    let header = drawer_header(&key, label, open, l);
+    let header = drawer_header(&key, label, open, kind, l);
     let mut block = col().w_full().min_w(0.0).gap(4.0).child(header);
     if open {
         let body = body();
@@ -2579,7 +2739,18 @@ fn conversation_row(
             .messages
             .get(*message)
             .and_then(|message| message.text.as_deref())
-            .map(|body| bubble(descriptor.key.clone(), "You", body, l, width, s.settings.markdown))
+            .map(|body| {
+                bubble(
+                    descriptor.key.clone(),
+                    "You",
+                    &ICON_PERSON,
+                    true,
+                    body,
+                    l,
+                    width,
+                    s.settings.markdown,
+                )
+            })
             .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
         ConversationRowKind::AssistantText { message, part } => s
             .messages
@@ -2590,6 +2761,8 @@ fn conversation_row(
                 bubble(
                     descriptor.key.clone(),
                     "Assistant",
+                    &ICON_BOT,
+                    false,
                     body,
                     l,
                     width,
@@ -2599,7 +2772,16 @@ fn conversation_row(
             .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
         ConversationRowKind::Group { parts, label } => {
             let open = s.open_blocks.contains(&descriptor.key);
-            let header = drawer_header(&descriptor.key, label.clone(), open, l);
+            let contents: Vec<&MessageContent> = parts
+                .iter()
+                .filter_map(|part_ref| {
+                    s.messages
+                        .get(part_ref.message)
+                        .and_then(|message| message.content.get(part_ref.part))
+                })
+                .collect();
+            let group_kind = group_step_kind(&contents);
+            let header = drawer_header(&descriptor.key, label.clone(), open, group_kind, l);
             let mut block = col().w_full().min_w(0.0).gap(4.0).child(header);
             if open {
                 let step_width = (width - 16.0).max(100.0);
@@ -2621,6 +2803,7 @@ fn conversation_row(
                                 step_key,
                                 "Thinking".to_owned(),
                                 step_open,
+                                AgentStepKind::Thinking,
                                 l,
                                 step_width,
                                 s.settings.markdown,
@@ -2629,10 +2812,12 @@ fn conversation_row(
                         }
                         ContentKind::Tool => {
                             let label = tool_label(part);
+                            let kind = part_step_kind(part);
                             steps = steps.child(drawer(
                                 step_key,
                                 label,
                                 step_open,
+                                kind,
                                 l,
                                 step_width,
                                 s.settings.markdown,
@@ -3384,11 +3569,25 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 Color::TRANSPARENT
             })
             .child(
-                text("Settings")
-                    .font(l.styles.ui_body)
-                    .color(t.text)
+                row()
+                    .gap(8.0)
+                    .center_y()
                     .grow(1.0)
-                    .min_w(0.0),
+                    .min_w(0.0)
+                    .child(
+                        icon(&ICON_GEAR, 15.0).color(if s.show_settings {
+                            l.theme.accent
+                        } else {
+                            t.text_secondary
+                        }),
+                    )
+                    .child(
+                        text("Settings")
+                            .font(l.styles.ui_body)
+                            .color(t.text)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    ),
             )
             .on_press(|s: &mut State| {
                 if s.show_settings {
