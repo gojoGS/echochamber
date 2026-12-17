@@ -580,6 +580,21 @@ impl OpencodeClient {
         )
     }
 
+    /// `POST /api/session/{sessionID}/view` (`session.view`): marks the idle transition observed
+    /// by the viewer as viewed. Returns 204.
+    pub fn session_view(&self, session_id: &str, idle: f64) -> Result<(), Error> {
+        #[derive(Serialize)]
+        struct Body {
+            idle: f64,
+        }
+
+        self.post_session_input(
+            &format!("/api/session/{session_id}/view"),
+            &Body { idle },
+            204,
+        )
+    }
+
     fn post_session_input<B: Serialize>(
         &self,
         path: &str,

@@ -105,6 +105,10 @@ impl EchochamberClient {
         self.oc_client.session_switch_model(session_id, model)
     }
 
+    pub fn mark_session_viewed(&self, session_id: &str, idle: f64) -> Result<(), Error> {
+        self.oc_client.session_view(session_id, idle)
+    }
+
     pub fn list_skills(&self, directory: Option<&str>) -> Result<Vec<SkillInfo>, Error> {
         self.oc_client.skill_list(directory)
     }

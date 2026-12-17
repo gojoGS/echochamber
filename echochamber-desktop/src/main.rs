@@ -208,7 +208,7 @@ fn group_step_kind(parts: &[&MessageContent]) -> AgentStepKind {
     kind.unwrap_or(AgentStepKind::ToolCall)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Request {
     Running,
     Projects,
@@ -219,6 +219,10 @@ enum Request {
     Session(String),
     Messages(String),
     ContextUsage(String),
+    ViewSession {
+        session: String,
+        idle: f64,
+    },
     Prompt {
         session: String,
         input: SessionPromptInput,
@@ -1302,6 +1306,10 @@ enum Payload {
     ContextUsage {
         session_id: String,
         usage: SessionContextUsage,
+    },
+    SessionViewed {
+        session_id: String,
+        idle: f64,
     },
     Prompted,
     AutocompleteCatalog {
@@ -2726,6 +2734,13 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
                 usage,
             })
             .map_err(|error| error.to_string()),
+        Request::ViewSession { session, idle } => client
+            .mark_session_viewed(session, *idle)
+            .map(|()| Payload::SessionViewed {
+                session_id: session.clone(),
+                idle: *idle,
+            })
+            .map_err(|error| error.to_string()),
         Request::Prompt { session, input } => client
             .send_prompt(session, input)
             .map(|()| Payload::Prompted)
@@ -2907,7 +2922,17 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             Ok(Payload::Session(session)) => {
                 if s.open_session.as_deref() == Some(session.id.as_str()) {
+                    let session_id = session.id.clone();
+                    let unread_idle = session_is_unread(&session)
+                        .then_some(session.time.idle)
+                        .flatten();
                     set_if_changed(&mut s.session, Some(*session), &mut changed);
+                    if let Some(idle) = unread_idle {
+                        s.request(Request::ViewSession {
+                            session: session_id,
+                            idle,
+                        });
+                    }
                 }
             }
             Ok(Payload::Messages {
@@ -2926,6 +2951,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Ok(Payload::ContextUsage { session_id, usage }) => {
                 if s.open_session.as_deref() == Some(session_id.as_str()) {
                     set_if_changed(&mut s.context_usage, Some(usage), &mut changed);
+                }
+            }
+            Ok(Payload::SessionViewed { session_id, idle }) => {
+                if set_session_viewed(s, &session_id, idle) {
+                    changed = true;
                 }
             }
             Ok(Payload::Prompted) => {
@@ -3047,7 +3077,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                         }
                     }
                 }
-                Request::ContextUsage(_) => {}
+                Request::ContextUsage(_) | Request::ViewSession { .. } => {}
                 _ => {
                     if s.error.as_deref() != Some(error.as_str()) {
                         s.error = Some(error);
@@ -3346,6 +3376,32 @@ fn session_is_unread(session: &Session) -> bool {
     session.time.idle.is_some_and(|idle| {
         session.time.viewed.is_none_or(|viewed| viewed < idle)
     })
+}
+
+/// Marks `idle` as viewed on matching cached sessions after the server accepts the view.
+fn set_session_viewed(s: &mut State, session_id: &str, idle: f64) -> bool {
+    let mut changed = false;
+    let update = |session: &mut Session, changed: &mut bool| {
+        if session.id == session_id
+            && session.time.idle.is_some_and(|current| current <= idle)
+            && session.time.viewed.is_none_or(|viewed| viewed < idle)
+        {
+            session.time.viewed = Some(idle);
+            *changed = true;
+        }
+    };
+    if let Some(session) = s.session.as_mut() {
+        update(session, &mut changed);
+    }
+    for session in &mut s.running {
+        update(session, &mut changed);
+    }
+    for items in s.project_sessions.values_mut() {
+        for item in items {
+            update(&mut item.session, &mut changed);
+        }
+    }
+    changed
 }
 
 fn session_dot(session: &Session, running: bool, l: Look) -> El {
@@ -6693,7 +6749,7 @@ fn session_view(s: &State, session_id: &str, l: Look, width: f32) -> El {
             text(usage_text)
                 .key("context-usage-value")
                 .font(l.styles.ui_label)
-                .color(t.text_secondary)
+                .color(l.theme.accent)
                 .max_lines(1),
         );
     let media_button = el()

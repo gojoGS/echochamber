@@ -1340,6 +1340,81 @@ fn headless_focus_navigation_scrolls_expanded_group_steps_into_view() {
 }
 
 #[test]
+fn headless_viewing_session_marks_idle_viewed() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1000.0, 800.0));
+    let mut unread = session("s1", "Unread chat");
+    unread.time.idle = Some(500.0);
+    unread.time.viewed = None;
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.pending.clear();
+    });
+    deliver(
+        &mut rt,
+        Request::Session("s1".to_owned()),
+        Ok(Payload::Session(Box::new(unread.clone()))),
+    );
+    let view_requests: Vec<f64> = rt
+        .state
+        .pending
+        .values()
+        .filter_map(|request| match request {
+            Request::ViewSession { session, idle } if session == "s1" => Some(*idle),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(view_requests, [500.0]);
+
+    rt.update(|s, _| s.pending.clear());
+    deliver(
+        &mut rt,
+        Request::ViewSession {
+            session: "s1".to_owned(),
+            idle: 500.0,
+        },
+        Ok(Payload::SessionViewed {
+            session_id: "s1".to_owned(),
+            idle: 500.0,
+        }),
+    );
+    assert_eq!(rt.state.session.as_ref().unwrap().time.viewed, Some(500.0));
+
+    // An already-viewed session sends nothing; a new idle transition sends again.
+    rt.update(|s, _| s.pending.clear());
+    let mut viewed = session("s1", "Viewed chat");
+    viewed.time.idle = Some(500.0);
+    viewed.time.viewed = Some(500.0);
+    deliver(
+        &mut rt,
+        Request::Session("s1".to_owned()),
+        Ok(Payload::Session(Box::new(viewed))),
+    );
+    assert!(
+        !rt.state
+            .pending
+            .values()
+            .any(|request| matches!(request, Request::ViewSession { .. })),
+        "viewed sessions do not request another view"
+    );
+    let mut newly_idle = session("s1", "New activity");
+    newly_idle.time.idle = Some(900.0);
+    newly_idle.time.viewed = Some(500.0);
+    deliver(
+        &mut rt,
+        Request::Session("s1".to_owned()),
+        Ok(Payload::Session(Box::new(newly_idle))),
+    );
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(
+            request,
+            Request::ViewSession { session, idle } if session == "s1" && *idle == 900.0
+        )
+    }));
+}
+
+#[test]
 fn headless_sidebar_bottom_settings_context_usage_and_media_grid() {
     let _lock = lock();
     let _config = TestConfig::new();
@@ -1377,13 +1452,17 @@ fn headless_sidebar_bottom_settings_context_usage_and_media_grid() {
             },
         }),
     );
-    let usage_text = rt
+    let usage_element = rt
         .elements()
         .into_iter()
         .find(|element| element.key.as_deref() == Some("context-usage-value"))
-        .and_then(|element| element.text)
         .expect("context usage percentage is rendered");
-    assert_eq!(usage_text, "29%");
+    assert_eq!(usage_element.text.as_deref(), Some("29%"));
+    assert_eq!(
+        usage_element.text_color,
+        Some(rt.state.look().theme.accent),
+        "context usage uses the accent color"
+    );
     let (header, _) = rt.presented("conversation-header").expect("conversation header");
     let (usage, _) = rt.presented("context-usage").expect("context usage");
     let (media_button, _) = rt
