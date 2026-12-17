@@ -481,7 +481,18 @@ fn clamp_text_size(value: f32, fallback: f32) -> f32 {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only config root override so headless tests never read or write the real user config.
+    static TEST_CONFIG_HOME: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn config_home() -> PathBuf {
+    #[cfg(test)]
+    if let Some(home) = TEST_CONFIG_HOME.with(|slot| slot.borrow().clone()) {
+        return home;
+    }
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
@@ -5233,3 +5244,6 @@ fn main() {
     .on_popup_menu(on_popup_menu)
     .run();
 }
+
+#[cfg(test)]
+mod headless_tests;
