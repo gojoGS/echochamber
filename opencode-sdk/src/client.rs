@@ -1,7 +1,8 @@
 //! One connection pool per server. Operations so far: `GET /api/info`, `GET /api/project`,
-//! `GET /api/worktree`, `GET /api/session` (including `/active` and `/{sessionID}`), composer
-//! catalogs (`/api/command`, `/api/agent`, `/api/skill`, `/api/reference`, `/api/fs/find`), plus
-//! `POST` and `DELETE` for sessions, prompts, commands and worktrees.
+//! `GET /api/worktree`, `GET /api/session` (including `/active`, `/{sessionID}` and context
+//! usage), composer catalogs (`/api/command`, `/api/agent`, `/api/model`, `/api/provider`,
+//! `/api/skill`, `/api/reference`, `/api/fs/find`), plus `POST` and `DELETE` for sessions,
+//! prompts, commands, session selection and worktrees.
 
 use std::collections::HashMap;
 
@@ -14,7 +15,7 @@ use crate::types::{
     AgentInfo, CommandInfo, CreateSessionInput, CreateWorktreeInput, FileSystemEntry,
     FileSystemKind, InfoResponse, InvalidRequestErrorEncoded, MessageKind, MessageOrder, ModelInfo,
     ModelRef, Project, ProjectNotFoundErrorEncoded, ProviderInfo, ReferenceInfo, Session,
-    SessionActive, SessionCommandInput, SessionMessage, SessionMessagesPage,
+    SessionActive, SessionCommandInput, SessionContextUsage, SessionMessage, SessionMessagesPage,
     SessionNotFoundErrorEncoded, SessionPromptInput, SessionsPage, SkillInfo,
     UnauthorizedErrorEncoded, Worktree, WorktreeErrorEncoded,
 };
@@ -382,6 +383,49 @@ impl OpencodeClient {
             .map_err(Error::Transport)?;
         match status {
             200 => serde_json::from_str::<GotSession>(&body)
+                .map(|got| got.data)
+                .map_err(Error::Decode),
+            400 => Err(Error::InvalidRequestError(
+                serde_json::from_str::<InvalidRequestErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            404 => Err(Error::SessionNotFound(
+                serde_json::from_str::<SessionNotFoundErrorEncoded>(&body)
+                    .map_err(Error::Decode)?,
+            )),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `GET /api/experimental/session/{sessionID}/context/usage`
+    /// (`experimental.session.contextUsage`): token usage against the context window. 404 is
+    /// [`Error::SessionNotFound`].
+    pub fn session_context_usage(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionContextUsage, Error> {
+        #[derive(Deserialize)]
+        struct GotContextUsage {
+            data: SessionContextUsage,
+        }
+
+        let mut request = self.agent.get(format!(
+            "{}/api/experimental/session/{session_id}/context/usage",
+            self.base
+        ));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.call().map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            200 => serde_json::from_str::<GotContextUsage>(&body)
                 .map(|got| got.data)
                 .map_err(Error::Decode),
             400 => Err(Error::InvalidRequestError(

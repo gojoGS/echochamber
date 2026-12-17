@@ -1,8 +1,8 @@
 //! Minimal OpenCode server client. Operations so far: `GET /api/info`, `GET /api/project`,
-//! `GET /api/worktree`, `GET /api/session` (including `/active`, `/{sessionID}` and
-//! `/{sessionID}/message`), `GET /api/command`, `/api/agent`, `/api/skill`, `/api/reference`
-//! and `/api/fs/find`, plus `POST` for prompts and commands and `DELETE` for sessions and
-//! worktrees.
+//! `GET /api/worktree`, `GET /api/session` (including `/active`, `/{sessionID}`,
+//! `/{sessionID}/message` and context usage), `GET /api/command`, `/api/agent`, `/api/model`,
+//! `/api/provider`, `/api/skill`, `/api/reference` and `/api/fs/find`, plus `POST` for prompts,
+//! commands and session selection and `DELETE` for sessions and worktrees.
 
 mod client;
 mod error;
@@ -20,11 +20,11 @@ pub use types::{
     MessageOrder, MessageTime, ModelInfo, ModelRef, ModelVariant, Project, ProjectCommands,
     ProjectIcon, ProjectNotFoundErrorEncoded, ProjectTime, PromptAgentAttachment,
     PromptFileAttachment, PromptMention, PromptSkillAttachment, ProviderInfo, ReferenceInfo,
-    ServerCapabilities, ServerPaths, Session, SessionActive,
-    SessionCommandInput, SessionLocation, SessionMessage, SessionMessagesPage,
-    SessionNotFoundErrorEncoded, SessionOutcome, SessionPromptInput, SessionTime, SessionsCursor,
-    SessionsPage, SkillInfo, TokenCache, TokenUsage, UnauthorizedErrorEncoded, Worktree,
-    WorktreeErrorData, WorktreeErrorEncoded,
+    ServerCapabilities, ServerPaths, Session, SessionActive, SessionCommandInput,
+    SessionContextUsage, SessionContextWindow, SessionLocation, SessionMessage,
+    SessionMessagesPage, SessionNotFoundErrorEncoded, SessionOutcome, SessionPromptInput,
+    SessionTime, SessionsCursor, SessionsPage, SkillInfo, TokenCache, TokenUsage,
+    UnauthorizedErrorEncoded, Worktree, WorktreeErrorData, WorktreeErrorEncoded,
 };
 
 #[derive(Deserialize)]

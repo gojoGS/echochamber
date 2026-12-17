@@ -1,7 +1,8 @@
 use opencode_sdk::{
     AgentInfo, CommandInfo, Error, FileSystemEntry, MessageKind, MessageOrder, MessageQuery,
     ModelInfo, ModelRef, OpencodeClient, Project, ProviderInfo, ReferenceInfo, Session,
-    SessionCommandInput, SessionMessage, SessionPromptInput, SessionQuery, SkillInfo,
+    SessionCommandInput, SessionContextUsage, SessionMessage, SessionPromptInput, SessionQuery,
+    SkillInfo,
 };
 
 #[derive(Clone)]
@@ -24,6 +25,10 @@ impl EchochamberClient {
 
     pub fn get_messages(&self, session_id: &str) -> Result<Vec<SessionMessage>, Error> {
         self.oc_client.session_messages(session_id)
+    }
+
+    pub fn get_context_usage(&self, session_id: &str) -> Result<SessionContextUsage, Error> {
+        self.oc_client.session_context_usage(session_id)
     }
 
     pub fn list_project_sessions(&self, project_id: &str) -> Result<Vec<Session>, Error> {

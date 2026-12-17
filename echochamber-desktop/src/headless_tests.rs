@@ -10,7 +10,8 @@ use std::sync::Mutex;
 
 use opencode_sdk::{
     AgentInfo, CommandInfo, FileSystemEntry, FileSystemKind, MessageTime, PromptMention,
-    ProjectTime, ReferenceInfo, SessionLocation, SessionTime, SkillInfo, TokenCache, TokenUsage,
+    ProjectTime, ReferenceInfo, SessionContextUsage, SessionContextWindow, SessionLocation,
+    SessionTime, SkillInfo, TokenCache, TokenUsage,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
@@ -1177,4 +1178,146 @@ fn headless_composer_agent_model_and_thinking_pickers() {
         reloaded.state.settings.favorite_models,
         ["opencode/claude-opus-5"]
     );
+}
+
+#[test]
+fn headless_sidebar_bottom_settings_context_usage_and_media_grid() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1100.0, 900.0));
+
+    // The Settings button stays pinned to the bottom of the sidebar even with sessions listed.
+    deliver(
+        &mut rt,
+        Request::Projects,
+        Ok(Payload::Projects {
+            projects: vec![project("p1", "Alpha"), project("p2", "Beta")],
+            latest_finished: HashMap::new(),
+        }),
+    );
+    let (sidebar, _) = rt.presented("sidebar").expect("sidebar");
+    let (settings_nav, _) = rt.presented("settings-nav").expect("settings button");
+    assert!(
+        settings_nav[1] + settings_nav[3] >= sidebar[1] + sidebar[3] - 12.0,
+        "settings nav should sit at the sidebar bottom: {settings_nav:?} in {sidebar:?}"
+    );
+
+    seed_conversation(&mut rt);
+    deliver(
+        &mut rt,
+        Request::ContextUsage("s1".to_owned()),
+        Ok(Payload::ContextUsage {
+            session_id: "s1".to_owned(),
+            usage: SessionContextUsage {
+                session_id: "s1".to_owned(),
+                estimated_total: 293_001,
+                window: SessionContextWindow {
+                    measured: 293_096,
+                    limit: 1_000_000,
+                },
+            },
+        }),
+    );
+    let usage_text = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("context-usage-value"))
+        .and_then(|element| element.text)
+        .expect("context usage percentage is rendered");
+    assert_eq!(usage_text, "29%");
+    let (header, _) = rt.presented("conversation-header").expect("conversation header");
+    let (usage, _) = rt.presented("context-usage").expect("context usage");
+    let (media_button, _) = rt
+        .presented("session-media-button")
+        .expect("session media button");
+    assert!(
+        usage[0] > header[0] + header[2] * 0.5,
+        "context usage belongs on the right side of the header"
+    );
+    assert!(
+        media_button[0] >= usage[0] + usage[2] - 1.0,
+        "media button sits to the right of context usage"
+    );
+
+    // Session media includes both user attachments and images returned by tool calls.
+    rt.update(|s, _| {
+        s.image_cache = Some(ImageCache::new(Arc::new(|| {})));
+        s.pending.clear();
+    });
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    let mut user = user_message("u1", "look at this");
+    user.extra.insert(
+        "files".to_owned(),
+        serde_json::json!([{
+            "data": png,
+            "mime": "image/png",
+            "source": {"type": "inline"},
+            "name": "photo.png",
+        }]),
+    );
+    let mut tool = part(ContentKind::Tool, Some("tool output"));
+    tool.extra
+        .insert("name".to_owned(), Value::String("read".to_owned()));
+    tool.extra.insert(
+        "state".to_owned(),
+        serde_json::json!({
+            "input": {"path": "/tmp/chart.png"},
+            "content": [{
+                "mime": "image/png",
+                "uri": format!("data:image/png;base64,{png}"),
+                "name": "chart.png",
+            }],
+        }),
+    );
+    deliver(
+        &mut rt,
+        Request::Messages("s1".to_owned()),
+        Ok(Payload::Messages {
+            session_id: "s1".to_owned(),
+            messages: vec![user, assistant_message("a1", vec![tool])],
+        }),
+    );
+    assert_eq!(rt.state.read_images.len(), 2);
+    assert_eq!(
+        session_media_keys(&rt.state.messages),
+        ["user:u1:file:0", "a1:0:0"]
+    );
+
+    // The pictures icon opens a grid of every image in the session.
+    rt.click("session-media-button");
+    rt.frame(0.0);
+    assert!(rt.state.media_grid_open);
+    assert!(rt.find("media-grid-overlay").is_some());
+    assert!(rt.find("media-grid-item-0").is_some());
+    assert!(rt.find("media-grid-item-1").is_some());
+    assert!(rt.find("media-grid-item-2").is_none());
+
+    // Choosing a tile opens the image overlay across the full session media list.
+    rt.click("media-grid-item-0");
+    rt.frame(0.0);
+    assert!(!rt.state.media_grid_open);
+    let overlay = rt.state.image_overlay.as_ref().expect("image overlay");
+    assert_eq!(overlay.keys, ["user:u1:file:0", "a1:0:0"]);
+    assert_eq!(overlay.index, 0);
+    assert!(rt.find("image-overlay").is_some());
+    key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.image_overlay.is_none());
+
+    // The grid can be reopened and dismissed with its close button.
+    rt.click("session-media-button");
+    rt.frame(0.0);
+    assert!(rt.state.media_grid_open);
+    rt.click("media-grid-close");
+    rt.frame(0.0);
+    assert!(!rt.state.media_grid_open);
+    assert!(rt.find("media-grid-overlay").is_none());
+
+    // Opening a session queues its context usage request alongside session and messages.
+    rt.update(|s, _| {
+        s.pending.clear();
+        open_session(s, "s2".to_owned());
+    });
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(request, Request::ContextUsage(session) if session == "s2")
+    }));
 }

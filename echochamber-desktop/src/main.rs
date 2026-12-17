@@ -11,7 +11,8 @@ use opencode_sdk::{
     AgentInfo, CommandInfo, ContentKind, FileSystemEntry, FileSystemKind, MessageContent,
     MessageKind, ModelInfo, ModelRef, OpencodeClient, Project, PromptAgentAttachment,
     PromptFileAttachment, PromptMention, PromptSkillAttachment, ProviderInfo, ReferenceInfo,
-    Session, SessionCommandInput, SessionMessage, SessionPromptInput, SkillInfo,
+    Session, SessionCommandInput, SessionContextUsage, SessionMessage, SessionPromptInput,
+    SkillInfo,
 };
 use rune::tok::{self, Theme};
 use rune::{
@@ -133,8 +134,16 @@ static ICON_STAR_FILLED: Icon = Icon {
     body: r#"<path fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" d="m12 2.75 2.85 5.78 6.38.93-4.62 4.5 1.09 6.35L12 17.32l-5.7 2.99 1.09-6.35-4.62-4.5 6.38-.93Z"/>"#,
 };
 
+static ICON_PICTURE: Icon = Icon {
+    name: "echochamber-picture",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></g>"#,
+};
+
 const IMAGE_THUMB_W: f32 = 112.0;
 const IMAGE_THUMB_H: f32 = 80.0;
+const MEDIA_TILE_W: f32 = 148.0;
+const MEDIA_TILE_H: f32 = 108.0;
 const IMAGE_SCALE: f32 = 2.0;
 const IMAGE_FULL_BOX: [f32; 2] = [1400.0, 1000.0];
 
@@ -209,6 +218,7 @@ enum Request {
     },
     Session(String),
     Messages(String),
+    ContextUsage(String),
     Prompt {
         session: String,
         input: SessionPromptInput,
@@ -1289,6 +1299,10 @@ enum Payload {
         session_id: String,
         messages: Vec<SessionMessage>,
     },
+    ContextUsage {
+        session_id: String,
+        usage: SessionContextUsage,
+    },
     Prompted,
     AutocompleteCatalog {
         directory: Option<String>,
@@ -1394,9 +1408,11 @@ struct State {
     open_session: Option<String>,
     session: Option<Session>,
     messages: Vec<SessionMessage>,
+    context_usage: Option<SessionContextUsage>,
     read_images: HashMap<String, ReadImage>,
     image_cache: Option<ImageCache>,
     image_overlay: Option<ImageOverlay>,
+    media_grid_open: bool,
     open_blocks: HashSet<String>,
     focused_target: Option<String>,
     inspect_target: Option<String>,
@@ -1462,9 +1478,11 @@ impl State {
             open_session: None,
             session: None,
             messages: Vec::new(),
+            context_usage: None,
             read_images: HashMap::new(),
             image_cache: None,
             image_overlay: None,
+            media_grid_open: false,
             open_blocks: HashSet::new(),
             focused_target: None,
             inspect_target: None,
@@ -1506,31 +1524,64 @@ impl State {
         };
         let mut present = HashSet::new();
         for message in &self.messages {
-            if message.kind != MessageKind::Assistant {
-                continue;
-            }
-            for (part_index, part) in message.content.iter().enumerate() {
-                for item in read_image_items(part) {
-                    let key = read_image_key(&message.id, part_index, item.item_index);
-                    present.insert(key.clone());
-                    if self.read_images.contains_key(&key) {
-                        continue;
+            match message.kind {
+                MessageKind::Assistant => {
+                    for (part_index, part) in message.content.iter().enumerate() {
+                        for item in tool_image_items(part) {
+                            let key = read_image_key(&message.id, part_index, item.item_index);
+                            present.insert(key.clone());
+                            if self.read_images.contains_key(&key) {
+                                continue;
+                            }
+                            let Some(bytes) = decode_data_uri(item.uri) else {
+                                continue;
+                            };
+                            let bytes: Arc<[u8]> = bytes.into();
+                            let thumb =
+                                cache.load_scaled(bytes.clone(), IMAGE_THUMB_W, IMAGE_SCALE);
+                            self.read_images.insert(
+                                key,
+                                ReadImage {
+                                    name: item.name.to_owned(),
+                                    thumb,
+                                    full: None,
+                                    bytes,
+                                },
+                            );
+                        }
                     }
-                    let Some(bytes) = decode_data_uri(item.uri) else {
+                }
+                MessageKind::User => {
+                    let Some(files) = message.extra.get("files").and_then(Value::as_array) else {
                         continue;
                     };
-                    let bytes: Arc<[u8]> = bytes.into();
-                    let thumb = cache.load_scaled(bytes.clone(), IMAGE_THUMB_W, IMAGE_SCALE);
-                    self.read_images.insert(
-                        key,
-                        ReadImage {
-                            name: item.name.to_owned(),
-                            thumb,
-                            full: None,
-                            bytes,
-                        },
-                    );
+                    for (file_index, file) in files.iter().enumerate() {
+                        if !user_file_is_image(file) {
+                            continue;
+                        }
+                        let key = user_file_image_key(&message.id, file_index);
+                        present.insert(key.clone());
+                        if self.read_images.contains_key(&key) {
+                            continue;
+                        }
+                        let Some(bytes) = decode_user_file_image(file) else {
+                            continue;
+                        };
+                        let bytes: Arc<[u8]> = bytes.into();
+                        let thumb =
+                            cache.load_scaled(bytes.clone(), IMAGE_THUMB_W, IMAGE_SCALE);
+                        self.read_images.insert(
+                            key,
+                            ReadImage {
+                                name: user_file_image_name(file).to_owned(),
+                                thumb,
+                                full: None,
+                                bytes,
+                            },
+                        );
+                    }
                 }
+                _ => {}
             }
         }
         self.read_images.retain(|key, _| present.contains(key));
@@ -2668,6 +2719,13 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
                 messages,
             })
             .map_err(|error| error.to_string()),
+        Request::ContextUsage(session_id) => client
+            .get_context_usage(session_id)
+            .map(|usage| Payload::ContextUsage {
+                session_id: session_id.clone(),
+                usage,
+            })
+            .map_err(|error| error.to_string()),
         Request::Prompt { session, input } => client
             .send_prompt(session, input)
             .map(|()| Payload::Prompted)
@@ -2865,11 +2923,17 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     changed = true;
                 }
             }
+            Ok(Payload::ContextUsage { session_id, usage }) => {
+                if s.open_session.as_deref() == Some(session_id.as_str()) {
+                    set_if_changed(&mut s.context_usage, Some(usage), &mut changed);
+                }
+            }
             Ok(Payload::Prompted) => {
                 if let Request::Prompt { session, .. } | Request::Command { session, .. } =
                     &cmd.request
                 {
                     s.enqueue(Request::Messages(session.clone()));
+                    s.enqueue(Request::ContextUsage(session.clone()));
                 }
                 for project_id in s.expanded_projects.iter().cloned().collect::<Vec<_>>() {
                     s.request_project_sessions(&project_id);
@@ -2983,6 +3047,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                         }
                     }
                 }
+                Request::ContextUsage(_) => {}
                 _ => {
                     if s.error.as_deref() != Some(error.as_str()) {
                         s.error = Some(error);
@@ -3008,7 +3073,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         if let Some(session_id) = s.open_session.clone() {
             s.request(Request::Session(session_id.clone()));
-            s.request(Request::Messages(session_id));
+            s.request(Request::Messages(session_id.clone()));
+            s.request(Request::ContextUsage(session_id));
         }
     }
     tx.wake_at(s.last_refresh + REFRESH_SECS);
@@ -3090,6 +3156,7 @@ fn commit_all_shortcut_edits(s: &mut State) {
 
 fn open_settings(s: &mut State) {
     s.show_settings = true;
+    s.media_grid_open = false;
     s.autocomplete.close_popup();
     s.session_options.close_popup();
     clear_inspect(s);
@@ -3156,12 +3223,15 @@ fn open_session(s: &mut State, session_id: String) {
     s.open_session = Some(session_id.clone());
     s.session = None;
     s.messages.clear();
+    s.context_usage = None;
     s.read_images.clear();
     s.image_overlay = None;
+    s.media_grid_open = false;
     clear_inspect(s);
     s.focused_target = None;
     s.request(Request::Session(session_id.clone()));
-    s.request(Request::Messages(session_id));
+    s.request(Request::Messages(session_id.clone()));
+    s.request(Request::ContextUsage(session_id));
 }
 
 fn toggle_project(s: &mut State, project_id: String) {
@@ -4572,11 +4642,48 @@ fn read_image_key(message_id: &str, part_index: usize, item_index: usize) -> Str
     format!("{message_id}:{part_index}:{item_index}")
 }
 
-fn read_image_items(part: &MessageContent) -> Vec<ReadImageItem<'_>> {
-    let mut out = Vec::new();
-    if part.kind != ContentKind::Tool
-        || part.extra.get("name").and_then(Value::as_str) != Some("read")
+fn user_file_image_key(message_id: &str, file_index: usize) -> String {
+    format!("user:{message_id}:file:{file_index}")
+}
+
+fn user_file_is_image(file: &Value) -> bool {
+    file.get("mime")
+        .and_then(Value::as_str)
+        .is_some_and(|mime| mime.starts_with("image/"))
+        || file
+            .get("source")
+            .and_then(|source| source.get("uri"))
+            .and_then(Value::as_str)
+            .is_some_and(|uri| uri.starts_with("data:image/"))
+}
+
+fn user_file_image_name(file: &Value) -> &str {
+    file.get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("image")
+}
+
+fn decode_user_file_image(file: &Value) -> Option<Vec<u8>> {
+    if let Some(uri) = file
+        .get("source")
+        .and_then(|source| source.get("uri"))
+        .and_then(Value::as_str)
+        .filter(|uri| uri.starts_with("data:image/"))
     {
+        return decode_data_uri(uri);
+    }
+    let mime = file
+        .get("mime")
+        .and_then(Value::as_str)
+        .filter(|mime| mime.starts_with("image/"))?;
+    let data = file.get("data").and_then(Value::as_str)?;
+    decode_data_uri(&format!("data:{mime};base64,{data}"))
+}
+
+fn tool_image_items(part: &MessageContent) -> Vec<ReadImageItem<'_>> {
+    let mut out = Vec::new();
+    if part.kind != ContentKind::Tool {
         return out;
     }
     let Some(state) = part.extra.get("state") else {
@@ -4617,6 +4724,50 @@ fn read_image_items(part: &MessageContent) -> Vec<ReadImageItem<'_>> {
         });
     }
     out
+}
+
+fn read_image_items(part: &MessageContent) -> Vec<ReadImageItem<'_>> {
+    if part.kind != ContentKind::Tool
+        || part.extra.get("name").and_then(Value::as_str) != Some("read")
+    {
+        return Vec::new();
+    }
+    tool_image_items(part)
+}
+
+fn session_media_keys(messages: &[SessionMessage]) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut seen = HashSet::new();
+    for message in messages {
+        match message.kind {
+            MessageKind::Assistant => {
+                for (part_index, part) in message.content.iter().enumerate() {
+                    for item in tool_image_items(part) {
+                        let key = read_image_key(&message.id, part_index, item.item_index);
+                        if seen.insert(key.clone()) {
+                            keys.push(key);
+                        }
+                    }
+                }
+            }
+            MessageKind::User => {
+                let Some(files) = message.extra.get("files").and_then(Value::as_array) else {
+                    continue;
+                };
+                for (file_index, file) in files.iter().enumerate() {
+                    if !user_file_is_image(file) {
+                        continue;
+                    }
+                    let key = user_file_image_key(&message.id, file_index);
+                    if seen.insert(key.clone()) {
+                        keys.push(key);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    keys
 }
 
 fn read_image_keys(message_id: &str, part_index: usize, part: &MessageContent) -> Vec<String> {
@@ -4675,6 +4826,18 @@ fn step_image_overlay(s: &mut State, delta: isize) {
 
 fn close_image_overlay(s: &mut State) {
     s.image_overlay = None;
+}
+
+fn open_media_grid(s: &mut State) {
+    clear_inspect(s);
+    s.focused_target = None;
+    s.autocomplete.close_popup();
+    s.session_options.close_popup();
+    s.media_grid_open = true;
+}
+
+fn close_media_grid(s: &mut State) {
+    s.media_grid_open = false;
 }
 
 fn toggle_drawer(s: &mut State, key: String) {
@@ -4938,6 +5101,135 @@ fn image_overlay_view(
             .autofocus()
             .on_press(|s: &mut State| close_image_overlay(s)),
     );
+    Some(root)
+}
+
+fn media_grid_view(
+    s: &State,
+    l: Look,
+    window_width: f32,
+    window_height: f32,
+) -> Option<El> {
+    if !s.media_grid_open {
+        return None;
+    }
+    let t = l.theme.t;
+    let keys: Vec<String> = session_media_keys(&s.messages)
+        .into_iter()
+        .filter(|key| s.read_images.contains_key(key))
+        .collect();
+    let panel_w = (window_width - 64.0).max(240.0).min(920.0);
+    let panel_h = (window_height - 64.0).max(200.0).min(680.0);
+    let panel_x = ((window_width - panel_w) * 0.5).max(0.0);
+    let panel_y = ((window_height - panel_h) * 0.5).max(0.0);
+    let close = el()
+        .key("media-grid-close")
+        .role("button")
+        .label("Close media")
+        .size(32.0, 32.0)
+        .center()
+        .radius(6.0)
+        .fill(Color::TRANSPARENT)
+        .hover(t.hover)
+        .press(t.press)
+        .focusable(true)
+        .autofocus()
+        .child(icon(&ICON_CLOSE, 16.0).color(t.text))
+        .on_press(|s: &mut State| close_media_grid(s));
+    let header = row()
+        .key("media-grid-header")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(text("Media").font(l.styles.ui_title).color(t.text))
+        .child(
+            text(format!("{}", keys.len()))
+                .font(l.styles.ui_label)
+                .color(t.text_secondary),
+        )
+        .child(el().grow(1.0))
+        .child(close);
+    let mut scroll = col()
+        .key("media-grid-scroll")
+        .w_full()
+        .min_w(0.0)
+        .shrink()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default());
+    if keys.is_empty() {
+        scroll = scroll.child(note("No media in this session", l));
+    } else {
+        let overlay_keys = Rc::new(keys.clone());
+        let mut grid = row()
+            .key("media-grid-items")
+            .w_full()
+            .min_w(0.0)
+            .gap(10.0)
+            .flex_wrap();
+        for (index, key) in keys.into_iter().enumerate() {
+            let Some(asset) = s.read_images.get(&key) else {
+                continue;
+            };
+            let open_keys = Rc::clone(&overlay_keys);
+            let label = format!("View image {}", asset.name);
+            grid = grid.child(
+                el()
+                    .key(format!("media-grid-item-{index}"))
+                    .size(MEDIA_TILE_W, MEDIA_TILE_H)
+                    .radius(8.0)
+                    .fill(t.bg)
+                    .border(1.0, t.card_border)
+                    .pixels_fit(asset.thumb.pixels(), SurfaceFit::Fit)
+                    .label(label)
+                    .on_press(move |s: &mut State| {
+                        close_media_grid(s);
+                        open_image_overlay(s, open_keys.as_ref().clone(), index);
+                    }),
+            );
+        }
+        scroll = scroll.child(grid);
+    }
+    let panel = col()
+        .key("media-grid")
+        .absolute(panel_x, panel_y)
+        .w(panel_w)
+        .h(panel_h)
+        .min_w(0.0)
+        .min_h(0.0)
+        .padding(16.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(8.0, 24.0, t.shadow)
+        .shadow(0.0, 1.0, t.edge)
+        .child(header)
+        .child(scroll);
+    let mut root = el()
+        .key("media-grid-overlay")
+        .role("dialog")
+        .label("Session media")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .focusable(true)
+        .no_focus_ring()
+        .instant_changes()
+        .transition(Transition::none())
+        .modal_tx(true, |s: &mut State, _| close_media_grid(s));
+    root = root.child(
+        el()
+            .key("media-grid-backdrop")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(Color::BLACK.alpha(if l.theme.dark { 0.82 } else { 0.72 }))
+            .on_background_press(close_media_grid)
+            .transition(Transition::none()),
+    );
+    root = root.child(panel);
     Some(root)
 }
 
@@ -5660,7 +5952,11 @@ fn scroll_messages_half(s: &State, tx: &mut Tx, direction: f32) {
 }
 
 fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.show_settings || s.image_overlay.is_some() || s.open_session.is_none() {
+    if s.show_settings
+        || s.image_overlay.is_some()
+        || s.media_grid_open
+        || s.open_session.is_none()
+    {
         return false;
     }
     if s.inspect_target.is_some() && event.key == Key::Escape {
@@ -6361,6 +6657,20 @@ fn composer(s: &State, l: Look) -> El {
         .child(composer_options_bar(s, l))
 }
 
+fn context_usage_percent(s: &State) -> Option<u32> {
+    let usage = s.context_usage.as_ref()?;
+    if usage.window.limit == 0 {
+        return None;
+    }
+    Some(((usage.estimated_total as f64 / usage.window.limit as f64) * 100.0).round() as u32)
+}
+
+fn context_usage_text(s: &State) -> String {
+    context_usage_percent(s)
+        .map(|percent| format!("{percent}%"))
+        .unwrap_or_else(|| "—".to_owned())
+}
+
 fn session_view(s: &State, session_id: &str, l: Look, width: f32) -> El {
     let t = l.theme.t;
     let title = s
@@ -6368,6 +6678,32 @@ fn session_view(s: &State, session_id: &str, l: Look, width: f32) -> El {
         .as_ref()
         .and_then(|session| session.title.clone())
         .unwrap_or_else(|| session_id.to_owned());
+    let usage_text = context_usage_text(s);
+    let usage = row()
+        .key("context-usage")
+        .gap(6.0)
+        .center_y()
+        .label(format!("Context usage: {usage_text}"))
+        .child(
+            text(usage_text)
+                .key("context-usage-value")
+                .font(l.styles.ui_label)
+                .color(t.text_secondary)
+                .max_lines(1),
+        );
+    let media_button = el()
+        .key("session-media-button")
+        .role("button")
+        .label("Session media")
+        .size(32.0, 32.0)
+        .center()
+        .radius(6.0)
+        .fill(Color::TRANSPARENT)
+        .hover(t.hover)
+        .press(t.press)
+        .focusable(true)
+        .child(icon(&ICON_PICTURE, 16.0).color(t.text_secondary))
+        .on_press(|s: &mut State| open_media_grid(s));
     col()
         .key("convo")
         .grow(1.0)
@@ -6376,13 +6712,24 @@ fn session_view(s: &State, session_id: &str, l: Look, width: f32) -> El {
         .fill(t.bg)
         .child(
             row()
+                .key("conversation-header")
                 .w_full()
                 .min_h(52.0)
                 .px(24.0)
                 .py(12.0)
+                .gap(12.0)
                 .center_y()
                 .fill(t.card)
-                .child(text(title).font(l.styles.ui_title).color(t.text).max_lines(1)),
+                .child(
+                    text(title)
+                        .font(l.styles.ui_title)
+                        .color(t.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_lines(1),
+                )
+                .child(usage)
+                .child(media_button),
         )
         .child(messages_view(s, l, width))
         .child(composer(s, l))
@@ -7056,65 +7403,73 @@ fn settings_view(s: &State, l: Look, width: f32, overlays: &mut Vec<El>) -> El {
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let l = s.look();
     let t = l.theme.t;
-    let mut sidebar = col()
+    let mut sidebar_scroll = col()
+        .key("sidebar-scroll")
+        .w_full()
+        .min_w(0.0)
+        .shrink()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(2.0)
+        .scroll(ScrollSpec::default());
+    sidebar_scroll = sidebar_scroll.child(running_sessions(&s.running, l));
+    sidebar_scroll = sidebar_scroll.child(projects_list(s, l));
+    if !s.pending.is_empty() && s.running.is_empty() && s.projects.is_empty() {
+        sidebar_scroll = sidebar_scroll.child(note("Loading…", l));
+    }
+    if let Some(error) = &s.error {
+        sidebar_scroll = sidebar_scroll.child(note(error, l));
+    }
+    let settings_nav = row()
+        .key("settings-nav")
+        .w_full()
+        .min_h(32.0)
+        .px(10.0)
+        .center_y()
+        .radius(6.0)
+        .fill(if s.show_settings {
+            t.hover
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    icon(&ICON_GEAR, 15.0).color(if s.show_settings {
+                        l.theme.accent
+                    } else {
+                        t.text_secondary
+                    }),
+                )
+                .child(
+                    text("Settings")
+                        .font(l.styles.ui_body)
+                        .color(t.text)
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        )
+        .on_press(|s: &mut State| {
+            if s.show_settings {
+                commit_all_shortcut_edits(s);
+                s.show_settings = false;
+            } else {
+                open_settings(s);
+            }
+        });
+    let sidebar = col()
         .key("sidebar")
         .w(220.0)
         .h_full()
         .padding(8.0)
         .gap(2.0)
         .fill(t.card)
-        .scroll(ScrollSpec::default());
-
-    sidebar = sidebar.child(
-        row()
-            .key("settings-nav")
-            .min_h(32.0)
-            .px(10.0)
-            .center_y()
-            .radius(6.0)
-            .fill(if s.show_settings {
-                t.hover
-            } else {
-                Color::TRANSPARENT
-            })
-            .child(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(
-                        icon(&ICON_GEAR, 15.0).color(if s.show_settings {
-                            l.theme.accent
-                        } else {
-                            t.text_secondary
-                        }),
-                    )
-                    .child(
-                        text("Settings")
-                            .font(l.styles.ui_body)
-                            .color(t.text)
-                            .grow(1.0)
-                            .min_w(0.0),
-                    ),
-            )
-            .on_press(|s: &mut State| {
-                if s.show_settings {
-                    commit_all_shortcut_edits(s);
-                    s.show_settings = false;
-                } else {
-                    open_settings(s);
-                }
-            }),
-    );
-    sidebar = sidebar.child(running_sessions(&s.running, l));
-    sidebar = sidebar.child(projects_list(s, l));
-    if !s.pending.is_empty() && s.running.is_empty() && s.projects.is_empty() {
-        sidebar = sidebar.child(note("Loading…", l));
-    }
-    if let Some(error) = &s.error {
-        sidebar = sidebar.child(note(error, l));
-    }
+        .child(sidebar_scroll)
+        .child(settings_nav);
 
     let (window_width, window_height) = cx.window_size();
     let mut overlays = Vec::new();
@@ -7141,6 +7496,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         overlays.push(popup);
     }
     if let Some(overlay) = image_overlay_view(s, l, window_width, window_height) {
+        overlays.push(overlay);
+    }
+    if let Some(overlay) = media_grid_view(s, l, window_width, window_height) {
         overlays.push(overlay);
     }
     if let Some(request) = &s.popup_menu

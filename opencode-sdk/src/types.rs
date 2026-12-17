@@ -202,6 +202,24 @@ pub struct TokenCache {
     pub write: f64,
 }
 
+/// One item of `GET /api/experimental/session/{sessionID}/context/usage`'s 200 body
+/// (`SessionContextUsage.Info`); fields the UI doesn't use are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionContextUsage {
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    #[serde(rename = "estimatedTotal")]
+    pub estimated_total: u64,
+    pub window: SessionContextWindow,
+}
+
+/// Context window usage inside [`SessionContextUsage`] (`SessionContextUsage.Window`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionContextWindow {
+    pub measured: u64,
+    pub limit: u64,
+}
+
 /// A session's timestamps.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionTime {
