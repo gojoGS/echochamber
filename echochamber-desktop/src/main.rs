@@ -32,7 +32,10 @@ const BUILTIN_THEMES_JSON: &str = include_str!("builtin_themes.json");
 enum Request {
     Running,
     Projects,
-    ProjectSessions(String),
+    ProjectSessions {
+        project_id: String,
+        directory: String,
+    },
     Session(String),
     Messages(String),
     Prompt { session: String, text: String },
@@ -879,6 +882,21 @@ impl State {
         self.enqueue(request);
     }
 
+    fn request_project_sessions(&mut self, project_id: &str) {
+        let Some(directory) = self
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .map(|project| project.canonical.clone())
+        else {
+            return;
+        };
+        self.request(Request::ProjectSessions {
+            project_id: project_id.to_owned(),
+            directory,
+        });
+    }
+
     fn enqueue(&mut self, request: Request) {
         let id = self.next_id;
         self.next_id += 1;
@@ -896,13 +914,32 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
             .list_running()
             .map(Payload::Running)
             .map_err(|error| error.to_string()),
-        Request::Projects => client
-            .list_projects()
-            .map(Payload::Projects)
-            .map_err(|error| error.to_string()),
-        Request::ProjectSessions(project_id) => {
+        Request::Projects => {
+            let projects = client.list_projects().map_err(|error| error.to_string())?;
+            let sessions = client.list_sessions().map_err(|error| error.to_string())?;
+            let mut directories: HashSet<&str> = HashSet::new();
+            let mut project_ids: HashSet<&str> = HashSet::new();
+            for session in &sessions {
+                directories.insert(session.location.directory.as_str());
+                project_ids.insert(session.project_id.as_str());
+            }
+            let mut seen = HashSet::new();
+            let projects = projects
+                .into_iter()
+                .filter(|project| {
+                    directories.contains(project.canonical.as_str())
+                        || project_ids.contains(project.id.as_str())
+                })
+                .filter(|project| seen.insert(project.canonical.clone()))
+                .collect();
+            Ok(Payload::Projects(projects))
+        }
+        Request::ProjectSessions {
+            project_id,
+            directory,
+        } => {
             let sessions = client
-                .list_project_sessions(project_id)
+                .list_directory_sessions(directory)
                 .map_err(|error| error.to_string())?;
             let mut items = Vec::with_capacity(sessions.len());
             for session in sessions {
@@ -1009,7 +1046,21 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         match result {
             Ok(Payload::Running(running)) => set_if_changed(&mut s.running, running, &mut changed),
             Ok(Payload::Projects(projects)) => {
-                set_if_changed(&mut s.projects, projects, &mut changed)
+                set_if_changed(&mut s.projects, projects, &mut changed);
+                let valid: HashSet<String> =
+                    s.projects.iter().map(|project| project.id.clone()).collect();
+                let expanded = s.expanded_projects.len();
+                s.expanded_projects
+                    .retain(|project_id| valid.contains(project_id));
+                if s.expanded_projects.len() != expanded {
+                    changed = true;
+                }
+                let sessions = s.project_sessions.len();
+                s.project_sessions
+                    .retain(|project_id, _| valid.contains(project_id));
+                if s.project_sessions.len() != sessions {
+                    changed = true;
+                }
             }
             Ok(Payload::ProjectSessions {
                 project_id,
@@ -1041,7 +1092,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     s.enqueue(Request::Messages(session.clone()));
                 }
                 for project_id in s.expanded_projects.iter().cloned().collect::<Vec<_>>() {
-                    s.request(Request::ProjectSessions(project_id));
+                    s.request_project_sessions(&project_id);
                 }
             }
             Err(error) => {
@@ -1064,7 +1115,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.request(Request::Running);
         s.request(Request::Projects);
         for project_id in s.expanded_projects.iter().cloned().collect::<Vec<_>>() {
-            s.request(Request::ProjectSessions(project_id));
+            s.request_project_sessions(&project_id);
         }
         if let Some(session_id) = s.open_session.clone() {
             s.request(Request::Session(session_id.clone()));
@@ -1143,7 +1194,7 @@ fn toggle_project(s: &mut State, project_id: String) {
         s.project_sessions.remove(&project_id);
     } else {
         s.expanded_projects.insert(project_id.clone());
-        s.request(Request::ProjectSessions(project_id));
+        s.request_project_sessions(&project_id);
     }
 }
 

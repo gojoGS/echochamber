@@ -32,6 +32,19 @@ impl EchochamberClient {
         })
     }
 
+    /// Sessions whose location directory is exactly `directory`, across every project ID
+    /// the server has recorded for that checkout.
+    pub fn list_directory_sessions(&self, directory: &str) -> Result<Vec<Session>, Error> {
+        self.oc_client.session_list_all(&SessionQuery {
+            directory: Some(directory.to_owned()),
+            ..Default::default()
+        })
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<Session>, Error> {
+        self.oc_client.session_list_all(&SessionQuery::default())
+    }
+
     /// Timestamp of the session's newest user message, when it has one.
     pub fn latest_user_message_time(&self, session_id: &str) -> Result<Option<f64>, Error> {
         let page = self.oc_client.session_messages_page(
