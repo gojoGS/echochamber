@@ -261,10 +261,14 @@ enum ShortcutAction {
     PreviousMessage,
     FirstMessage,
     LastMessage,
+    ExpandMessage,
+    CollapseMessage,
+    CopyGroup,
+    InspectMessage,
 }
 
 impl ShortcutAction {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 15] = [
         Self::SendMessage,
         Self::FocusConversation,
         Self::FocusComposer,
@@ -276,6 +280,10 @@ impl ShortcutAction {
         Self::PreviousMessage,
         Self::FirstMessage,
         Self::LastMessage,
+        Self::ExpandMessage,
+        Self::CollapseMessage,
+        Self::CopyGroup,
+        Self::InspectMessage,
     ];
     const COUNT: usize = Self::ALL.len();
 
@@ -292,6 +300,10 @@ impl ShortcutAction {
             Self::PreviousMessage => 8,
             Self::FirstMessage => 9,
             Self::LastMessage => 10,
+            Self::ExpandMessage => 11,
+            Self::CollapseMessage => 12,
+            Self::CopyGroup => 13,
+            Self::InspectMessage => 14,
         }
     }
 
@@ -308,6 +320,10 @@ impl ShortcutAction {
             Self::PreviousMessage => "previous_message",
             Self::FirstMessage => "first_message",
             Self::LastMessage => "last_message",
+            Self::ExpandMessage => "expand_message",
+            Self::CollapseMessage => "collapse_message",
+            Self::CopyGroup => "copy_group",
+            Self::InspectMessage => "inspect_message",
         }
     }
 
@@ -324,6 +340,10 @@ impl ShortcutAction {
             Self::PreviousMessage => "Previous message",
             Self::FirstMessage => "First message",
             Self::LastMessage => "Last message",
+            Self::ExpandMessage => "Open message",
+            Self::CollapseMessage => "Close message",
+            Self::CopyGroup => "Copy focused group",
+            Self::InspectMessage => "Open message in text editor",
         }
     }
 
@@ -336,10 +356,14 @@ impl ShortcutAction {
             Self::ScrollHalfUp => "ctrl+u",
             Self::ScrollBottom => "ctrl+b",
             Self::ScrollTop => "ctrl+t",
-            Self::NextMessage => "alt+n",
-            Self::PreviousMessage => "alt+p",
+            Self::NextMessage => "alt+down",
+            Self::PreviousMessage => "alt+up",
             Self::FirstMessage => "alt+f",
             Self::LastMessage => "alt+l",
+            Self::ExpandMessage => "alt+right",
+            Self::CollapseMessage => "alt+left",
+            Self::CopyGroup => "ctrl+c",
+            Self::InspectMessage => "ctrl+i",
         }
     }
 }
@@ -1117,6 +1141,8 @@ struct State {
     image_overlay: Option<ImageOverlay>,
     open_blocks: HashSet<String>,
     focused_target: Option<String>,
+    inspect_target: Option<String>,
+    inspect_edit: TextEdit,
     scroll_live: Live<[f32; 2]>,
     compiled_shortcuts: [Option<Keybind>; ShortcutAction::COUNT],
     shortcut_edits: [TextEdit; ShortcutAction::COUNT],
@@ -1178,6 +1204,8 @@ impl State {
             image_overlay: None,
             open_blocks: HashSet::new(),
             focused_target: None,
+            inspect_target: None,
+            inspect_edit: TextEdit::default(),
             scroll_live: Live::new([0.0, 0.0]),
             compiled_shortcuts,
             shortcut_edits,
@@ -1637,6 +1665,7 @@ fn commit_all_shortcut_edits(s: &mut State) {
 
 fn open_settings(s: &mut State) {
     s.show_settings = true;
+    clear_inspect(s);
     s.focused_target = None;
     reset_shortcut_edits(s);
     s.pickers.theme.close();
@@ -1699,6 +1728,7 @@ fn open_session(s: &mut State, session_id: String) {
     s.messages.clear();
     s.read_images.clear();
     s.image_overlay = None;
+    clear_inspect(s);
     s.focused_target = None;
     s.request(Request::Session(session_id.clone()));
     s.request(Request::Messages(session_id));
@@ -2607,6 +2637,37 @@ fn focus_ring_overlay(key: &str, radius: f32, l: Look) -> El {
         .inert()
 }
 
+fn clear_inspect(s: &mut State) {
+    s.inspect_target = None;
+    s.inspect_edit = TextEdit::default();
+}
+
+fn inspect_field(edit: &TextEdit, l: Look) -> El {
+    let t = l.theme.t;
+    let field = text_input(edit, l.styles.conversation)
+        .key("inspect-field")
+        .label("Message text")
+        .read_only(true)
+        .return_inserts_newline(true)
+        .color(t.text)
+        .w_full()
+        .min_w(0.0)
+        .padding(8.0)
+        .radius(6.0)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .on_edit(|s: &mut State| &mut s.inspect_edit)
+        .on_focus_change(|s: &mut State, focused, _tx| {
+            if !focused {
+                clear_inspect(s);
+            }
+        });
+    auto_grow(field, 1, 24)
+        .key("inspect-scroll")
+        .w_full()
+        .min_w(0.0)
+}
+
 fn bubble(
     key: String,
     author: &str,
@@ -2617,6 +2678,7 @@ fn bubble(
     width: f32,
     markdown: MarkdownMode,
     focused: bool,
+    inspected: Option<&TextEdit>,
 ) -> El {
     let t = l.theme.t;
     let content_width = (width - 24.0).max(80.0);
@@ -2633,6 +2695,10 @@ fn bubble(
     } else {
         card.fill(t.card)
     };
+    let body = match inspected {
+        Some(edit) => inspect_field(edit, l),
+        None => markdown_body(key, body, l, content_width, markdown),
+    };
     card = card
         .child(
             row()
@@ -2641,7 +2707,7 @@ fn bubble(
                 .child(icon(author_icon, 14.0).color(author_color))
                 .child(text(author).font(l.styles.ui_label).color(author_color)),
         )
-        .child(markdown_body(key, body, l, content_width, markdown));
+        .child(body);
     if let Some(overlay) = focus {
         card = card.child(overlay);
     }
@@ -3013,6 +3079,7 @@ fn open_image_overlay(s: &mut State, keys: Vec<String>, index: usize) {
     }
     let index = index.min(keys.len() - 1);
     let key = keys[index].clone();
+    clear_inspect(s);
     s.focused_target = None;
     s.image_overlay = Some(ImageOverlay { keys, index });
     s.ensure_full_image(&key);
@@ -3036,6 +3103,7 @@ fn close_image_overlay(s: &mut State) {
 }
 
 fn toggle_drawer(s: &mut State, key: String) {
+    clear_inspect(s);
     if !s.open_blocks.remove(&key) {
         s.open_blocks.insert(key);
     }
@@ -3301,15 +3369,26 @@ fn drawer(
     markdown: MarkdownMode,
     extra: Option<El>,
     focused: bool,
+    inspected: Option<&TextEdit>,
     body: impl FnOnce() -> String,
 ) -> El {
     let t = l.theme.t;
-    let header = drawer_header(&key, label, open, kind, l, focused);
+    let header = drawer_header(&key, label, open || inspected.is_some(), kind, l, focused);
     let mut block = col().w_full().min_w(0.0).gap(4.0).child(header);
     if let Some(extra) = extra {
         block = block.child(extra);
     }
-    if open {
+    if let Some(edit) = inspected {
+        block = block.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .padding(12.0)
+                .radius(6.0)
+                .fill(t.card)
+                .child(inspect_field(edit, l)),
+        );
+    } else if open {
         let body = body();
         if !body.trim().is_empty() {
             let body_width = (width - 24.0).max(80.0);
@@ -3512,8 +3591,109 @@ fn conversation_descriptors(messages: &[SessionMessage]) -> Vec<ConversationRow>
     rows
 }
 
+fn group_text(messages: &[SessionMessage], parts: &[PartRef]) -> String {
+    let mut sections = Vec::new();
+    for part_ref in parts {
+        let Some(part) = messages
+            .get(part_ref.message)
+            .and_then(|message| message.content.get(part_ref.part))
+        else {
+            continue;
+        };
+        let (title, body) = match part.kind {
+            ContentKind::Reasoning => (
+                "Thinking".to_owned(),
+                part.text.clone().unwrap_or_default(),
+            ),
+            ContentKind::Tool => (tool_label(part), tool_markdown(part)),
+            _ => continue,
+        };
+        let body = body.trim_end();
+        if body.is_empty() {
+            sections.push(format!("### {title}"));
+        } else {
+            sections.push(format!("### {title}\n\n{body}"));
+        }
+    }
+    sections.join("\n\n")
+}
+
+fn focus_target_body(messages: &[SessionMessage], target: &str) -> Option<String> {
+    for descriptor in conversation_descriptors(messages) {
+        if descriptor.key == target {
+            return match &descriptor.kind {
+                ConversationRowKind::User { message } => messages
+                    .get(*message)
+                    .and_then(|message| message.text.clone()),
+                ConversationRowKind::AssistantText { message, part } => messages
+                    .get(*message)
+                    .and_then(|message| message.content.get(*part))
+                    .and_then(|part| part.text.clone()),
+                ConversationRowKind::Group { parts, .. } => Some(group_text(messages, parts)),
+                ConversationRowKind::Images { .. } => None,
+            };
+        }
+        if let ConversationRowKind::Group { parts, .. } = &descriptor.kind {
+            for (index, part_ref) in parts.iter().enumerate() {
+                if target != format!("{}/step-{index}", descriptor.key) {
+                    continue;
+                }
+                let part = messages
+                    .get(part_ref.message)
+                    .and_then(|message| message.content.get(part_ref.part));
+                return match part {
+                    Some(part) if part.kind == ContentKind::Reasoning => {
+                        Some(part.text.clone().unwrap_or_default())
+                    }
+                    Some(part) if part.kind == ContentKind::Tool => Some(tool_markdown(part)),
+                    _ => None,
+                };
+            }
+        }
+    }
+    None
+}
+
+fn focused_group_body(s: &State) -> Option<String> {
+    let target = s.focused_target.as_deref()?;
+    for descriptor in conversation_descriptors(&s.messages) {
+        if descriptor.key != target {
+            continue;
+        }
+        if let ConversationRowKind::Group { parts, .. } = &descriptor.kind {
+            let text = group_text(&s.messages, parts);
+            return (!text.is_empty()).then_some(text);
+        }
+        return None;
+    }
+    None
+}
+
+fn target_is_group(messages: &[SessionMessage], target: &str) -> bool {
+    conversation_descriptors(messages)
+        .iter()
+        .any(|descriptor| {
+            descriptor.key == target
+                && matches!(descriptor.kind, ConversationRowKind::Group { .. })
+        })
+}
+
+fn target_step_parent(messages: &[SessionMessage], target: &str) -> Option<String> {
+    for descriptor in conversation_descriptors(messages) {
+        if let ConversationRowKind::Group { parts, .. } = &descriptor.kind {
+            for index in 0..parts.len() {
+                if target == format!("{}/step-{index}", descriptor.key) {
+                    return Some(descriptor.key);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32) -> El {
     let row_focused = s.focused_target.as_deref() == Some(descriptor.key.as_str());
+    let row_inspected = s.inspect_target.as_deref() == Some(descriptor.key.as_str());
     match &descriptor.kind {
         ConversationRowKind::User { message } => s
             .messages
@@ -3530,6 +3710,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                     width,
                     s.settings.markdown,
                     row_focused,
+                    row_inspected.then_some(&s.inspect_edit),
                 )
             })
             .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
@@ -3549,6 +3730,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                     width,
                     s.settings.markdown,
                     row_focused,
+                    row_inspected.then_some(&s.inspect_edit),
                 )
             })
             .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
@@ -3556,7 +3738,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
             image_thumbnails(s, l, &descriptor.key, keys, row_focused)
         }
         ConversationRowKind::Group { parts, label } => {
-            let open = s.open_blocks.contains(&descriptor.key);
+            let open = s.open_blocks.contains(&descriptor.key) || row_inspected;
             let contents: Vec<&MessageContent> = parts
                 .iter()
                 .filter_map(|part_ref| {
@@ -3575,7 +3757,15 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                 row_focused,
             );
             let mut block = col().w_full().min_w(0.0).gap(4.0).child(header);
-            if open {
+            if row_inspected {
+                block = block.child(
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .padding(8.0)
+                        .child(inspect_field(&s.inspect_edit, l)),
+                );
+            } else if open {
                 let step_width = (width - 16.0).max(100.0);
                 let mut steps = col().w_full().min_w(0.0).gap(4.0).padding(8.0);
                 for (index, part_ref) in parts.iter().enumerate() {
@@ -3589,6 +3779,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                     let step_key = format!("{}/step-{index}", descriptor.key);
                     let step_open = s.open_blocks.contains(&step_key);
                     let step_focused = s.focused_target.as_deref() == Some(step_key.as_str());
+                    let step_inspected = s.inspect_target.as_deref() == Some(step_key.as_str());
                     match part.kind {
                         ContentKind::Reasoning => {
                             let body = part.text.clone();
@@ -3602,6 +3793,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                                 s.settings.markdown,
                                 None,
                                 step_focused,
+                                step_inspected.then_some(&s.inspect_edit),
                                 move || body.unwrap_or_default(),
                             ));
                         }
@@ -3625,6 +3817,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                                 s.settings.markdown,
                                 extra,
                                 step_focused,
+                                step_inspected.then_some(&s.inspect_edit),
                                 || tool_markdown(part),
                             ));
                         }
@@ -3665,17 +3858,23 @@ fn conversation_targets(messages: &[SessionMessage], open_blocks: &HashSet<Strin
 }
 
 fn ensure_focused_target_valid(s: &mut State) {
-    let stale = s.focused_target.as_ref().is_some_and(|focused| {
-        !conversation_targets(&s.messages, &s.open_blocks)
-            .iter()
-            .any(|target| target == focused)
-    });
-    if stale {
+    let targets = conversation_targets(&s.messages, &s.open_blocks);
+    if s.focused_target
+        .as_ref()
+        .is_some_and(|focused| !targets.iter().any(|target| target == focused))
+    {
         s.focused_target = None;
+    }
+    if s.inspect_target
+        .as_ref()
+        .is_some_and(|inspected| !targets.iter().any(|target| target == inspected))
+    {
+        clear_inspect(s);
     }
 }
 
 fn focus_conversation(s: &mut State, tx: &mut Tx) {
+    clear_inspect(s);
     let targets = conversation_targets(&s.messages, &s.open_blocks);
     if targets.is_empty() {
         s.focused_target = None;
@@ -3696,6 +3895,7 @@ fn focus_conversation(s: &mut State, tx: &mut Tx) {
 }
 
 fn set_focused_message(s: &mut State, tx: &mut Tx, target: String) {
+    clear_inspect(s);
     s.focused_target = Some(target.clone());
     tx.focus("messages-scroll", false);
     tx.scroll_center_unless_visible_in_instant("messages-scroll", target);
@@ -3741,6 +3941,77 @@ fn focus_last_message(s: &mut State, tx: &mut Tx) {
     }
 }
 
+fn expand_focused_message(s: &mut State, tx: &mut Tx) {
+    let Some(target) = s.focused_target.clone() else {
+        return;
+    };
+    if target_is_group(&s.messages, &target) {
+        s.open_blocks.insert(target.clone());
+        ensure_focused_target_valid(s);
+        if let Some(first) = conversation_targets(&s.messages, &s.open_blocks)
+            .into_iter()
+            .find(|candidate| candidate.starts_with(&format!("{target}/step-")))
+        {
+            set_focused_message(s, tx, first);
+        }
+    } else if target_step_parent(&s.messages, &target).is_some()
+        && !s.open_blocks.contains(&target)
+    {
+        clear_inspect(s);
+        s.open_blocks.insert(target);
+        ensure_focused_target_valid(s);
+        tx.focus("messages-scroll", false);
+    }
+}
+
+fn collapse_focused_message(s: &mut State, tx: &mut Tx) {
+    let Some(target) = s.focused_target.clone() else {
+        return;
+    };
+    if target_is_group(&s.messages, &target) {
+        if s.open_blocks.remove(&target) || s.inspect_target.as_deref() == Some(target.as_str()) {
+            clear_inspect(s);
+            ensure_focused_target_valid(s);
+            tx.focus("messages-scroll", false);
+        }
+        return;
+    }
+    let Some(parent) = target_step_parent(&s.messages, &target) else {
+        return;
+    };
+    if s.open_blocks.contains(&target) || s.inspect_target.as_deref() == Some(target.as_str()) {
+        clear_inspect(s);
+        s.open_blocks.remove(&target);
+        ensure_focused_target_valid(s);
+        tx.focus("messages-scroll", false);
+    } else if s.open_blocks.contains(&parent) {
+        clear_inspect(s);
+        s.open_blocks.remove(&parent);
+        ensure_focused_target_valid(s);
+        set_focused_message(s, tx, parent);
+    }
+}
+
+fn toggle_inspect_focused(s: &mut State, tx: &mut Tx) {
+    let Some(target) = s.focused_target.clone() else {
+        return;
+    };
+    if s.inspect_target.as_deref() == Some(target.as_str()) {
+        clear_inspect(s);
+        tx.focus("messages-scroll", false);
+        return;
+    }
+    let Some(body) = focus_target_body(&s.messages, &target) else {
+        return;
+    };
+    clear_inspect(s);
+    s.inspect_target = Some(target);
+    s.inspect_edit = TextEdit::new(body);
+    s.inspect_edit.anchor = 0;
+    s.inspect_edit.focus = 0;
+    tx.focus("inspect-field", false);
+}
+
 fn scroll_messages_half(s: &State, tx: &mut Tx, direction: f32) {
     let [offset, viewport] = s.scroll_live.get();
     let viewport = if viewport > 0.0 { viewport } else { 600.0 };
@@ -3751,6 +4022,11 @@ fn scroll_messages_half(s: &State, tx: &mut Tx, direction: f32) {
 fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.show_settings || s.image_overlay.is_some() || s.open_session.is_none() {
         return false;
+    }
+    if s.inspect_target.is_some() && event.key == Key::Escape {
+        clear_inspect(s);
+        tx.focus("messages-scroll", false);
+        return true;
     }
     for action in ShortcutAction::ALL {
         let matched = s.compiled_shortcuts[action.index()]
@@ -3763,6 +4039,7 @@ fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             ShortcutAction::SendMessage => send_prompt(s),
             ShortcutAction::FocusConversation => focus_conversation(s, tx),
             ShortcutAction::FocusComposer => {
+                clear_inspect(s);
                 s.focused_target = None;
                 tx.focus("composer", true);
             }
@@ -3774,6 +4051,18 @@ fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             ShortcutAction::PreviousMessage => focus_message_by_delta(s, tx, -1),
             ShortcutAction::FirstMessage => focus_first_message(s, tx),
             ShortcutAction::LastMessage => focus_last_message(s, tx),
+            ShortcutAction::ExpandMessage => expand_focused_message(s, tx),
+            ShortcutAction::CollapseMessage => collapse_focused_message(s, tx),
+            ShortcutAction::CopyGroup => {
+                if tx.focused() != Some("messages-scroll") || tx.text_selection().is_some() {
+                    return false;
+                }
+                let Some(text) = focused_group_body(s) else {
+                    return false;
+                };
+                tx.copy(text);
+            }
+            ShortcutAction::InspectMessage => toggle_inspect_focused(s, tx),
         }
         return true;
     }
@@ -3800,9 +4089,10 @@ fn messages_view(s: &State, l: Look, width: f32) -> El {
             };
             scroll_live.set([pos.offset[1], height]);
         })
-        .on_focus_change(|s: &mut State, focused, _tx| {
-            if !focused {
+        .on_focus_within_change(|s: &mut State, within, _tx| {
+            if !within {
                 s.focused_target = None;
+                clear_inspect(s);
             }
         });
     if s.messages.is_empty() {
