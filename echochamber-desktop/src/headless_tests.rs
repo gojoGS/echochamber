@@ -1181,6 +1181,165 @@ fn headless_composer_agent_model_and_thinking_pickers() {
 }
 
 #[test]
+fn headless_focus_navigation_scrolls_conversation_to_follow_focus() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((900.0, 520.0));
+    let mut messages = Vec::new();
+    for index in 0..24 {
+        messages.push(user_message(
+            &format!("u{index}"),
+            &format!("question {index}\nsecond line"),
+        ));
+        messages.push(assistant_message(
+            &format!("a{index}"),
+            vec![part(
+                ContentKind::Text,
+                Some(&format!("answer {index}\nsecond line")),
+            )],
+        ));
+    }
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Long chat"));
+        s.messages = messages;
+        s.focused_target = None;
+        s.pending.clear();
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let settle = |rt: &mut Runtime<State>| {
+        for _ in 0..30 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+    };
+    let check_focus_visible = |rt: &Runtime<State>, step: usize| {
+        let target = rt.state.focused_target.clone().expect("focused target");
+        let (viewport, _) = rt
+            .presented("messages-scroll")
+            .expect("messages viewport");
+        let row = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(target.as_str()) && !element.exiting)
+            .unwrap_or_else(|| panic!("step {step}: focused row {target} is not mounted"));
+        let top = row.rect[1];
+        let bottom = row.rect[1] + row.rect[3];
+        let view_top = viewport[1];
+        let view_bottom = viewport[1] + viewport[3];
+        assert!(
+            top >= view_top - 1.0 && bottom <= view_bottom + 1.0,
+            "step {step}: focused {target} rect {:?} leaves viewport {:?}",
+            row.rect,
+            viewport
+        );
+    };
+
+    alt(&mut rt, 'c');
+    settle(&mut rt);
+    check_focus_visible(&rt, 0);
+    for step in 1..=12 {
+        alt_key(&mut rt, Key::Up);
+        settle(&mut rt);
+        check_focus_visible(&rt, step);
+    }
+    alt(&mut rt, 'f');
+    settle(&mut rt);
+    check_focus_visible(&rt, 13);
+    for step in 14..=26 {
+        alt_key(&mut rt, Key::Down);
+        settle(&mut rt);
+        check_focus_visible(&rt, step);
+    }
+}
+
+#[test]
+fn headless_focus_navigation_scrolls_expanded_group_steps_into_view() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((900.0, 520.0));
+    let mut messages = Vec::new();
+    for index in 0..12 {
+        messages.push(user_message(&format!("u{index}"), &format!("question {index}")));
+        if index < 11 {
+            messages.push(assistant_message(
+                &format!("a{index}"),
+                vec![part(ContentKind::Text, Some(&format!("answer {index}")))],
+            ));
+        }
+    }
+    let steps = (0..12)
+        .map(|index| {
+            if index % 2 == 0 {
+                part(ContentKind::Reasoning, Some(&format!("thinking {index}")))
+            } else {
+                let mut tool = part(ContentKind::Tool, Some("tool output"));
+                tool.extra
+                    .insert("name".to_owned(), Value::String("shell".to_owned()));
+                tool
+            }
+        })
+        .collect();
+    messages.push(assistant_message("a11", steps));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Group chat"));
+        s.messages = messages;
+        s.focused_target = None;
+        s.open_blocks.clear();
+        s.pending.clear();
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    let settle = |rt: &mut Runtime<State>| {
+        for _ in 0..30 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+    };
+    let check_step_visible = |rt: &Runtime<State>, step: usize| {
+        let target = rt.state.focused_target.clone().expect("focused target");
+        let (viewport, _) = rt
+            .presented("messages-scroll")
+            .expect("messages viewport");
+        let header_key = format!("drawer-{target}");
+        let header = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(header_key.as_str()) && !element.exiting)
+            .unwrap_or_else(|| panic!("step {step}: focused header {header_key} is not mounted"));
+        let top = header.rect[1];
+        let bottom = header.rect[1] + header.rect[3];
+        let view_top = viewport[1];
+        let view_bottom = viewport[1] + viewport[3];
+        assert!(
+            top >= view_top - 1.0 && bottom <= view_bottom + 1.0,
+            "step {step}: focused {target} rect {:?} leaves viewport {:?}",
+            header.rect,
+            viewport
+        );
+    };
+
+    alt(&mut rt, 'c');
+    assert_eq!(rt.state.focused_target.as_deref(), Some("a11:0"));
+    alt_key(&mut rt, Key::Right);
+    settle(&mut rt);
+    assert_eq!(rt.state.focused_target.as_deref(), Some("a11:0/step-0"));
+    check_step_visible(&rt, 0);
+    for step in 1..=10 {
+        alt_key(&mut rt, Key::Down);
+        settle(&mut rt);
+        check_step_visible(&rt, step);
+    }
+}
+
+#[test]
 fn headless_sidebar_bottom_settings_context_usage_and_media_grid() {
     let _lock = lock();
     let _config = TestConfig::new();

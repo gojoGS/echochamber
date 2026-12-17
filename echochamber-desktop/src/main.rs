@@ -5249,7 +5249,12 @@ fn drawer(
 ) -> El {
     let t = l.theme.t;
     let header = drawer_header(&key, label, open || inspected.is_some(), kind, l, focused);
-    let mut block = col().w_full().min_w(0.0).gap(4.0).child(header);
+    let mut block = col()
+        .key(key.clone())
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(header);
     if let Some(extra) = extra {
         block = block.child(extra);
     }
