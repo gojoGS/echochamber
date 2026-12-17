@@ -12,7 +12,7 @@ use opencode_sdk::{
 use rune::tok::{self, Theme};
 use rune::{
     AppSpec, Color, ColorScheme, Cx, Cycle, El, Family, GrowthSpec, Icon, Image, ImageCache, Key,
-    KeyEvent, Keybind, Live, LoopSpec, ScrollSpec, Span, SurfaceFit, TextEdit, TextStyle,
+    KeyEvent, Keybind, Live, LoopSpec, Mods, ScrollSpec, Span, SurfaceFit, TextEdit, TextStyle,
     Transition, Tx, Waker, auto_grow, col, el, icon, row, text, text_input,
 };
 use rune_kit::syntax::{Highlighter, Syntax, SyntaxTheme, lang_for_path};
@@ -263,12 +263,13 @@ enum ShortcutAction {
     LastMessage,
     ExpandMessage,
     CollapseMessage,
-    CopyGroup,
+    CopyMessage,
     InspectMessage,
+    QuoteMessage,
 }
 
 impl ShortcutAction {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::SendMessage,
         Self::FocusConversation,
         Self::FocusComposer,
@@ -282,8 +283,9 @@ impl ShortcutAction {
         Self::LastMessage,
         Self::ExpandMessage,
         Self::CollapseMessage,
-        Self::CopyGroup,
+        Self::CopyMessage,
         Self::InspectMessage,
+        Self::QuoteMessage,
     ];
     const COUNT: usize = Self::ALL.len();
 
@@ -302,8 +304,9 @@ impl ShortcutAction {
             Self::LastMessage => 10,
             Self::ExpandMessage => 11,
             Self::CollapseMessage => 12,
-            Self::CopyGroup => 13,
+            Self::CopyMessage => 13,
             Self::InspectMessage => 14,
+            Self::QuoteMessage => 15,
         }
     }
 
@@ -322,8 +325,9 @@ impl ShortcutAction {
             Self::LastMessage => "last_message",
             Self::ExpandMessage => "expand_message",
             Self::CollapseMessage => "collapse_message",
-            Self::CopyGroup => "copy_group",
+            Self::CopyMessage => "copy_message",
             Self::InspectMessage => "inspect_message",
+            Self::QuoteMessage => "quote_message",
         }
     }
 
@@ -342,8 +346,9 @@ impl ShortcutAction {
             Self::LastMessage => "Last message",
             Self::ExpandMessage => "Open message",
             Self::CollapseMessage => "Close message",
-            Self::CopyGroup => "Copy focused group",
+            Self::CopyMessage => "Copy focused message",
             Self::InspectMessage => "Open message in text editor",
+            Self::QuoteMessage => "Quote in composer",
         }
     }
 
@@ -362,8 +367,9 @@ impl ShortcutAction {
             Self::LastMessage => "alt+l",
             Self::ExpandMessage => "alt+right",
             Self::CollapseMessage => "alt+left",
-            Self::CopyGroup => "ctrl+c",
+            Self::CopyMessage => "ctrl+c",
             Self::InspectMessage => "ctrl+i",
+            Self::QuoteMessage => "alt+q",
         }
     }
 }
@@ -2695,6 +2701,7 @@ fn bubble(
     } else {
         card.fill(t.card)
     };
+    let focus_target = key.clone();
     let body = match inspected {
         Some(edit) => inspect_field(edit, l),
         None => markdown_body(key, body, l, content_width, markdown),
@@ -2711,7 +2718,9 @@ fn bubble(
     if let Some(overlay) = focus {
         card = card.child(overlay);
     }
-    card
+    card.on_press_with(Mods::ALT, move |s: &mut State, tx: &mut Tx| {
+        set_focused_message(s, tx, focus_target.clone());
+    })
 }
 
 fn fence(lang: &str, body: &str) -> String {
@@ -3146,7 +3155,11 @@ fn drawer_header(
                 .min_w(0.0)
                 .max_lines(1),
         )
-        .on_press(move |s: &mut State| toggle_drawer(s, toggle.clone()));
+        .on_press(move |s: &mut State| toggle_drawer(s, toggle.clone()))
+        .on_press_with(Mods::ALT, {
+            let target = key.to_owned();
+            move |s: &mut State, tx: &mut Tx| set_focused_message(s, tx, target.clone())
+        });
     if let Some(overlay) = focus {
         header = header.child(overlay);
     }
@@ -3180,6 +3193,7 @@ fn image_thumbnails(s: &State, l: Look, prefix: &str, keys: &[String], focused: 
         };
         let open_keys = Rc::clone(&overlay_keys);
         let label = format!("View image {}", asset.name);
+        let focus_target = prefix.to_owned();
         strip = strip.child(
             el()
                 .key(format!("thumb-{prefix}-{index}"))
@@ -3191,6 +3205,9 @@ fn image_thumbnails(s: &State, l: Look, prefix: &str, keys: &[String], focused: 
                 .label(label)
                 .on_press(move |s: &mut State| {
                     open_image_overlay(s, open_keys.as_ref().clone(), index);
+                })
+                .on_press_with(Mods::ALT, move |s: &mut State, tx: &mut Tx| {
+                    set_focused_message(s, tx, focus_target.clone());
                 }),
         );
     }
@@ -3654,19 +3671,76 @@ fn focus_target_body(messages: &[SessionMessage], target: &str) -> Option<String
     None
 }
 
-fn focused_group_body(s: &State) -> Option<String> {
-    let target = s.focused_target.as_deref()?;
-    for descriptor in conversation_descriptors(&s.messages) {
-        if descriptor.key != target {
-            continue;
-        }
-        if let ConversationRowKind::Group { parts, .. } = &descriptor.kind {
-            let text = group_text(&s.messages, parts);
-            return (!text.is_empty()).then_some(text);
-        }
+fn copy_focused_message(s: &mut State, tx: &mut Tx) -> bool {
+    if tx.focused() != Some("messages-scroll") || tx.text_selection().is_some() {
+        return false;
+    }
+    let Some(target) = s.focused_target.as_deref() else {
+        return true;
+    };
+    if target_is_group(&s.messages, target) {
+        return true;
+    }
+    if let Some(body) = focus_target_body(&s.messages, target)
+        && !body.is_empty()
+    {
+        tx.copy(body);
+    }
+    true
+}
+
+fn blockquote_text(text: &str) -> Option<String> {
+    let text = text.trim_matches(|ch| ch == '\n' || ch == '\r');
+    if text.trim().is_empty() {
         return None;
     }
-    None
+    Some(
+        text.lines()
+            .map(|line| {
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                if line.is_empty() {
+                    ">".to_owned()
+                } else {
+                    format!("> {line}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+fn quote_selected_or_focused(s: &mut State, tx: &mut Tx) {
+    let selected = if tx.focused() == Some("inspect-field") && s.inspect_target.is_some() {
+        let selection = s.inspect_edit.selected();
+        (!selection.is_empty()).then(|| selection.to_owned())
+    } else {
+        None
+    };
+    let selected = selected.or_else(|| {
+        tx.text_selection()
+            .map(|selection| selection.text().to_owned())
+            .filter(|text| !text.trim().is_empty())
+    });
+    let text = selected.or_else(|| {
+        let target = s.focused_target.as_deref()?;
+        if target_is_group(&s.messages, target) {
+            return None;
+        }
+        focus_target_body(&s.messages, target)
+    });
+    let Some(block) = text.as_deref().and_then(blockquote_text) else {
+        return;
+    };
+    let mut insertion = String::new();
+    if !s.composer.text.is_empty() && !s.composer.text.ends_with('\n') {
+        insertion.push('\n');
+    }
+    insertion.push_str(&block);
+    insertion.push('\n');
+    let end = s.composer.text.len();
+    s.composer.set_caret(end);
+    s.composer.insert(&insertion);
+    tx.focus("composer", true);
 }
 
 fn target_is_group(messages: &[SessionMessage], target: &str) -> bool {
@@ -4053,16 +4127,13 @@ fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             ShortcutAction::LastMessage => focus_last_message(s, tx),
             ShortcutAction::ExpandMessage => expand_focused_message(s, tx),
             ShortcutAction::CollapseMessage => collapse_focused_message(s, tx),
-            ShortcutAction::CopyGroup => {
-                if tx.focused() != Some("messages-scroll") || tx.text_selection().is_some() {
+            ShortcutAction::CopyMessage => {
+                if !copy_focused_message(s, tx) {
                     return false;
                 }
-                let Some(text) = focused_group_body(s) else {
-                    return false;
-                };
-                tx.copy(text);
             }
             ShortcutAction::InspectMessage => toggle_inspect_focused(s, tx),
+            ShortcutAction::QuoteMessage => quote_selected_or_focused(s, tx),
         }
         return true;
     }
