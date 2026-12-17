@@ -3633,8 +3633,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     // Explicit `transition` registers Rune's layer-effects hook. The default presence fade
     // (opacity on mounts/unmounts) emits an isolated `Kind::Layer` without registering it.
+    // `instant_changes` lands click-driven layout and growth changes at once: expanding a large
+    // agent group adds ~1900 nodes, and animating their growth made the whole window repaint for
+    // seconds. Colours and loops keep their motion.
     let base = row()
         .transition(Transition::opacity())
+        .instant_changes()
         .w_full()
         .h_full()
         .fill(t.bg)
