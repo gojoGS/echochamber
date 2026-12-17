@@ -74,12 +74,36 @@ struct ConversationRow {
     kind: ConversationRowKind,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MarkdownMode {
+    #[default]
+    Highlight,
+    Render,
+}
+
+impl MarkdownMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Highlight => "highlight",
+            Self::Render => "render",
+        }
+    }
+
+    fn from_value(value: Option<&Value>) -> Self {
+        match value.and_then(Value::as_str).map(str::trim) {
+            Some(value) if value.eq_ignore_ascii_case("render") => Self::Render,
+            _ => Self::Highlight,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct AppSettings {
     ui_size: f32,
     conversation_size: f32,
     composer_size: f32,
     dark: bool,
+    markdown: MarkdownMode,
     theme_id: Option<String>,
     theme_file: Option<PathBuf>,
     ui_font: Option<String>,
@@ -95,6 +119,7 @@ impl Default for AppSettings {
             conversation_size: 13.0,
             composer_size: 13.0,
             dark: true,
+            markdown: MarkdownMode::Highlight,
             theme_id: None,
             theme_file: None,
             ui_font: None,
@@ -155,6 +180,7 @@ fn settings_from_value(v: &Value) -> AppSettings {
         conversation_size: size("conversation_size", defaults.conversation_size),
         composer_size: size("composer_size", defaults.composer_size),
         dark: v.get("dark").and_then(Value::as_bool).unwrap_or(defaults.dark),
+        markdown: MarkdownMode::from_value(v.get("markdown")),
         theme_id: v
             .get("theme_id")
             .and_then(Value::as_str)
@@ -180,6 +206,7 @@ fn settings_to_value(s: &AppSettings) -> Value {
         "conversation_size": s.conversation_size,
         "composer_size": s.composer_size,
         "dark": s.dark,
+        "markdown": s.markdown.as_str(),
         "theme_id": s.theme_id,
         "theme_file": s.theme_file.as_ref().map(|path| path.to_string_lossy().into_owned()),
         "ui_font": s.ui_font,
@@ -1605,6 +1632,68 @@ fn highlighted_text(key: String, body: &str, mono: bool, l: Look, width: f32) ->
         .max_w(width.max(80.0))
 }
 
+fn markdown_style(l: Look, width: f32) -> rune_kit::MarkdownStyle {
+    let t = l.theme.t;
+    let conv = l.styles.conversation;
+    let mono = l.styles.conversation_mono;
+    let mut kit = settings_kit(l);
+    kit.ty.body = conv;
+    kit.ty.mono = mono;
+    let heading = |scale: f32, weight: f32| TextStyle {
+        size: conv.size * scale,
+        weight,
+        line_height: conv.size * scale * 1.25,
+        ..conv
+    };
+    let mut style = rune_kit::MarkdownStyle::from_kit(&kit)
+        .text(t.text)
+        .muted(t.text_secondary)
+        .link(l.theme.accent)
+        .body_font(conv)
+        .heading_font(1, heading(1.5, 700.0))
+        .heading_font(2, heading(1.3, 650.0))
+        .heading_font(3, heading(1.15, 600.0))
+        .heading_font(4, heading(1.0, 600.0))
+        .code_block_font(mono)
+        .code_block(t.bg, t.card_border)
+        .inline_code_bg(t.bg)
+        .inline_code_text(l.theme.syntax.color(Syntax::String))
+        .quote(t.card_border, 2.0, 12.0, t.text_secondary)
+        .rule(t.separator)
+        .table(t.card_border, t.bg)
+        .table_header_text(t.text_secondary)
+        .table_min_column((conv.size * 2.0).clamp(24.0, 72.0))
+        .list((conv.size * 2.4).max(24.0), 4.0)
+        .paragraph_margin(0.0, (conv.size * 0.7).max(6.0))
+        .text_width(width.max(80.0))
+        .syntax_theme(l.theme.syntax);
+    if let Some(color) = l.theme.markdown_strong {
+        style = style.strong_color(color);
+    }
+    style
+}
+
+fn rendered_markdown(key: String, body: &str, l: Look, width: f32) -> El {
+    let style = markdown_style(l, width);
+    let view = rune_kit::Markdown::new(body)
+        .key(key)
+        .selectable(true)
+        .wrap_anywhere(true)
+        .render(&style);
+    col()
+        .w_full()
+        .min_w(0.0)
+        .max_w(width.max(80.0))
+        .child(view)
+}
+
+fn markdown_body(key: String, body: &str, l: Look, width: f32, mode: MarkdownMode) -> El {
+    match mode {
+        MarkdownMode::Highlight => highlighted(key, body, l, width),
+        MarkdownMode::Render => rendered_markdown(key, body, l, width),
+    }
+}
+
 fn split_table_row(line: &str) -> Vec<String> {
     let trimmed = line.trim();
     let mut cells = Vec::new();
@@ -1986,7 +2075,7 @@ fn highlighted(key: String, body: &str, l: Look, width: f32) -> El {
     root
 }
 
-fn bubble(key: String, author: &str, body: &str, l: Look, width: f32) -> El {
+fn bubble(key: String, author: &str, body: &str, l: Look, width: f32, markdown: MarkdownMode) -> El {
     let t = l.theme.t;
     let content_width = (width - 24.0).max(80.0);
     col()
@@ -2001,7 +2090,7 @@ fn bubble(key: String, author: &str, body: &str, l: Look, width: f32) -> El {
                 .font(l.styles.ui_label)
                 .color(t.text_secondary),
         )
-        .child(highlighted(key, body, l, content_width))
+        .child(markdown_body(key, body, l, content_width, markdown))
 }
 
 fn fence(lang: &str, body: &str) -> String {
@@ -2320,6 +2409,7 @@ fn drawer(
     open: bool,
     l: Look,
     width: f32,
+    markdown: MarkdownMode,
     body: impl FnOnce() -> String,
 ) -> El {
     let t = l.theme.t;
@@ -2336,7 +2426,13 @@ fn drawer(
                     .padding(12.0)
                     .radius(6.0)
                     .fill(t.card)
-                    .child(highlighted(format!("md-{key}"), &body, l, body_width)),
+                    .child(markdown_body(
+                        format!("md-{key}"),
+                        &body,
+                        l,
+                        body_width,
+                        markdown,
+                    )),
             );
         }
     }
@@ -2483,14 +2579,23 @@ fn conversation_row(
             .messages
             .get(*message)
             .and_then(|message| message.text.as_deref())
-            .map(|body| bubble(descriptor.key.clone(), "You", body, l, width))
+            .map(|body| bubble(descriptor.key.clone(), "You", body, l, width, s.settings.markdown))
             .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
         ConversationRowKind::AssistantText { message, part } => s
             .messages
             .get(*message)
             .and_then(|message| message.content.get(*part))
             .and_then(|part| part.text.as_deref())
-            .map(|body| bubble(descriptor.key.clone(), "Assistant", body, l, width))
+            .map(|body| {
+                bubble(
+                    descriptor.key.clone(),
+                    "Assistant",
+                    body,
+                    l,
+                    width,
+                    s.settings.markdown,
+                )
+            })
             .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
         ConversationRowKind::Group { parts, label } => {
             let open = s.open_blocks.contains(&descriptor.key);
@@ -2518,6 +2623,7 @@ fn conversation_row(
                                 step_open,
                                 l,
                                 step_width,
+                                s.settings.markdown,
                                 move || body.unwrap_or_default(),
                             ));
                         }
@@ -2529,6 +2635,7 @@ fn conversation_row(
                                 step_open,
                                 l,
                                 step_width,
+                                s.settings.markdown,
                                 || tool_markdown(part),
                             ));
                         }
@@ -3022,10 +3129,35 @@ fn settings_view(s: &State, l: Look, width: f32, overlays: &mut Vec<El>) -> El {
         l,
         |s, tx| reload_themes(s, tx),
     );
+    let markdown_mode = row()
+        .key("markdown-mode")
+        .gap(6.0)
+        .center_y()
+        .child(settings_button(
+            "markdown-mode-highlight",
+            "Highlight",
+            s.settings.markdown == MarkdownMode::Highlight,
+            l,
+            |s, tx| {
+                s.settings.markdown = MarkdownMode::Highlight;
+                apply_settings_changes(s, tx);
+            },
+        ))
+        .child(settings_button(
+            "markdown-mode-render",
+            "Render",
+            s.settings.markdown == MarkdownMode::Render,
+            l,
+            |s, tx| {
+                s.settings.markdown = MarkdownMode::Render;
+                apply_settings_changes(s, tx);
+            },
+        ));
     let mut appearance_rows = vec![
         settings_row("theme-scheme-row", "Color scheme", scheme, l),
         settings_row("theme-file-row", "Theme file", theme_picker, l),
         settings_row("themes-reload-row", "Theme folder", reload, l),
+        settings_row("markdown-mode-row", "Markdown rendering", markdown_mode, l),
     ];
     let dirs = theme_dirs()
         .into_iter()
