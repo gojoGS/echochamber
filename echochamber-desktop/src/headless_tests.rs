@@ -519,6 +519,21 @@ fn headless_autocomplete_mentions_and_prompt_attachments() {
         )
     }));
     assert!(rt.find("autocomplete").is_some());
+    let (composer_rect, _) = rt.presented("composer").expect("composer field is presented");
+    let (popup_rect, _) = rt.presented("autocomplete").expect("autocomplete popup is presented");
+    assert!(
+        popup_rect[1] + popup_rect[3] <= composer_rect[1] + 0.5,
+        "suggestion popup sits above the composer: popup={popup_rect:?} composer={composer_rect:?}"
+    );
+    assert!(
+        (popup_rect[0] - composer_rect[0]).abs() < 1.0,
+        "suggestion popup aligns with the composer left edge"
+    );
+    assert!(
+        (popup_rect[2] - composer_rect[2]).abs() < 1.0,
+        "suggestion popup matches the composer width: popup={popup_rect:?} composer={composer_rect:?}"
+    );
+    let (messages_before, _) = rt.presented("messages-scroll").expect("messages are presented");
 
     deliver(
         &mut rt,
@@ -584,6 +599,11 @@ fn headless_autocomplete_mentions_and_prompt_attachments() {
     assert!(rt.find("autocomplete-item-1").is_some());
     assert!(rt.find("autocomplete-item-2").is_some());
     assert!(rt.find("autocomplete-item-3").is_none());
+    let (messages_after, _) = rt.presented("messages-scroll").expect("messages are presented");
+    assert_eq!(
+        messages_before, messages_after,
+        "popup floats over the conversation without shrinking it"
+    );
 
     // Typing narrows agents/skills and asks the server for workspace files.
     paste_text(&mut rt, "exp");

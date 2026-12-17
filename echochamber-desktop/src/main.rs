@@ -15,10 +15,10 @@ use opencode_sdk::{
 };
 use rune::tok::{self, Theme};
 use rune::{
-    AppSpec, Color, ColorScheme, Cx, Cycle, El, Family, GrowthSpec, Icon, Image, ImageCache, Key,
-    KeyEvent, Keybind, Live, LoopSpec, Mods, PointerPress, PopupItem, PopupMenu,
-    PopupMenuRequest, ScrollSpec, Span, SurfaceFit, TextEdit, TextStyle, Transition, Tx, Waker,
-    auto_grow, col, el, icon, row, text, text_input,
+    Align, AppSpec, Color, ColorScheme, Cx, Cycle, El, Family, GrowthSpec, Icon, Image, ImageCache,
+    Key, KeyEvent, Keybind, Live, LoopSpec, Mods, PointerPress, PopupItem, PopupMenu,
+    PopupMenuRequest, ScrollSpec, Side, Span, SurfaceFit, TextEdit, TextStyle, Transition, Tx,
+    Waker, auto_grow, col, el, icon, row, text, text_input,
 };
 use rune_kit::syntax::{Highlighter, Syntax, SyntaxTheme, lang_for_path};
 use serde_json::Value;
@@ -1981,10 +1981,8 @@ fn autocomplete_candidates(s: &State) -> Vec<AutocompleteCandidate> {
                         });
                     }
                 }
-                candidates.truncate(10);
-            } else {
-                candidates.truncate(20);
             }
+            candidates.truncate(10);
             candidates
         }
     }
@@ -2605,6 +2603,7 @@ fn commit_all_shortcut_edits(s: &mut State) {
 
 fn open_settings(s: &mut State) {
     s.show_settings = true;
+    s.autocomplete.close_popup();
     clear_inspect(s);
     s.focused_target = None;
     reset_shortcut_edits(s);
@@ -5286,17 +5285,28 @@ fn messages_view(s: &State, l: Look, width: f32) -> El {
     scroll.child(rows)
 }
 
-fn autocomplete_panel(s: &State, l: Look) -> Option<El> {
+fn autocomplete_popup(s: &State, l: Look, fallback_width: f32) -> Option<El> {
     let trigger = s.autocomplete.trigger.as_ref()?;
     let t = l.theme.t;
     let candidates = autocomplete_candidates(s);
+    let width = rune::memo::layout_with("composer", |rect| rect[2].to_bits())
+        .map(f32::from_bits)
+        .filter(|width| width.is_finite() && *width > 0.0)
+        .unwrap_or(fallback_width);
     let mut panel = col()
         .key("autocomplete")
-        .w_full()
+        .w(width)
         .min_w(0.0)
-        .padding(8.0)
+        .padding(6.0)
         .gap(2.0)
-        .fill(t.card);
+        .radius(10.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(8.0, 24.0, t.shadow)
+        .shadow(0.0, 1.0, t.edge)
+        .preserve_focus_on_press(true)
+        .hit()
+        .anchored_fit("composer", Side::Top, Align::Start, 6.0);
     if candidates.is_empty() {
         let directory = composer_directory(s);
         let key = directory_key(&directory);
@@ -5346,6 +5356,7 @@ fn autocomplete_panel(s: &State, l: Look) -> Option<El> {
         };
         let mut item_row = row()
             .key(format!("autocomplete-item-{index}"))
+            .w_full()
             .min_h(28.0)
             .px(8.0)
             .gap(8.0)
@@ -5418,24 +5429,15 @@ fn composer(s: &State, l: Look) -> El {
         .fill(l.theme.accent)
         .child(text("Send").font(l.styles.ui_label).color(t.bg))
         .on_press(|s: &mut State| send_prompt(s));
-    let composer_row = row()
-        .key("composer")
+    row()
+        .key("composer-row")
         .w_full()
         .gap(8.0)
         .padding(12.0)
         .center_y()
         .fill(t.card)
         .child(field)
-        .child(send);
-    let mut root = col()
-        .key("composer-area")
-        .w_full()
-        .min_w(0.0)
-        .fill(t.card);
-    if let Some(panel) = autocomplete_panel(s, l) {
-        root = root.child(panel);
-    }
-    root.child(composer_row)
+        .child(send)
 }
 
 fn session_view(s: &State, session_id: &str, l: Look, width: f32) -> El {
@@ -6203,6 +6205,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             None => el().key("main").grow(1.0).h_full(),
         }
     };
+    if !s.show_settings
+        && s.open_session.is_some()
+        && let Some(popup) =
+            autocomplete_popup(s, l, (window_width - 220.0 - 120.0).max(260.0))
+    {
+        overlays.push(popup);
+    }
     if let Some(overlay) = image_overlay_view(s, l, window_width, window_height) {
         overlays.push(overlay);
     }
