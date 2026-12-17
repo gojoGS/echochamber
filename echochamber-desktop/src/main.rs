@@ -140,6 +140,54 @@ static ICON_PICTURE: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></g>"#,
 };
 
+static ICON_INFO: Icon = Icon {
+    name: "echochamber-info",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></g>"#,
+};
+
+static ICON_SKILL: Icon = Icon {
+    name: "echochamber-skill",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></g>"#,
+};
+
+static ICON_SHELL: Icon = Icon {
+    name: "echochamber-shell",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></g>"#,
+};
+
+static ICON_COMPACTION: Icon = Icon {
+    name: "echochamber-compaction",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/></g>"#,
+};
+
+static ICON_CHECK: Icon = Icon {
+    name: "echochamber-check",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M20 6 9 17l-5-5"/>"#,
+};
+
+static ICON_WARNING: Icon = Icon {
+    name: "echochamber-warning",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.6 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.6a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></g>"#,
+};
+
+static ICON_CPU: Icon = Icon {
+    name: "echochamber-cpu",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v2"/><path d="M15 2v2"/><path d="M9 20v2"/><path d="M15 20v2"/><path d="M20 9h2"/><path d="M20 14h2"/><path d="M2 9h2"/><path d="M2 14h2"/></g>"#,
+};
+
+static ICON_FOLDER: Icon = Icon {
+    name: "echochamber-folder",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>"#,
+};
+
 const IMAGE_THUMB_W: f32 = 112.0;
 const IMAGE_THUMB_H: f32 = 80.0;
 const MEDIA_TILE_W: f32 = 148.0;
@@ -153,6 +201,9 @@ enum AgentStepKind {
     ToolCall,
     Read,
     Write,
+    Skill,
+    Shell,
+    Compaction,
 }
 
 impl AgentStepKind {
@@ -162,6 +213,9 @@ impl AgentStepKind {
             Self::ToolCall => &ICON_TOOL,
             Self::Read => &ICON_READ,
             Self::Write => &ICON_WRITE,
+            Self::Skill => &ICON_SKILL,
+            Self::Shell => &ICON_SHELL,
+            Self::Compaction => &ICON_COMPACTION,
         }
     }
 
@@ -172,8 +226,19 @@ impl AgentStepKind {
             Self::ToolCall => rune::oklch(lightness, 0.09, 240.0),
             Self::Read => rune::oklch(lightness, 0.09, 160.0),
             Self::Write => rune::oklch(lightness, 0.11, 45.0),
+            Self::Skill => rune::oklch(lightness, 0.10, 285.0),
+            Self::Shell => rune::oklch(lightness, 0.09, 205.0),
+            Self::Compaction => rune::oklch(lightness, 0.10, 75.0),
         }
     }
+}
+
+fn error_color(dark: bool) -> Color {
+    rune::oklch(if dark { 0.72 } else { 0.55 }, 0.17, 25.0)
+}
+
+fn warning_color(dark: bool) -> Color {
+    rune::oklch(if dark { 0.80 } else { 0.62 }, 0.13, 75.0)
 }
 
 fn tool_step_kind(name: &str) -> AgentStepKind {
@@ -371,12 +436,46 @@ enum ConversationRowKind {
         message: usize,
         part: usize,
     },
+    AssistantOther {
+        message: usize,
+        part: usize,
+    },
     Group {
         parts: Vec<PartRef>,
         label: String,
     },
     Images {
         keys: Vec<String>,
+    },
+    Synthetic {
+        message: usize,
+    },
+    System {
+        message: usize,
+    },
+    Skill {
+        message: usize,
+    },
+    Shell {
+        message: usize,
+    },
+    AgentSwitched {
+        message: usize,
+    },
+    ModelSwitched {
+        message: usize,
+    },
+    LocationSwitched {
+        message: usize,
+    },
+    Compaction {
+        message: usize,
+    },
+    Idle {
+        message: usize,
+    },
+    Other {
+        message: usize,
     },
 }
 
@@ -5452,6 +5551,363 @@ fn finish_turn_images(
     );
 }
 
+fn structured_error_text(error: &Value) -> Option<String> {
+    if let Some(message) = error
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+    {
+        return Some(message.to_owned());
+    }
+    if let Some(kind) = error
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())
+    {
+        return Some(kind.to_owned());
+    }
+    (!error.is_null()).then(|| error.to_string())
+}
+
+fn described_author(base: &str, message: &SessionMessage) -> String {
+    match message
+        .extra
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|description| !description.is_empty())
+    {
+        Some(description) => format!("{base} · {description}"),
+        None => base.to_owned(),
+    }
+}
+
+fn shell_command(message: &SessionMessage) -> &str {
+    message
+        .extra
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn shell_status(message: &SessionMessage) -> &str {
+    message
+        .extra
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn shell_exit_text(message: &SessionMessage) -> Option<String> {
+    match message.extra.get("exit") {
+        Some(Value::Number(number)) => Some(number.to_string()),
+        Some(Value::String(exit)) => Some(exit.clone()),
+        _ => None,
+    }
+}
+
+fn shell_output(message: &SessionMessage) -> Option<&str> {
+    message
+        .extra
+        .get("output")
+        .and_then(|output| output.get("output"))
+        .and_then(Value::as_str)
+}
+
+fn shell_truncated(message: &SessionMessage) -> bool {
+    message
+        .extra
+        .get("output")
+        .and_then(|output| output.get("truncated"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn shell_label(message: &SessionMessage) -> String {
+    let command = shell_command(message)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let mut label = if command.is_empty() {
+        "shell".to_owned()
+    } else {
+        let summary: String = command.chars().take(64).collect();
+        format!("shell · {summary}")
+    };
+    match shell_status(message) {
+        "running" => label.push_str(" · running"),
+        "timeout" => label.push_str(" · timeout"),
+        "killed" => label.push_str(" · killed"),
+        "exited" => {
+            if let Some(exit) = shell_exit_text(message)
+                && exit != "0"
+            {
+                label.push_str(&format!(" · exit {exit}"));
+            }
+        }
+        status if !status.is_empty() => label.push_str(&format!(" · {status}")),
+        _ => {}
+    }
+    label
+}
+
+fn shell_markdown(message: &SessionMessage) -> String {
+    let mut out = String::new();
+    let command = shell_command(message);
+    let status = shell_status(message);
+    if !command.trim().is_empty() {
+        push_section(&mut out, &format!("**Command**\n\n{}", fence("bash", command)));
+    }
+    if status == "running" {
+        push_section(&mut out, "_Running…_");
+    } else if let Some(exit) = shell_exit_text(message) {
+        push_section(&mut out, &format!("**Exit code:** `{exit}`"));
+    }
+    if matches!(status, "timeout" | "killed") {
+        push_section(&mut out, &format!("**Status:** `{status}`"));
+    }
+    if shell_truncated(message) {
+        push_section(&mut out, "**Output truncated**");
+    }
+    if let Some(output) = shell_output(message).filter(|output| !output.is_empty()) {
+        push_section(&mut out, &fence("text", output));
+    } else if status == "exited" {
+        push_section(&mut out, "_No output._");
+    }
+    if out.is_empty() {
+        out = json_fence(&Value::Object(message.extra.clone()));
+    }
+    out
+}
+
+fn skill_label(message: &SessionMessage) -> String {
+    let name = message
+        .extra
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            message
+                .extra
+                .get("skill")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        })
+        .unwrap_or("skill");
+    format!("Skill · {name}")
+}
+
+fn model_ref_text(model: &Value) -> Option<String> {
+    let id = model.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    let provider = model
+        .get("providerID")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let base = match (provider.is_empty(), id.is_empty()) {
+        (true, true) => return None,
+        (true, false) => id.to_owned(),
+        (false, true) => provider.to_owned(),
+        (false, false) => format!("{provider}/{id}"),
+    };
+    let variant = model
+        .get("variant")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|variant| !variant.is_empty() && *variant != "default");
+    Some(match variant {
+        Some(variant) => format!("{base} ({variant})"),
+        None => base,
+    })
+}
+
+fn agent_switched_label(message: &SessionMessage) -> String {
+    let agent = message
+        .extra
+        .get("agent")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let mut label = format!("Agent switched to {agent}");
+    if let Some(previous) = message
+        .extra
+        .get("previous")
+        .and_then(Value::as_str)
+        .filter(|previous| !previous.is_empty() && *previous != agent)
+    {
+        label.push_str(&format!(" · from {previous}"));
+    }
+    label
+}
+
+fn model_switched_label(message: &SessionMessage) -> String {
+    let current = message
+        .extra
+        .get("model")
+        .and_then(model_ref_text)
+        .unwrap_or_else(|| "unknown".to_owned());
+    let mut label = format!("Model switched to {current}");
+    if let Some(previous) = message
+        .extra
+        .get("previous")
+        .and_then(model_ref_text)
+        .filter(|previous| *previous != current)
+    {
+        label.push_str(&format!(" · from {previous}"));
+    }
+    label
+}
+
+fn location_switched_label(message: &SessionMessage) -> String {
+    let directory = message
+        .extra
+        .get("location")
+        .and_then(|location| {
+            location
+                .get("directory")
+                .and_then(Value::as_str)
+                .or_else(|| location.as_str())
+        })
+        .unwrap_or("")
+        .trim();
+    let subpath = message
+        .extra
+        .get("subpath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|subpath| !subpath.is_empty());
+    let target = match (directory.is_empty(), subpath) {
+        (true, Some(subpath)) => subpath.to_owned(),
+        (false, Some(subpath)) => {
+            format!("{}/{}", directory.trim_end_matches('/'), subpath.trim_start_matches('/'))
+        }
+        (true, None) => String::new(),
+        (false, None) => directory.to_owned(),
+    };
+    let mut label = if target.is_empty() {
+        "Location switched".to_owned()
+    } else {
+        format!("Location switched to {target}")
+    };
+    if let Some(previous) = message
+        .extra
+        .get("previous")
+        .and_then(|previous| previous.get("location"))
+        .and_then(|location| {
+            location
+                .get("directory")
+                .and_then(Value::as_str)
+                .or_else(|| location.as_str())
+        })
+        .filter(|previous| !previous.is_empty() && *previous != target)
+    {
+        label.push_str(&format!(" · from {previous}"));
+    }
+    label
+}
+
+fn compaction_status(message: &SessionMessage) -> &str {
+    message
+        .extra
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn compaction_label(message: &SessionMessage) -> String {
+    let mut label = "Compaction".to_owned();
+    let status = compaction_status(message);
+    if !status.is_empty() {
+        label.push_str(&format!(" · {status}"));
+    }
+    if let Some(reason) = message
+        .extra
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+    {
+        label.push_str(&format!(" · {reason}"));
+    }
+    label
+}
+
+fn compaction_body(message: &SessionMessage) -> String {
+    let mut out = String::new();
+    if let Some(summary) = message
+        .extra
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim_end)
+        .filter(|summary| !summary.trim().is_empty())
+    {
+        out.push_str(summary);
+    }
+    if let Some(error) = message.extra.get("error").and_then(structured_error_text) {
+        push_section(&mut out, &format!("**Error**\n\n{}", fence("text", &error)));
+    }
+    if out.is_empty() && compaction_status(message) == "running" {
+        out.push_str("_Compacting…_");
+    }
+    out
+}
+
+fn idle_outcome(message: &SessionMessage) -> &str {
+    message
+        .extra
+        .get("outcome")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn idle_label(message: &SessionMessage) -> String {
+    let outcome = idle_outcome(message);
+    let mut label = match outcome {
+        "succeeded" => "Turn succeeded".to_owned(),
+        "failed" => "Turn failed".to_owned(),
+        "interrupted" => "Turn interrupted".to_owned(),
+        "" => "Turn ended".to_owned(),
+        other => format!("Turn ended · {other}"),
+    };
+    if let Some(error) = message.extra.get("error").and_then(structured_error_text) {
+        label.push_str(&format!(" · {error}"));
+    }
+    label
+}
+
+fn assistant_other_body(part: &MessageContent) -> String {
+    if let Some(text) = part
+        .text
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
+        return text.to_owned();
+    }
+    serde_json::to_string_pretty(&Value::Object(part.extra.clone()))
+        .unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn other_message_body(message: &SessionMessage) -> String {
+    if let Some(text) = message
+        .text
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
+        return text.to_owned();
+    }
+    let mut object = message.extra.clone();
+    if !message.content.is_empty()
+        && let Ok(content) = serde_json::to_value(&message.content)
+    {
+        object.insert("content".to_owned(), content);
+    }
+    serde_json::to_string_pretty(&Value::Object(object)).unwrap_or_else(|_| "{}".to_owned())
+}
+
 fn conversation_descriptors(messages: &[SessionMessage]) -> Vec<ConversationRow> {
     let mut rows = Vec::new();
     let mut pending: Vec<PartRef> = Vec::new();
@@ -5510,16 +5966,100 @@ fn conversation_descriptors(messages: &[SessionMessage]) -> Vec<ConversationRow>
                                 ));
                             }
                         }
-                        ContentKind::Other => {}
+                        ContentKind::Other => {
+                            flush_pending(&mut rows, messages, &mut pending, &mut pending_key);
+                            if part.text.is_some() {
+                                rows.push(ConversationRow {
+                                    key: format!("assistant-{}:{part_index}", message.id),
+                                    kind: ConversationRowKind::AssistantText {
+                                        message: message_index,
+                                        part: part_index,
+                                    },
+                                });
+                            } else {
+                                rows.push(ConversationRow {
+                                    key: format!("assistant-{}:{part_index}", message.id),
+                                    kind: ConversationRowKind::AssistantOther {
+                                        message: message_index,
+                                        part: part_index,
+                                    },
+                                });
+                            }
+                        }
                     }
                 }
             }
-            MessageKind::Idle => {
+            _ => {
                 flush_pending(&mut rows, messages, &mut pending, &mut pending_key);
                 finish_turn_images(&mut rows, turn_start, &mut turn_id, &mut turn_images);
+                let row = match message.kind {
+                    MessageKind::Synthetic => Some((
+                        format!("synthetic-{}", message.id),
+                        ConversationRowKind::Synthetic {
+                            message: message_index,
+                        },
+                    )),
+                    MessageKind::System => Some((
+                        format!("system-{}", message.id),
+                        ConversationRowKind::System {
+                            message: message_index,
+                        },
+                    )),
+                    MessageKind::Skill => Some((
+                        format!("skill-{}", message.id),
+                        ConversationRowKind::Skill {
+                            message: message_index,
+                        },
+                    )),
+                    MessageKind::Shell => Some((
+                        format!("shell-{}", message.id),
+                        ConversationRowKind::Shell {
+                            message: message_index,
+                        },
+                    )),
+                    MessageKind::AgentSwitched => Some((
+                        format!("agent-switched-{}", message.id),
+                        ConversationRowKind::AgentSwitched {
+                            message: message_index,
+                        },
+                    )),
+                    MessageKind::ModelSwitched => Some((
+                        format!("model-switched-{}", message.id),
+                        ConversationRowKind::ModelSwitched {
+                            message: message_index,
+                        },
+                    )),
+                    MessageKind::LocationSwitched => Some((
+                        format!("location-switched-{}", message.id),
+                        ConversationRowKind::LocationSwitched {
+                            message: message_index,
+                        },
+                    )),
+                    MessageKind::Compaction => Some((
+                        format!("compaction-{}", message.id),
+                        ConversationRowKind::Compaction {
+                            message: message_index,
+                        },
+                    )),
+                    MessageKind::Idle => Some((
+                        format!("idle-{}", message.id),
+                        ConversationRowKind::Idle {
+                            message: message_index,
+                        },
+                    )),
+                    MessageKind::Other => Some((
+                        format!("other-{}", message.id),
+                        ConversationRowKind::Other {
+                            message: message_index,
+                        },
+                    )),
+                    _ => None,
+                };
+                if let Some((key, kind)) = row {
+                    rows.push(ConversationRow { key, kind });
+                }
                 turn_start = rows.len();
             }
-            _ => {}
         }
     }
     flush_pending(&mut rows, messages, &mut pending, &mut pending_key);
@@ -5565,8 +6105,40 @@ fn focus_target_body(messages: &[SessionMessage], target: &str) -> Option<String
                     .get(*message)
                     .and_then(|message| message.content.get(*part))
                     .and_then(|part| part.text.clone()),
+                ConversationRowKind::AssistantOther { message, part } => messages
+                    .get(*message)
+                    .and_then(|message| message.content.get(*part))
+                    .map(assistant_other_body),
                 ConversationRowKind::Group { parts, .. } => Some(group_text(messages, parts)),
                 ConversationRowKind::Images { .. } => None,
+                ConversationRowKind::Synthetic { message }
+                | ConversationRowKind::System { message } => {
+                    messages.get(*message).and_then(|message| message.text.clone())
+                }
+                ConversationRowKind::Skill { message } => messages
+                    .get(*message)
+                    .and_then(|message| message.text.clone()),
+                ConversationRowKind::Shell { message } => {
+                    messages.get(*message).map(shell_markdown)
+                }
+                ConversationRowKind::AgentSwitched { message } => {
+                    messages.get(*message).map(agent_switched_label)
+                }
+                ConversationRowKind::ModelSwitched { message } => {
+                    messages.get(*message).map(model_switched_label)
+                }
+                ConversationRowKind::LocationSwitched { message } => {
+                    messages.get(*message).map(location_switched_label)
+                }
+                ConversationRowKind::Compaction { message } => {
+                    messages.get(*message).map(compaction_body)
+                }
+                ConversationRowKind::Idle { message } => {
+                    messages.get(*message).map(idle_label)
+                }
+                ConversationRowKind::Other { message } => {
+                    messages.get(*message).map(other_message_body)
+                }
             };
         }
         if let ConversationRowKind::Group { parts, .. } = &descriptor.kind {
@@ -5671,6 +6243,21 @@ fn target_is_group(messages: &[SessionMessage], target: &str) -> bool {
         })
 }
 
+fn target_is_collapsible_row(messages: &[SessionMessage], target: &str) -> bool {
+    conversation_descriptors(messages)
+        .iter()
+        .any(|descriptor| {
+            descriptor.key == target
+                && matches!(
+                    descriptor.kind,
+                    ConversationRowKind::Group { .. }
+                        | ConversationRowKind::Skill { .. }
+                        | ConversationRowKind::Shell { .. }
+                        | ConversationRowKind::Compaction { .. }
+                )
+        })
+}
+
 fn target_step_parent(messages: &[SessionMessage], target: &str) -> Option<String> {
     for descriptor in conversation_descriptors(messages) {
         if let ConversationRowKind::Group { parts, .. } = &descriptor.kind {
@@ -5682,6 +6269,54 @@ fn target_step_parent(messages: &[SessionMessage], target: &str) -> Option<Strin
         }
     }
     None
+}
+
+fn event_row(
+    key: String,
+    glyph: &'static Icon,
+    label: String,
+    color: Color,
+    l: Look,
+    focused: bool,
+    inspected: Option<&TextEdit>,
+) -> El {
+    let focus = focused.then(|| focus_ring_overlay(&key, 6.0, l));
+    let focus_target = key.clone();
+    let mut block = col()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .padding(8.0)
+        .radius(6.0)
+        .fill(color.alpha(if l.theme.dark { 0.10 } else { 0.10 }))
+        .border(1.0, color.alpha(0.25))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(icon(glyph, 14.0).color(color))
+                .child(
+                    text(label)
+                        .font(l.styles.ui_label)
+                        .color(color)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_lines(2)
+                        .wrap_anywhere(),
+                ),
+        );
+    if let Some(edit) = inspected {
+        block = block.child(inspect_field(edit, l));
+    }
+    if let Some(overlay) = focus {
+        block = block.child(overlay);
+    }
+    block.on_press_with(Mods::ALT, move |s: &mut State, tx: &mut Tx| {
+        set_focused_message(s, tx, focus_target.clone());
+    })
 }
 
 fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32) -> El {
@@ -5727,9 +6362,216 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                 )
             })
             .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
+        ConversationRowKind::AssistantOther { message, part } => s
+            .messages
+            .get(*message)
+            .and_then(|message| message.content.get(*part))
+            .map(|part| {
+                let body = assistant_other_body(part);
+                bubble(
+                    descriptor.key.clone(),
+                    "Assistant",
+                    &ICON_BOT,
+                    false,
+                    &body,
+                    l,
+                    width,
+                    s.settings.markdown,
+                    row_focused,
+                    row_inspected.then_some(&s.inspect_edit),
+                )
+            })
+            .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
         ConversationRowKind::Images { keys } => {
             image_thumbnails(s, l, &descriptor.key, keys, row_focused)
         }
+        ConversationRowKind::Synthetic { message } => s
+            .messages
+            .get(*message)
+            .map(|message| {
+                let author = described_author("Synthetic", message);
+                bubble(
+                    descriptor.key.clone(),
+                    &author,
+                    &ICON_INFO,
+                    false,
+                    message.text.as_deref().unwrap_or(""),
+                    l,
+                    width,
+                    s.settings.markdown,
+                    row_focused,
+                    row_inspected.then_some(&s.inspect_edit),
+                )
+            })
+            .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
+        ConversationRowKind::System { message } => s
+            .messages
+            .get(*message)
+            .map(|message| {
+                let author = described_author("System", message);
+                bubble(
+                    descriptor.key.clone(),
+                    &author,
+                    &ICON_INFO,
+                    false,
+                    message.text.as_deref().unwrap_or(""),
+                    l,
+                    width,
+                    s.settings.markdown,
+                    row_focused,
+                    row_inspected.then_some(&s.inspect_edit),
+                )
+            })
+            .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
+        ConversationRowKind::Skill { message } => s
+            .messages
+            .get(*message)
+            .map(|message| {
+                let open = s.open_blocks.contains(&descriptor.key) || row_inspected;
+                let body = message.text.clone().unwrap_or_default();
+                drawer(
+                    descriptor.key.clone(),
+                    skill_label(message),
+                    open,
+                    AgentStepKind::Skill,
+                    l,
+                    width,
+                    s.settings.markdown,
+                    None,
+                    row_focused,
+                    row_inspected.then_some(&s.inspect_edit),
+                    move || body,
+                )
+            })
+            .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
+        ConversationRowKind::Shell { message } => s
+            .messages
+            .get(*message)
+            .map(|message| {
+                let open = s.open_blocks.contains(&descriptor.key) || row_inspected;
+                let body = shell_markdown(message);
+                drawer(
+                    descriptor.key.clone(),
+                    shell_label(message),
+                    open,
+                    AgentStepKind::Shell,
+                    l,
+                    width,
+                    s.settings.markdown,
+                    None,
+                    row_focused,
+                    row_inspected.then_some(&s.inspect_edit),
+                    move || body,
+                )
+            })
+            .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
+        ConversationRowKind::AgentSwitched { message } => s
+            .messages
+            .get(*message)
+            .map(|message| {
+                event_row(
+                    descriptor.key.clone(),
+                    &ICON_PERSON,
+                    agent_switched_label(message),
+                    l.theme.accent,
+                    l,
+                    row_focused,
+                    row_inspected.then_some(&s.inspect_edit),
+                )
+            })
+            .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
+        ConversationRowKind::ModelSwitched { message } => s
+            .messages
+            .get(*message)
+            .map(|message| {
+                event_row(
+                    descriptor.key.clone(),
+                    &ICON_CPU,
+                    model_switched_label(message),
+                    l.theme.accent,
+                    l,
+                    row_focused,
+                    row_inspected.then_some(&s.inspect_edit),
+                )
+            })
+            .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
+        ConversationRowKind::LocationSwitched { message } => s
+            .messages
+            .get(*message)
+            .map(|message| {
+                event_row(
+                    descriptor.key.clone(),
+                    &ICON_FOLDER,
+                    location_switched_label(message),
+                    l.theme.accent,
+                    l,
+                    row_focused,
+                    row_inspected.then_some(&s.inspect_edit),
+                )
+            })
+            .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
+        ConversationRowKind::Compaction { message } => s
+            .messages
+            .get(*message)
+            .map(|message| {
+                let open = s.open_blocks.contains(&descriptor.key) || row_inspected;
+                let body = compaction_body(message);
+                drawer(
+                    descriptor.key.clone(),
+                    compaction_label(message),
+                    open,
+                    AgentStepKind::Compaction,
+                    l,
+                    width,
+                    s.settings.markdown,
+                    None,
+                    row_focused,
+                    row_inspected.then_some(&s.inspect_edit),
+                    move || body,
+                )
+            })
+            .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
+        ConversationRowKind::Idle { message } => s
+            .messages
+            .get(*message)
+            .map(|message| {
+                let outcome = idle_outcome(message);
+                let (icon, color) = match outcome {
+                    "failed" => (&ICON_WARNING, error_color(l.theme.dark)),
+                    "interrupted" => (&ICON_WARNING, warning_color(l.theme.dark)),
+                    "succeeded" => (&ICON_CHECK, l.theme.t.text_secondary),
+                    _ => (&ICON_INFO, l.theme.t.text_secondary),
+                };
+                event_row(
+                    descriptor.key.clone(),
+                    icon,
+                    idle_label(message),
+                    color,
+                    l,
+                    row_focused,
+                    row_inspected.then_some(&s.inspect_edit),
+                )
+            })
+            .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
+        ConversationRowKind::Other { message } => s
+            .messages
+            .get(*message)
+            .map(|message| {
+                let body = other_message_body(message);
+                bubble(
+                    descriptor.key.clone(),
+                    "Unknown message",
+                    &ICON_INFO,
+                    false,
+                    &body,
+                    l,
+                    width,
+                    s.settings.markdown,
+                    row_focused,
+                    row_inspected.then_some(&s.inspect_edit),
+                )
+            })
+            .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
         ConversationRowKind::Group { parts, label } => {
             let open = s.open_blocks.contains(&descriptor.key) || row_inspected;
             let contents: Vec<&MessageContent> = parts
@@ -5947,6 +6789,13 @@ fn expand_focused_message(s: &mut State, tx: &mut Tx) {
         {
             set_focused_message(s, tx, first);
         }
+    } else if target_is_collapsible_row(&s.messages, &target) {
+        if !s.open_blocks.contains(&target) {
+            clear_inspect(s);
+            s.open_blocks.insert(target);
+            ensure_focused_target_valid(s);
+            tx.focus("messages-scroll", false);
+        }
     } else if target_step_parent(&s.messages, &target).is_some()
         && !s.open_blocks.contains(&target)
     {
@@ -5962,6 +6811,14 @@ fn collapse_focused_message(s: &mut State, tx: &mut Tx) {
         return;
     };
     if target_is_group(&s.messages, &target) {
+        if s.open_blocks.remove(&target) || s.inspect_target.as_deref() == Some(target.as_str()) {
+            clear_inspect(s);
+            ensure_focused_target_valid(s);
+            tx.focus("messages-scroll", false);
+        }
+        return;
+    }
+    if target_is_collapsible_row(&s.messages, &target) {
         if s.open_blocks.remove(&target) || s.inspect_target.as_deref() == Some(target.as_str()) {
             clear_inspect(s);
             ensure_focused_target_valid(s);

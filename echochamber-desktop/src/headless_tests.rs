@@ -1415,6 +1415,303 @@ fn headless_viewing_session_marks_idle_viewed() {
 }
 
 #[test]
+fn headless_renders_all_message_kinds() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1100.0, 2600.0));
+
+    let make = |id: &str, kind: MessageKind, text: Option<&str>, extra: Value| {
+        SessionMessage {
+            id: id.to_owned(),
+            time: MessageTime::default(),
+            kind,
+            text: text.map(str::to_owned),
+            content: Vec::new(),
+            extra: extra.as_object().cloned().unwrap_or_default(),
+        }
+    };
+
+    let mut messages = vec![
+        user_message("u0", "hello"),
+        assistant_message("a0", vec![part(ContentKind::Text, Some("reply"))]),
+        make(
+            "syn",
+            MessageKind::Synthetic,
+            Some("synthetic body"),
+            serde_json::json!({"description": "Injected context"}),
+        ),
+        make(
+            "sys",
+            MessageKind::System,
+            Some("system body"),
+            serde_json::json!({"description": "System note"}),
+        ),
+        make(
+            "sk",
+            MessageKind::Skill,
+            Some("skill instructions body"),
+            serde_json::json!({"skill": "rust-expert", "name": "Rust Expert"}),
+        ),
+        make(
+            "sh",
+            MessageKind::Shell,
+            None,
+            serde_json::json!({
+                "shellID": "shell-1",
+                "command": "echo hi",
+                "status": "exited",
+                "exit": 0,
+                "output": {
+                    "output": "hi\n",
+                    "cursor": 3,
+                    "size": 3,
+                    "truncated": false,
+                },
+            }),
+        ),
+        make(
+            "ag",
+            MessageKind::AgentSwitched,
+            None,
+            serde_json::json!({"agent": "build", "previous": "plan"}),
+        ),
+        make(
+            "mod",
+            MessageKind::ModelSwitched,
+            None,
+            serde_json::json!({
+                "model": {"id": "model-x", "providerID": "provider-a"},
+                "previous": {"id": "old-model", "providerID": "provider-b"},
+            }),
+        ),
+        make(
+            "loc",
+            MessageKind::LocationSwitched,
+            None,
+            serde_json::json!({
+                "projectID": "p1",
+                "location": {"directory": "/tmp/project"},
+                "subpath": "src",
+                "previous": {"location": {"directory": "/tmp/old"}},
+            }),
+        ),
+        make(
+            "c1",
+            MessageKind::Compaction,
+            None,
+            serde_json::json!({
+                "status": "completed",
+                "reason": "auto",
+                "summary": "Compaction summary body",
+            }),
+        ),
+        make(
+            "c2",
+            MessageKind::Compaction,
+            None,
+            serde_json::json!({
+                "status": "failed",
+                "reason": "manual",
+                "error": {"type": "APIError", "message": "compact failed"},
+            }),
+        ),
+        make(
+            "c3",
+            MessageKind::Compaction,
+            None,
+            serde_json::json!({"status": "running", "reason": "auto", "summary": ""}),
+        ),
+        make(
+            "i1",
+            MessageKind::Idle,
+            None,
+            serde_json::json!({"outcome": "succeeded"}),
+        ),
+        make(
+            "i2",
+            MessageKind::Idle,
+            None,
+            serde_json::json!({
+                "outcome": "failed",
+                "error": {"type": "APIError", "message": "idle failed"},
+            }),
+        ),
+        make("o1", MessageKind::Other, Some("other body"), Value::Null),
+        assistant_message(
+            "a9",
+            vec![part(ContentKind::Other, Some("unknown content body"))],
+        ),
+    ];
+    let unknown_content = part(ContentKind::Other, None);
+    messages.push(assistant_message("a10", vec![unknown_content]));
+
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Kinds"));
+        s.messages = messages;
+        s.focused_target = None;
+        s.inspect_target = None;
+        s.open_blocks.clear();
+        s.pending.clear();
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let targets = conversation_targets(&rt.state.messages, &rt.state.open_blocks);
+    assert_eq!(
+        targets,
+        [
+            "user-u0",
+            "assistant-a0:0",
+            "synthetic-syn",
+            "system-sys",
+            "skill-sk",
+            "shell-sh",
+            "agent-switched-ag",
+            "model-switched-mod",
+            "location-switched-loc",
+            "compaction-c1",
+            "compaction-c2",
+            "compaction-c3",
+            "idle-i1",
+            "idle-i2",
+            "other-o1",
+            "assistant-a9:0",
+            "assistant-a10:0",
+        ]
+    );
+
+    let elements = rt.elements();
+    let has_text = |expected: &str| {
+        elements
+            .iter()
+            .any(|element| element.text.as_deref() == Some(expected))
+    };
+    let element_by_key = |key: &str| {
+        elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+            .unwrap_or_else(|| panic!("missing element {key}"))
+    };
+    for target in &targets {
+        element_by_key(target);
+    }
+    for body in [
+        "synthetic body",
+        "system body",
+        "other body",
+        "unknown content body",
+    ] {
+        assert!(has_text(body), "rendered message body missing: {body}");
+    }
+    assert!(
+        elements
+            .iter()
+            .any(|element| element.text.as_deref().is_some_and(|text| text.contains("{}"))),
+        "unknown assistant content renders a fallback body"
+    );
+    for label in [
+        "Synthetic · Injected context",
+        "System · System note",
+        "Skill · Rust Expert",
+        "shell · echo hi",
+        "Agent switched to build · from plan",
+        "Model switched to provider-a/model-x · from provider-b/old-model",
+        "Location switched to /tmp/project/src · from /tmp/old",
+        "Compaction · completed · auto",
+        "Compaction · failed · manual",
+        "Compaction · running · auto",
+        "Turn succeeded",
+        "Turn failed · idle failed",
+    ] {
+        assert!(has_text(label), "rendered label missing: {label}");
+    }
+    assert!(rt.find("md-skill-sk").is_none());
+    assert!(rt.find("md-shell-sh").is_none());
+    assert!(rt.find("md-compaction-c1").is_none());
+
+    // Collapsible message kinds expand and collapse through the keyboard and header press.
+    rt.update(|s, _| {
+        s.focused_target = Some("shell-sh".to_owned());
+    });
+    alt_key(&mut rt, Key::Right);
+    rt.frame(0.0);
+    assert!(rt.state.open_blocks.contains("shell-sh"));
+    assert!(rt.find("md-shell-sh").is_some());
+    assert!(
+        rt.elements().iter().any(|element| {
+            element.key.as_deref() == Some("md-shell-sh")
+                && element
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.contains("echo hi") && text.contains("hi\n"))
+        }),
+        "shell body renders command and output"
+    );
+    alt_key(&mut rt, Key::Left);
+    rt.frame(0.0);
+    assert!(!rt.state.open_blocks.contains("shell-sh"));
+    assert!(rt.find("md-shell-sh").is_none());
+
+    rt.click("drawer-skill-sk");
+    rt.frame(0.0);
+    assert!(rt.state.open_blocks.contains("skill-sk"));
+    assert!(rt.find("md-skill-sk").is_some());
+    rt.click("drawer-skill-sk");
+    rt.frame(0.0);
+    assert!(!rt.state.open_blocks.contains("skill-sk"));
+
+    rt.click("drawer-compaction-c2");
+    rt.frame(0.0);
+    assert!(
+        rt.elements().iter().any(|element| {
+            element.key.as_deref() == Some("md-compaction-c2")
+                && element
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.contains("compact failed"))
+        }),
+        "failed compaction renders its error"
+    );
+
+    // Focus navigation works on every kind, and event rows support inspect/copy.
+    let agent_index = targets
+        .iter()
+        .position(|target| target == "agent-switched-ag")
+        .expect("agent switch target");
+    alt(&mut rt, 'f');
+    for _ in 0..agent_index {
+        alt_key(&mut rt, Key::Down);
+    }
+    assert_eq!(
+        rt.state.focused_target.as_deref(),
+        Some("agent-switched-ag")
+    );
+    ctrl(&mut rt, Key::Command('i'));
+    rt.frame(0.0);
+    assert_eq!(rt.state.inspect_target.as_deref(), Some("agent-switched-ag"));
+    assert_eq!(rt.state.inspect_edit.text, "Agent switched to build · from plan");
+    assert!(rt.find("inspect-field").is_some());
+    key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.inspect_target.is_none());
+
+    assert_eq!(
+        focus_target_body(&rt.state.messages, "compaction-c1").as_deref(),
+        Some("Compaction summary body")
+    );
+    assert!(
+        focus_target_body(&rt.state.messages, "compaction-c2")
+            .as_deref()
+            .is_some_and(|body| body.contains("compact failed"))
+    );
+    assert_eq!(
+        focus_target_body(&rt.state.messages, "idle-i2").as_deref(),
+        Some("Turn failed · idle failed")
+    );
+}
+
+#[test]
 fn headless_sidebar_bottom_settings_context_usage_and_media_grid() {
     let _lock = lock();
     let _config = TestConfig::new();
