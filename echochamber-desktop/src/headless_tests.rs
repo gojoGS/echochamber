@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use opencode_sdk::{
-    MessageTime, ProjectTime, SessionLocation, SessionTime, TokenCache, TokenUsage,
+    AgentInfo, CommandInfo, FileSystemEntry, FileSystemKind, MessageTime, PromptMention,
+    ProjectTime, ReferenceInfo, SessionLocation, SessionTime, SkillInfo, TokenCache, TokenUsage,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
@@ -244,6 +245,8 @@ fn seed_conversation(rt: &mut Runtime<State>) {
         s.inspect_target = None;
         s.open_blocks.clear();
         s.composer = TextEdit::default();
+        s.autocomplete = AutocompleteState::default();
+        s.composer_mentions.clear();
         s.pending.clear();
     });
     deliver(
@@ -324,8 +327,9 @@ fn headless_conversation_focus_copy_inspect_quote_and_send() {
         rt.state.pending.values().any(|request| {
             matches!(
                 request,
-                Request::Prompt { session, text }
-                    if session == "s1" && text == "> answer\n> second line\ndraft"
+                Request::Prompt { session, input }
+                    if session == "s1"
+                        && input.text == "> answer\n> second line\ndraft"
             )
         }),
         "ctrl+enter should enqueue the prompt with the multiline blockquote"
@@ -472,4 +476,336 @@ fn headless_projects_sort_by_activity_and_pin_through_context_menu() {
     let mut reloaded = runtime((900.0, 1000.0));
     reloaded.frame(0.0);
     assert_eq!(reloaded.state.settings.pinned_projects, ["p1"]);
+}
+
+fn paste_text(rt: &mut Runtime<State>, text: &str) {
+    rt.paste(text);
+    rt.frame(0.0);
+}
+
+fn autocomplete_catalog(
+    directory: Option<String>,
+    commands: Vec<CommandInfo>,
+    agents: Vec<AgentInfo>,
+    skills: Vec<SkillInfo>,
+    references: Vec<ReferenceInfo>,
+) -> Payload {
+    Payload::AutocompleteCatalog {
+        directory,
+        commands,
+        agents,
+        skills,
+        references,
+    }
+}
+
+#[test]
+fn headless_autocomplete_mentions_and_prompt_attachments() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1100.0, 1400.0));
+    seed_conversation(&mut rt);
+    alt(&mut rt, 'e');
+
+    paste_text(&mut rt, "@");
+    let trigger = rt.state.autocomplete.trigger.as_ref().expect("mention popup opens");
+    assert_eq!(trigger.mode, AutocompleteMode::Mention);
+    assert_eq!(trigger.query, "");
+    let directory = Some("/tmp/p1".to_owned());
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(
+            request,
+            Request::AutocompleteCatalog { directory: dir } if dir == &directory
+        )
+    }));
+    assert!(rt.find("autocomplete").is_some());
+
+    deliver(
+        &mut rt,
+        Request::AutocompleteCatalog { directory: directory.clone() },
+        Ok(autocomplete_catalog(
+            directory.clone(),
+            vec![CommandInfo {
+                name: "review".to_owned(),
+                description: Some("review changes".to_owned()),
+            }],
+            vec![
+                AgentInfo {
+                    id: "explore".to_owned(),
+                    name: "Explore".to_owned(),
+                    description: Some("Explore code".to_owned()),
+                    mode: Some("subagent".to_owned()),
+                    hidden: false,
+                },
+                AgentInfo {
+                    id: "build".to_owned(),
+                    name: "Build".to_owned(),
+                    description: None,
+                    mode: Some("primary".to_owned()),
+                    hidden: false,
+                },
+                AgentInfo {
+                    id: "secret".to_owned(),
+                    name: "Secret".to_owned(),
+                    description: None,
+                    mode: Some("subagent".to_owned()),
+                    hidden: true,
+                },
+            ],
+            vec![SkillInfo {
+                id: "report".to_owned(),
+                name: Some("Report".to_owned()),
+                description: Some("Make report".to_owned()),
+            }],
+            vec![
+                ReferenceInfo {
+                    name: "design".to_owned(),
+                    path: "/tmp/p1/design".to_owned(),
+                    description: Some("Design docs".to_owned()),
+                    hidden: false,
+                },
+                ReferenceInfo {
+                    name: "secret-ref".to_owned(),
+                    path: "/tmp/p1/secret".to_owned(),
+                    description: None,
+                    hidden: true,
+                },
+            ],
+        )),
+    );
+
+    // Skills and non-hidden subagents are offered; primary and hidden agents are not.
+    let labels: Vec<String> = autocomplete_candidates(&rt.state)
+        .into_iter()
+        .map(|candidate| candidate.display)
+        .collect();
+    assert_eq!(labels, ["@report", "@explore", "@design"]);
+    assert!(rt.find("autocomplete-item-0").is_some());
+    assert!(rt.find("autocomplete-item-1").is_some());
+    assert!(rt.find("autocomplete-item-2").is_some());
+    assert!(rt.find("autocomplete-item-3").is_none());
+
+    // Typing narrows agents/skills and asks the server for workspace files.
+    paste_text(&mut rt, "exp");
+    assert_eq!(rt.state.autocomplete.trigger.as_ref().unwrap().query, "exp");
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(
+            request,
+            Request::AutocompleteFiles { directory: dir, query }
+                if dir == &directory && query == "exp"
+        )
+    }));
+    let candidates = autocomplete_candidates(&rt.state);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].name, "explore");
+
+    deliver(
+        &mut rt,
+        Request::AutocompleteFiles {
+            directory: directory.clone(),
+            query: "exp".to_owned(),
+        },
+        Ok(Payload::AutocompleteFiles {
+            directory: directory.clone(),
+            query: "exp".to_owned(),
+            entries: vec![
+                FileSystemEntry {
+                    path: "src/explore.rs".to_owned(),
+                    kind: FileSystemKind::File,
+                },
+                FileSystemEntry {
+                    path: "src/exp/".to_owned(),
+                    kind: FileSystemKind::Directory,
+                },
+            ],
+        }),
+    );
+    let displays: Vec<String> = autocomplete_candidates(&rt.state)
+        .into_iter()
+        .map(|candidate| candidate.display)
+        .collect();
+    assert_eq!(displays, ["@explore", "src/explore.rs", "src/exp/"]);
+
+    // Down selects the first server file; Enter completes it and closes the popup.
+    key(&mut rt, Key::Down, Mods::default());
+    assert_eq!(rt.state.autocomplete.selected, 1);
+    key(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(rt.state.composer.text, "@src/explore.rs ");
+    assert!(rt.state.autocomplete.trigger.is_none());
+    assert_eq!(rt.state.composer_mentions.len(), 1);
+    assert_eq!(rt.state.composer_mentions[0].token, "@src/explore.rs");
+
+    // Ctrl+Enter sends the structured file mention alongside the prompt text.
+    rt.update(|s, _| s.pending.clear());
+    ctrl(&mut rt, Key::Enter);
+    assert!(rt.state.composer.text.is_empty());
+    let prompt = rt.state.pending.values().find_map(|request| match request {
+        Request::Prompt { session, input } if session == "s1" => Some(input.clone()),
+        _ => None,
+    }).expect("prompt request");
+    assert_eq!(prompt.text, "@src/explore.rs");
+    assert_eq!(prompt.files.len(), 1);
+    assert_eq!(prompt.files[0].uri, "file:///tmp/p1/src/explore.rs");
+    assert_eq!(prompt.files[0].name.as_deref(), Some("src/explore.rs"));
+    assert_eq!(
+        prompt.files[0].mention,
+        Some(PromptMention {
+            start: 0,
+            end: 15,
+            text: "@src/explore.rs".to_owned(),
+        })
+    );
+    assert!(prompt.agents.is_empty());
+    assert!(prompt.skills.is_empty());
+
+    // Selecting a skill records its attachment; the catalog remains cached for the directory.
+    rt.update(|s, _| s.pending.clear());
+    paste_text(&mut rt, "@report");
+    deliver(
+        &mut rt,
+        Request::AutocompleteFiles {
+            directory: directory.clone(),
+            query: "report".to_owned(),
+        },
+        Ok(Payload::AutocompleteFiles {
+            directory: directory.clone(),
+            query: "report".to_owned(),
+            entries: Vec::new(),
+        }),
+    );
+    let candidates = autocomplete_candidates(&rt.state);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].display, "@report");
+    key(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(rt.state.composer.text, "@report ");
+    rt.update(|s, _| s.pending.clear());
+    ctrl(&mut rt, Key::Enter);
+    let prompt = rt.state.pending.values().find_map(|request| match request {
+        Request::Prompt { session, input } if session == "s1" => Some(input.clone()),
+        _ => None,
+    }).expect("prompt request");
+    assert_eq!(prompt.text, "@report");
+    assert!(prompt.files.is_empty());
+    assert_eq!(prompt.skills.len(), 1);
+    assert_eq!(prompt.skills[0].id, "report");
+    assert_eq!(
+        prompt.skills[0].mention,
+        Some(PromptMention {
+            start: 0,
+            end: 7,
+            text: "@report".to_owned(),
+        })
+    );
+
+    // Bare @ lists cached skills and agents; Down picks a subagent mention.
+    rt.update(|s, _| s.pending.clear());
+    paste_text(&mut rt, "@");
+    assert_eq!(autocomplete_candidates(&rt.state)[1].display, "@explore");
+    key(&mut rt, Key::Down, Mods::default());
+    key(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(rt.state.composer.text, "@explore ");
+    rt.update(|s, _| s.pending.clear());
+    ctrl(&mut rt, Key::Enter);
+    let prompt = rt.state.pending.values().find_map(|request| match request {
+        Request::Prompt { session, input } if session == "s1" => Some(input.clone()),
+        _ => None,
+    }).expect("prompt request");
+    assert_eq!(prompt.text, "@explore");
+    assert_eq!(prompt.agents.len(), 1);
+    assert_eq!(prompt.agents[0].name, "explore");
+    assert_eq!(
+        prompt.agents[0].mention,
+        Some(PromptMention {
+            start: 0,
+            end: 8,
+            text: "@explore".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn headless_autocomplete_commands_navigation_and_execution() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1000.0, 1200.0));
+    seed_conversation(&mut rt);
+    alt(&mut rt, 'e');
+
+    paste_text(&mut rt, "/");
+    let trigger = rt.state.autocomplete.trigger.as_ref().expect("command popup opens");
+    assert_eq!(trigger.mode, AutocompleteMode::Command);
+    assert_eq!(trigger.query, "");
+    let directory = Some("/tmp/p1".to_owned());
+    deliver(
+        &mut rt,
+        Request::AutocompleteCatalog { directory: directory.clone() },
+        Ok(autocomplete_catalog(
+            directory.clone(),
+            vec![
+                CommandInfo {
+                    name: "review".to_owned(),
+                    description: Some("review changes".to_owned()),
+                },
+                CommandInfo {
+                    name: "init".to_owned(),
+                    description: Some("guided setup".to_owned()),
+                },
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )),
+    );
+    let displays: Vec<String> = autocomplete_candidates(&rt.state)
+        .into_iter()
+        .map(|candidate| candidate.display)
+        .collect();
+    assert_eq!(displays, ["/init", "/review"]);
+
+    // Up wraps to the end; Down wraps to the start; Ctrl+P/Ctrl+N mirror Up/Down.
+    key(&mut rt, Key::Up, Mods::default());
+    assert_eq!(rt.state.autocomplete.selected, 1);
+    key(&mut rt, Key::Down, Mods::default());
+    assert_eq!(rt.state.autocomplete.selected, 0);
+    ctrl(&mut rt, Key::Command('p'));
+    assert_eq!(rt.state.autocomplete.selected, 1);
+    ctrl(&mut rt, Key::Command('n'));
+    assert_eq!(rt.state.autocomplete.selected, 0);
+
+    // Query filters commands by name and Enter completes the selected command.
+    paste_text(&mut rt, "rev");
+    let candidates = autocomplete_candidates(&rt.state);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].display, "/review");
+    key(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(rt.state.composer.text, "/review ");
+    assert!(rt.state.autocomplete.trigger.is_none());
+
+    // Arguments stay in the prompt body and Ctrl+Enter runs the server command.
+    paste_text(&mut rt, "commit");
+    rt.update(|s, _| s.pending.clear());
+    ctrl(&mut rt, Key::Enter);
+    assert!(rt.state.composer.text.is_empty());
+    let command = rt.state.pending.values().find_map(|request| match request {
+        Request::Command { session, input } if session == "s1" => Some(input.clone()),
+        _ => None,
+    }).expect("command request");
+    assert_eq!(command.name, "review");
+    assert_eq!(command.text, "commit");
+    assert!(command.files.is_empty());
+
+    // Escape dismisses the popup without editing text; the next keystroke reopens it.
+    rt.update(|s, _| s.pending.clear());
+    paste_text(&mut rt, "/");
+    assert!(rt.state.autocomplete.trigger.is_some());
+    key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.autocomplete.trigger.is_none());
+    assert_eq!(rt.state.composer.text, "/");
+    paste_text(&mut rt, "i");
+    let trigger = rt.state.autocomplete.trigger.clone().expect("reopened after typing");
+    assert_eq!(trigger.query, "i");
+    let candidates = autocomplete_candidates(&rt.state);
+    assert_eq!(candidates[0].display, "/init");
+    key(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(rt.state.composer.text, "/init ");
 }

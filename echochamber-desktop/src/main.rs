@@ -8,7 +8,10 @@ use std::thread;
 
 use echo_sdk::client::EchochamberClient;
 use opencode_sdk::{
-    ContentKind, MessageContent, MessageKind, OpencodeClient, Project, Session, SessionMessage,
+    AgentInfo, CommandInfo, ContentKind, FileSystemEntry, FileSystemKind, MessageContent,
+    MessageKind, OpencodeClient, Project, PromptAgentAttachment, PromptFileAttachment,
+    PromptMention, PromptSkillAttachment, ReferenceInfo, Session, SessionCommandInput,
+    SessionMessage, SessionPromptInput, SkillInfo,
 };
 use rune::tok::{self, Theme};
 use rune::{
@@ -188,7 +191,120 @@ enum Request {
     },
     Session(String),
     Messages(String),
-    Prompt { session: String, text: String },
+    Prompt {
+        session: String,
+        input: SessionPromptInput,
+    },
+    Command {
+        session: String,
+        input: SessionCommandInput,
+    },
+    AutocompleteCatalog {
+        directory: Option<String>,
+    },
+    AutocompleteFiles {
+        directory: Option<String>,
+        query: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutocompleteMode {
+    Mention,
+    Command,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AutocompleteTrigger {
+    mode: AutocompleteMode,
+    start: usize,
+    end: usize,
+    query: String,
+}
+
+#[derive(Default)]
+struct AutocompleteState {
+    trigger: Option<AutocompleteTrigger>,
+    dismissed: Option<(String, usize)>,
+    selected: usize,
+    last_text: String,
+    last_focus: usize,
+    last_directory: Option<String>,
+    catalog_key: Option<String>,
+    catalog_attempted_key: Option<String>,
+    commands: Vec<CommandInfo>,
+    agents: Vec<AgentInfo>,
+    skills: Vec<SkillInfo>,
+    references: Vec<ReferenceInfo>,
+    files_key: Option<(String, String)>,
+    files_attempted_key: Option<(String, String)>,
+    files_pending: bool,
+    files_failed: bool,
+    files: Vec<FileSystemEntry>,
+}
+
+impl AutocompleteState {
+    fn close_popup(&mut self) {
+        self.trigger = None;
+        self.selected = 0;
+        self.files_key = None;
+        self.files_attempted_key = None;
+        self.files_pending = false;
+        self.files_failed = false;
+        self.files.clear();
+        self.catalog_attempted_key = None;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ComposerMentionKind {
+    File { uri: String, name: String },
+    Agent { name: String },
+    Skill { id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MentionKey {
+    File(String),
+    Agent(String),
+    Skill(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ComposerMention {
+    kind: ComposerMentionKind,
+    token: String,
+    start: usize,
+    end: usize,
+}
+
+impl ComposerMention {
+    fn key(&self) -> MentionKey {
+        match &self.kind {
+            ComposerMentionKind::File { uri, .. } => MentionKey::File(uri.clone()),
+            ComposerMentionKind::Agent { name } => MentionKey::Agent(name.clone()),
+            ComposerMentionKind::Skill { id } => MentionKey::Skill(id.clone()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AutocompleteCandidateKind {
+    Command,
+    Skill,
+    Agent,
+    Reference,
+    File { directory: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AutocompleteCandidate {
+    kind: AutocompleteCandidateKind,
+    display: String,
+    detail: String,
+    token: String,
+    name: String,
+    uri: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1127,6 +1243,18 @@ enum Payload {
         messages: Vec<SessionMessage>,
     },
     Prompted,
+    AutocompleteCatalog {
+        directory: Option<String>,
+        commands: Vec<CommandInfo>,
+        agents: Vec<AgentInfo>,
+        skills: Vec<SkillInfo>,
+        references: Vec<ReferenceInfo>,
+    },
+    AutocompleteFiles {
+        directory: Option<String>,
+        query: String,
+        entries: Vec<FileSystemEntry>,
+    },
 }
 
 struct Res {
@@ -1189,6 +1317,8 @@ struct State {
     shortcut_edits: [TextEdit; ShortcutAction::COUNT],
     shortcut_errors: [Option<String>; ShortcutAction::COUNT],
     composer: TextEdit,
+    autocomplete: AutocompleteState,
+    composer_mentions: Vec<ComposerMention>,
     error: Option<String>,
     settings: AppSettings,
     styles: Styles,
@@ -1254,6 +1384,8 @@ impl State {
             shortcut_edits,
             shortcut_errors: std::array::from_fn(|_| None),
             composer: TextEdit::default(),
+            autocomplete: AutocompleteState::default(),
+            composer_mentions: Vec::new(),
             error: None,
             settings,
             styles,
@@ -1417,6 +1549,635 @@ impl State {
     }
 }
 
+
+fn composer_directory(s: &State) -> Option<String> {
+    s.session
+        .as_ref()
+        .map(|session| session.location.directory.clone())
+}
+
+fn directory_key(directory: &Option<String>) -> String {
+    directory.clone().unwrap_or_default()
+}
+
+fn detect_autocomplete_trigger(text: &str, cursor: usize) -> Option<AutocompleteTrigger> {
+    let cursor = cursor.min(text.len());
+    if !text.is_char_boundary(cursor) {
+        return None;
+    }
+    let prefix = &text[..cursor];
+    if let Some(rest) = prefix.strip_prefix('/')
+        && !rest.chars().any(char::is_whitespace)
+        && !rest.contains('/')
+    {
+        return Some(AutocompleteTrigger {
+            mode: AutocompleteMode::Command,
+            start: 0,
+            end: cursor,
+            query: rest.to_owned(),
+        });
+    }
+    let at = prefix.rfind('@')?;
+    let before = prefix[..at].chars().next_back();
+    if before.is_some_and(|ch| !ch.is_whitespace()) {
+        return None;
+    }
+    let query = &prefix[at + 1..];
+    if query.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(AutocompleteTrigger {
+        mode: AutocompleteMode::Mention,
+        start: at,
+        end: cursor,
+        query: query.to_owned(),
+    })
+}
+
+fn sync_autocomplete(s: &mut State) -> bool {
+    let text = s.composer.text.clone();
+    let cursor = s.composer.focus.min(text.len());
+    if !text.is_char_boundary(cursor) {
+        return false;
+    }
+    let (range_start, range_end) = s.composer.range();
+    let selection = range_start != range_end;
+    let text_changed = s.autocomplete.last_text != text;
+    let directory = composer_directory(s);
+    let key = directory_key(&directory);
+    let directory_changed = s.autocomplete.last_directory.as_deref() != Some(key.as_str());
+    if !text_changed && s.autocomplete.last_focus == cursor && !directory_changed {
+        return false;
+    }
+    let changed = true;
+    if text_changed {
+        let old_text = std::mem::replace(&mut s.autocomplete.last_text, text.clone());
+        reconcile_mentions(&mut s.composer_mentions, &old_text, &text);
+    }
+    s.autocomplete.last_focus = cursor;
+    s.autocomplete.last_directory = Some(key.clone());
+    let snapshot = (text.clone(), cursor);
+    if s.autocomplete.dismissed.as_ref() != Some(&snapshot) {
+        s.autocomplete.dismissed = None;
+    }
+    let mut trigger = if selection || s.autocomplete.dismissed.is_some() {
+        None
+    } else {
+        detect_autocomplete_trigger(&text, cursor)
+    };
+
+    let Some(trigger_value) = trigger.take() else {
+        if s.autocomplete.trigger.is_some()
+            || s.autocomplete.files_key.is_some()
+            || !s.autocomplete.files.is_empty()
+            || s.autocomplete.files_pending
+            || s.autocomplete.files_failed
+        {
+            s.autocomplete.close_popup();
+        }
+        return changed;
+    };
+
+    if s.autocomplete.trigger.as_ref() != Some(&trigger_value) {
+        s.autocomplete.trigger = Some(trigger_value.clone());
+        s.autocomplete.selected = 0;
+    }
+
+    if s.autocomplete.catalog_key.as_deref() != Some(key.as_str()) {
+        let had_catalog = s.autocomplete.catalog_key.is_some()
+            || !s.autocomplete.commands.is_empty()
+            || !s.autocomplete.agents.is_empty()
+            || !s.autocomplete.skills.is_empty()
+            || !s.autocomplete.references.is_empty();
+        if had_catalog {
+            s.autocomplete.catalog_key = None;
+            s.autocomplete.commands.clear();
+            s.autocomplete.agents.clear();
+            s.autocomplete.skills.clear();
+            s.autocomplete.references.clear();
+        }
+        if s.autocomplete.catalog_attempted_key.as_deref() != Some(key.as_str()) {
+            s.autocomplete.catalog_attempted_key = Some(key.clone());
+            s.request(Request::AutocompleteCatalog {
+                directory: directory.clone(),
+            });
+        }
+    }
+
+    if trigger_value.mode == AutocompleteMode::Mention && !trigger_value.query.is_empty() {
+        let files_key = (key, trigger_value.query.clone());
+        if s.autocomplete.files_key.as_ref() != Some(&files_key) {
+            s.autocomplete.files_key = Some(files_key.clone());
+            s.autocomplete.files.clear();
+            s.autocomplete.files_pending = true;
+            s.autocomplete.files_failed = false;
+        }
+        if s.autocomplete.files_attempted_key.as_ref() != Some(&files_key) {
+            s.autocomplete.files_attempted_key = Some(files_key);
+            s.request(Request::AutocompleteFiles {
+                directory,
+                query: trigger_value.query,
+            });
+        }
+    } else if s.autocomplete.files_key.is_some()
+        || !s.autocomplete.files.is_empty()
+        || s.autocomplete.files_pending
+        || s.autocomplete.files_failed
+    {
+        s.autocomplete.files_key = None;
+        s.autocomplete.files_attempted_key = None;
+        s.autocomplete.files_pending = false;
+        s.autocomplete.files_failed = false;
+        s.autocomplete.files.clear();
+    }
+    changed
+}
+
+fn common_prefix_len(left: &str, right: &str) -> usize {
+    let mut index = 0;
+    let limit = left.len().min(right.len());
+    while index < limit && left.as_bytes()[index] == right.as_bytes()[index] {
+        index += 1;
+    }
+    while index > 0 && (!left.is_char_boundary(index) || !right.is_char_boundary(index)) {
+        index -= 1;
+    }
+    index
+}
+
+fn reconcile_mentions(mentions: &mut Vec<ComposerMention>, old: &str, new: &str) {
+    if old == new {
+        return;
+    }
+    let prefix = common_prefix_len(old, new);
+    let mut suffix = 0;
+    while suffix < old.len() - prefix
+        && suffix < new.len() - prefix
+        && old.as_bytes()[old.len() - 1 - suffix] == new.as_bytes()[new.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    while suffix > 0
+        && (!old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix))
+    {
+        suffix -= 1;
+    }
+    let old_edit_end = old.len() - suffix;
+    let delta = new.len() as isize - old.len() as isize;
+    mentions.retain_mut(|mention| {
+        if mention.start >= old_edit_end {
+            mention.start = (mention.start as isize + delta) as usize;
+            mention.end = (mention.end as isize + delta) as usize;
+            true
+        } else if mention.end <= prefix {
+            true
+        } else {
+            false
+        }
+    });
+    mentions.retain(|mention| {
+        mention.start <= mention.end
+            && new.get(mention.start..mention.end) == Some(mention.token.as_str())
+    });
+}
+
+fn fuzzy_score(query: &str, target: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let needle: Vec<char> = query.to_lowercase().chars().collect();
+    let haystack: Vec<char> = target.to_lowercase().chars().collect();
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() <= haystack.len() {
+        'substring: for start in 0..=haystack.len() - needle.len() {
+            for (offset, ch) in needle.iter().enumerate() {
+                if haystack[start + offset] != *ch {
+                    continue 'substring;
+                }
+            }
+            let mut score = 2000 - (start as i32).min(400) * 5 + needle.len() as i32 * 20;
+            if start == 0 {
+                score += 600;
+            }
+            if needle.len() == haystack.len() {
+                score += 400;
+            }
+            return Some(score);
+        }
+    }
+    let mut ti = 0;
+    let mut last = None;
+    let mut score = 0;
+    for needle_char in &needle {
+        let mut found = None;
+        while ti < haystack.len() {
+            if haystack[ti] == *needle_char {
+                found = Some(ti);
+                ti += 1;
+                break;
+            }
+            ti += 1;
+        }
+        let index = found?;
+        if index == 0 {
+            score += 30;
+        }
+        if last.is_some_and(|previous| index == previous + 1) {
+            score += 25;
+        }
+        score += 10;
+        last = Some(index);
+    }
+    Some(score)
+}
+
+fn absolute_entry_path(directory: Option<&str>, path: &str) -> String {
+    let path = path.strip_prefix("./").unwrap_or(path);
+    if path.starts_with('/') {
+        return path.to_owned();
+    }
+    match directory.filter(|directory| !directory.is_empty()) {
+        Some(directory) => {
+            let directory = directory.trim_end_matches('/');
+            format!("{directory}/{}", path.trim_start_matches('/'))
+        }
+        None => path.to_owned(),
+    }
+}
+
+fn file_url(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let mut url = String::from("file://");
+    if !normalized.starts_with('/') {
+        url.push('/');
+    }
+    for byte in normalized.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            url.push(byte as char);
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    url
+}
+
+fn autocomplete_candidates(s: &State) -> Vec<AutocompleteCandidate> {
+    let Some(trigger) = s.autocomplete.trigger.as_ref() else {
+        return Vec::new();
+    };
+    let directory = composer_directory(s);
+    let key = directory_key(&directory);
+    let catalog_ready = s.autocomplete.catalog_key.as_deref() == Some(key.as_str());
+    let query = trigger.query.as_str();
+    match trigger.mode {
+        AutocompleteMode::Command => {
+            if !catalog_ready {
+                return Vec::new();
+            }
+            let mut scored: Vec<(i32, CommandInfo)> = s
+                .autocomplete
+                .commands
+                .iter()
+                .filter_map(|command| {
+                    if query.is_empty() {
+                        return Some((0, command.clone()));
+                    }
+                    let name_score = fuzzy_score(query, &command.name).map(|score| score * 4);
+                    let detail_score = command
+                        .description
+                        .as_deref()
+                        .and_then(|description| fuzzy_score(query, description));
+                    let score = name_score.into_iter().chain(detail_score).max()?;
+                    Some((score, command.clone()))
+                })
+                .collect();
+            if query.is_empty() {
+                scored.sort_by(|a, b| {
+                    a.1.name
+                        .to_lowercase()
+                        .cmp(&b.1.name.to_lowercase())
+                        .then_with(|| a.1.name.cmp(&b.1.name))
+                });
+            } else {
+                scored.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| {
+                            a.1.name
+                                .to_lowercase()
+                                .cmp(&b.1.name.to_lowercase())
+                        })
+                        .then_with(|| a.1.name.cmp(&b.1.name))
+                });
+            }
+            scored.truncate(10);
+            scored
+                .into_iter()
+                .map(|(_, command)| AutocompleteCandidate {
+                    kind: AutocompleteCandidateKind::Command,
+                    display: format!("/{}", command.name),
+                    detail: command.description.unwrap_or_default(),
+                    token: format!("/{}", command.name),
+                    name: command.name,
+                    uri: None,
+                })
+                .collect()
+        }
+        AutocompleteMode::Mention => {
+            let mut skill_rows: Vec<(i32, AutocompleteCandidate)> = Vec::new();
+            let mut agent_rows: Vec<(i32, AutocompleteCandidate)> = Vec::new();
+            let mut reference_rows: Vec<(i32, AutocompleteCandidate)> = Vec::new();
+            if catalog_ready {
+                for skill in &s.autocomplete.skills {
+                    let Some(score) = fuzzy_score(query, &skill.id) else {
+                        continue;
+                    };
+                    skill_rows.push((
+                        score,
+                        AutocompleteCandidate {
+                            kind: AutocompleteCandidateKind::Skill,
+                            display: format!("@{}", skill.id),
+                            detail: skill.description.clone().unwrap_or_default(),
+                            token: format!("@{}", skill.id),
+                            name: skill.id.clone(),
+                            uri: None,
+                        },
+                    ));
+                }
+                for agent in &s.autocomplete.agents {
+                    if agent.hidden || agent.mode.as_deref() == Some("primary") {
+                        continue;
+                    }
+                    let Some(score) = fuzzy_score(query, &agent.id) else {
+                        continue;
+                    };
+                    agent_rows.push((
+                        score,
+                        AutocompleteCandidate {
+                            kind: AutocompleteCandidateKind::Agent,
+                            display: format!("@{}", agent.id),
+                            detail: agent.description.clone().unwrap_or_default(),
+                            token: format!("@{}", agent.id),
+                            name: agent.id.clone(),
+                            uri: None,
+                        },
+                    ));
+                }
+                for reference in &s.autocomplete.references {
+                    if reference.hidden {
+                        continue;
+                    }
+                    let Some(score) = fuzzy_score(query, &reference.name) else {
+                        continue;
+                    };
+                    reference_rows.push((
+                        score,
+                        AutocompleteCandidate {
+                            kind: AutocompleteCandidateKind::Reference,
+                            display: format!("@{}", reference.name),
+                            detail: reference.description.clone().unwrap_or_default(),
+                            token: format!("@{}", reference.name),
+                            name: reference.name.clone(),
+                            uri: Some(file_url(&reference.path)),
+                        },
+                    ));
+                }
+            }
+            if !query.is_empty() {
+                let by_score = |a: &(i32, AutocompleteCandidate), b: &(i32, AutocompleteCandidate)| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| a.1.display.to_lowercase().cmp(&b.1.display.to_lowercase()))
+                };
+                skill_rows.sort_by(by_score);
+                agent_rows.sort_by(by_score);
+                reference_rows.sort_by(by_score);
+            }
+            let mut candidates: Vec<AutocompleteCandidate> = skill_rows
+                .into_iter()
+                .chain(agent_rows)
+                .chain(reference_rows)
+                .map(|(_, candidate)| candidate)
+                .collect();
+            if !query.is_empty() {
+                let files_key = (key, query.to_owned());
+                if s.autocomplete.files_key.as_ref() == Some(&files_key) {
+                    for entry in &s.autocomplete.files {
+                        let absolute = absolute_entry_path(directory.as_deref(), &entry.path);
+                        let is_directory = entry.kind == FileSystemKind::Directory;
+                        candidates.push(AutocompleteCandidate {
+                            kind: AutocompleteCandidateKind::File {
+                                directory: is_directory,
+                            },
+                            display: entry.path.clone(),
+                            detail: if is_directory {
+                                "directory".to_owned()
+                            } else {
+                                String::new()
+                            },
+                            token: format!("@{}", entry.path),
+                            name: entry.path.clone(),
+                            uri: Some(file_url(&absolute)),
+                        });
+                    }
+                }
+                candidates.truncate(10);
+            } else {
+                candidates.truncate(20);
+            }
+            candidates
+        }
+    }
+}
+
+fn select_autocomplete_index(s: &mut State, index: usize) {
+    let candidates = autocomplete_candidates(s);
+    let Some(candidate) = candidates.get(index).cloned() else {
+        return;
+    };
+    let Some(trigger) = s.autocomplete.trigger.clone() else {
+        return;
+    };
+    let text = s.composer.text.clone();
+    let start = trigger.start.min(text.len());
+    let end = trigger.end.min(text.len()).max(start);
+    if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        return;
+    }
+    let trailing_space = !matches!(text[end..].chars().next(), Some(' '));
+    let inserted = if trailing_space {
+        format!("{} ", candidate.token)
+    } else {
+        candidate.token.clone()
+    };
+    let mut new_text = String::with_capacity(text.len() - (end - start) + inserted.len());
+    new_text.push_str(&text[..start]);
+    new_text.push_str(&inserted);
+    new_text.push_str(&text[end..]);
+    let caret = start + inserted.len();
+    let mut mentions = std::mem::take(&mut s.composer_mentions);
+    reconcile_mentions(&mut mentions, &text, &new_text);
+    let mention_kind = match &candidate.kind {
+        AutocompleteCandidateKind::Command => None,
+        AutocompleteCandidateKind::File { .. } => Some(ComposerMentionKind::File {
+            uri: candidate.uri.clone().unwrap_or_default(),
+            name: candidate.name.clone(),
+        }),
+        AutocompleteCandidateKind::Agent => Some(ComposerMentionKind::Agent {
+            name: candidate.name.clone(),
+        }),
+        AutocompleteCandidateKind::Skill => Some(ComposerMentionKind::Skill {
+            id: candidate.name.clone(),
+        }),
+        AutocompleteCandidateKind::Reference => Some(ComposerMentionKind::File {
+            uri: candidate.uri.clone().unwrap_or_default(),
+            name: candidate.name.clone(),
+        }),
+    };
+    if let Some(kind) = mention_kind {
+        let mention = ComposerMention {
+            kind,
+            token: candidate.token.clone(),
+            start,
+            end: start + candidate.token.len(),
+        };
+        let key = mention.key();
+        if let Some(existing) = mentions.iter_mut().find(|item| item.key() == key) {
+            *existing = mention;
+        } else {
+            mentions.push(mention);
+        }
+    }
+    s.composer_mentions = mentions;
+    s.composer.text = new_text;
+    s.composer.set_caret(caret);
+    s.autocomplete.last_text = s.composer.text.clone();
+    s.autocomplete.last_focus = caret;
+    s.autocomplete.close_popup();
+    s.autocomplete.dismissed = Some((s.composer.text.clone(), caret));
+}
+
+fn is_ctrl_letter(event: &KeyEvent, target: char) -> bool {
+    (event.mods.ctrl || event.mods.cmd)
+        && !event.mods.alt
+        && matches!(&event.key, Key::Command(ch) if ch.eq_ignore_ascii_case(&target))
+}
+
+fn handle_autocomplete_key(s: &mut State, event: &KeyEvent) -> bool {
+    if s.autocomplete.trigger.is_none() {
+        return false;
+    }
+    let count = autocomplete_candidates(s).len();
+    let plain = event.mods.is_empty();
+    let previous = (plain && event.key == Key::Up) || is_ctrl_letter(event, 'p');
+    let next = (plain && event.key == Key::Down) || is_ctrl_letter(event, 'n');
+    if previous || next {
+        if count > 0 {
+            let current = s.autocomplete.selected.min(count - 1);
+            s.autocomplete.selected = if previous {
+                if current == 0 { count - 1 } else { current - 1 }
+            } else if current + 1 >= count {
+                0
+            } else {
+                current + 1
+            };
+        }
+        return true;
+    }
+    if event.key == Key::Escape && plain {
+        let text = s.composer.text.clone();
+        let cursor = s.composer.focus.min(text.len());
+        s.autocomplete.dismissed = Some((text, cursor));
+        s.autocomplete.close_popup();
+        return true;
+    }
+    if plain && (event.key == Key::Enter || event.key == Key::Tab) {
+        if count == 0 {
+            s.autocomplete.close_popup();
+            return false;
+        }
+        let index = s.autocomplete.selected.min(count - 1);
+        select_autocomplete_index(s, index);
+        return true;
+    }
+    false
+}
+
+fn close_autocomplete(s: &mut State) {
+    s.autocomplete.close_popup();
+}
+
+#[derive(Default)]
+struct PromptAttachments {
+    files: Vec<PromptFileAttachment>,
+    agents: Vec<PromptAgentAttachment>,
+    skills: Vec<PromptSkillAttachment>,
+}
+
+fn composer_attachments(
+    mentions: &[ComposerMention],
+    raw: &str,
+    trim_start: usize,
+    trim_end: usize,
+) -> PromptAttachments {
+    let mut attachments = PromptAttachments::default();
+    for mention in mentions {
+        if mention.start < trim_start || mention.end > trim_end {
+            continue;
+        }
+        if raw.get(mention.start..mention.end) != Some(mention.token.as_str()) {
+            continue;
+        }
+        let metadata = PromptMention {
+            start: mention.start - trim_start,
+            end: mention.end - trim_start,
+            text: mention.token.clone(),
+        };
+        match &mention.kind {
+            ComposerMentionKind::File { uri, name } => {
+                attachments.files.push(PromptFileAttachment {
+                    uri: uri.clone(),
+                    name: Some(name.clone()),
+                    mention: Some(metadata),
+                });
+            }
+            ComposerMentionKind::Agent { name } => {
+                attachments.agents.push(PromptAgentAttachment {
+                    name: name.clone(),
+                    mention: Some(metadata),
+                });
+            }
+            ComposerMentionKind::Skill { id } => {
+                attachments.skills.push(PromptSkillAttachment {
+                    id: id.clone(),
+                    mention: Some(metadata),
+                });
+            }
+        }
+    }
+    attachments
+}
+
+fn parse_slash_head(text: &str) -> Option<(String, String)> {
+    let rest = text.strip_prefix('/')?;
+    if rest.is_empty() {
+        return None;
+    }
+    match rest.find(char::is_whitespace) {
+        Some(index) => {
+            let name = &rest[..index];
+            if name.is_empty() {
+                return None;
+            }
+            Some((
+                name.to_owned(),
+                rest[index..].trim_start().to_owned(),
+            ))
+        }
+        None => Some((rest.to_owned(), String::new())),
+    }
+}
+
 fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, String> {
     match request {
         Request::Running => client
@@ -1517,9 +2278,43 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
                 messages,
             })
             .map_err(|error| error.to_string()),
-        Request::Prompt { session, text } => client
-            .send_prompt(session, text)
+        Request::Prompt { session, input } => client
+            .send_prompt(session, input)
             .map(|()| Payload::Prompted)
+            .map_err(|error| error.to_string()),
+        Request::Command { session, input } => client
+            .run_command(session, input)
+            .map(|()| Payload::Prompted)
+            .map_err(|error| error.to_string()),
+        Request::AutocompleteCatalog { directory } => {
+            let location = directory.as_deref();
+            let commands = client
+                .list_commands(location)
+                .map_err(|error| error.to_string())?;
+            let agents = client
+                .list_agents(location)
+                .map_err(|error| error.to_string())?;
+            let skills = client
+                .list_skills(location)
+                .map_err(|error| error.to_string())?;
+            let references = client
+                .list_references(location)
+                .map_err(|error| error.to_string())?;
+            Ok(Payload::AutocompleteCatalog {
+                directory: directory.clone(),
+                commands,
+                agents,
+                skills,
+                references,
+            })
+        }
+        Request::AutocompleteFiles { directory, query } => client
+            .find_files(directory.as_deref(), query)
+            .map(|entries| Payload::AutocompleteFiles {
+                directory: directory.clone(),
+                query: query.clone(),
+                entries,
+            })
             .map_err(|error| error.to_string()),
     }
 }
@@ -1645,19 +2440,74 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
             }
             Ok(Payload::Prompted) => {
-                if let Request::Prompt { session, .. } = &cmd.request {
+                if let Request::Prompt { session, .. } | Request::Command { session, .. } =
+                    &cmd.request
+                {
                     s.enqueue(Request::Messages(session.clone()));
                 }
                 for project_id in s.expanded_projects.iter().cloned().collect::<Vec<_>>() {
                     s.request_project_sessions(&project_id);
                 }
             }
-            Err(error) => {
-                if s.error.as_deref() != Some(error.as_str()) {
-                    s.error = Some(error);
-                    changed = true;
+            Ok(Payload::AutocompleteCatalog {
+                directory,
+                commands,
+                agents,
+                skills,
+                references,
+            }) => {
+                if directory == composer_directory(s) {
+                    let key = directory_key(&directory);
+                    let catalog = &mut s.autocomplete;
+                    if catalog.catalog_key.as_deref() != Some(key.as_str())
+                        || catalog.commands != commands
+                        || catalog.agents != agents
+                        || catalog.skills != skills
+                        || catalog.references != references
+                    {
+                        catalog.catalog_key = Some(key);
+                        catalog.commands = commands;
+                        catalog.agents = agents;
+                        catalog.skills = skills;
+                        catalog.references = references;
+                        changed = true;
+                    }
                 }
             }
+            Ok(Payload::AutocompleteFiles {
+                directory,
+                query,
+                entries,
+            }) => {
+                let key = (directory_key(&directory), query);
+                if s.autocomplete.files_key.as_ref() == Some(&key) {
+                    let changed_files = s.autocomplete.files != entries
+                        || s.autocomplete.files_pending
+                        || s.autocomplete.files_failed;
+                    s.autocomplete.files = entries;
+                    s.autocomplete.files_pending = false;
+                    s.autocomplete.files_failed = false;
+                    if changed_files {
+                        changed = true;
+                    }
+                }
+            }
+            Err(error) => match &cmd.request {
+                Request::AutocompleteFiles { directory, query } => {
+                    let key = (directory_key(directory), query.clone());
+                    if s.autocomplete.files_key.as_ref() == Some(&key) {
+                        s.autocomplete.files_pending = false;
+                        s.autocomplete.files_failed = true;
+                        changed = true;
+                    }
+                }
+                _ => {
+                    if s.error.as_deref() != Some(error.as_str()) {
+                        s.error = Some(error);
+                        changed = true;
+                    }
+                }
+            },
         }
         if ok && s.error.is_some() {
             s.error = None;
@@ -1680,6 +2530,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
     tx.wake_at(s.last_refresh + REFRESH_SECS);
+
+    if sync_autocomplete(s) {
+        changed = true;
+    }
 
     changed
 }
@@ -1809,6 +2663,8 @@ fn reload_themes(s: &mut State, tx: &mut Tx) {
 
 fn open_session(s: &mut State, session_id: String) {
     s.show_settings = false;
+    s.autocomplete.close_popup();
+    s.autocomplete.dismissed = None;
     s.open_session = Some(session_id.clone());
     s.session = None;
     s.messages.clear();
@@ -1833,15 +2689,54 @@ fn send_prompt(s: &mut State) {
     let Some(session_id) = s.open_session.clone() else {
         return;
     };
-    let text = s.composer.text.trim().to_owned();
-    if text.is_empty() {
+    let raw = s.composer.text.clone();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return;
     }
-    s.composer.clear();
-    s.enqueue(Request::Prompt {
-        session: session_id,
-        text,
+    let trim_start = raw.len() - raw.trim_start().len();
+    let trim_end = trim_start + trimmed.len();
+    let attachments = composer_attachments(&s.composer_mentions, &raw, trim_start, trim_end);
+    let command = parse_slash_head(trimmed).filter(|(name, _)| {
+        let directory = composer_directory(s);
+        let key = directory_key(&directory);
+        s.autocomplete.catalog_key.as_deref() == Some(key.as_str())
+            && s.autocomplete
+                .commands
+                .iter()
+                .any(|command| command.name == *name)
     });
+    let text = trimmed.to_owned();
+    s.composer.clear();
+    s.composer_mentions.clear();
+    s.autocomplete.last_text = s.composer.text.clone();
+    s.autocomplete.last_focus = s.composer.focus;
+    s.autocomplete.close_popup();
+    s.autocomplete.dismissed = None;
+    if let Some((name, arguments)) = command {
+        let input = SessionCommandInput {
+            name,
+            text: arguments,
+            files: attachments.files,
+            agents: attachments.agents,
+            skills: attachments.skills,
+        };
+        s.enqueue(Request::Command {
+            session: session_id,
+            input,
+        });
+    } else {
+        let input = SessionPromptInput {
+            text,
+            files: attachments.files,
+            agents: attachments.agents,
+            skills: attachments.skills,
+        };
+        s.enqueue(Request::Prompt {
+            session: session_id,
+            input,
+        });
+    }
 }
 
 fn heading(label: &str, l: Look) -> El {
@@ -4283,12 +5178,18 @@ fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus("messages-scroll", false);
         return true;
     }
+    if s.autocomplete.trigger.is_some() && handle_autocomplete_key(s, event) {
+        return true;
+    }
     for action in ShortcutAction::ALL {
         let matched = s.compiled_shortcuts[action.index()]
             .as_ref()
             .is_some_and(|binding| binding.matches_tx(event, tx));
         if !matched {
             continue;
+        }
+        if action != ShortcutAction::SendMessage {
+            close_autocomplete(s);
         }
         match action {
             ShortcutAction::SendMessage => send_prompt(s),
@@ -4385,6 +5286,105 @@ fn messages_view(s: &State, l: Look, width: f32) -> El {
     scroll.child(rows)
 }
 
+fn autocomplete_panel(s: &State, l: Look) -> Option<El> {
+    let trigger = s.autocomplete.trigger.as_ref()?;
+    let t = l.theme.t;
+    let candidates = autocomplete_candidates(s);
+    let mut panel = col()
+        .key("autocomplete")
+        .w_full()
+        .min_w(0.0)
+        .padding(8.0)
+        .gap(2.0)
+        .fill(t.card);
+    if candidates.is_empty() {
+        let directory = composer_directory(s);
+        let key = directory_key(&directory);
+        let catalog_ready = s.autocomplete.catalog_key.as_deref() == Some(key.as_str());
+        let message = match trigger.mode {
+            AutocompleteMode::Command => {
+                if catalog_ready {
+                    "No matching commands"
+                } else {
+                    "Searching…"
+                }
+            }
+            AutocompleteMode::Mention => {
+                if !catalog_ready
+                    || (!trigger.query.is_empty() && s.autocomplete.files_pending)
+                {
+                    "Searching…"
+                } else if s.autocomplete.files_failed {
+                    "Could not search files. Keep typing to try again."
+                } else {
+                    "No matching files, agents, references, or skills"
+                }
+            }
+        };
+        return Some(panel.child(
+            el()
+                .key("autocomplete-empty")
+                .min_h(28.0)
+                .px(8.0)
+                .center_y()
+                .child(
+                    text(message.to_owned())
+                        .font(l.styles.ui_label)
+                        .color(t.text_secondary),
+                ),
+        ));
+    }
+    let selected = s.autocomplete.selected.min(candidates.len() - 1);
+    for (index, candidate) in candidates.iter().enumerate() {
+        let kind = match candidate.kind {
+            AutocompleteCandidateKind::Command => "command",
+            AutocompleteCandidateKind::Skill => "skill",
+            AutocompleteCandidateKind::Agent => "agent",
+            AutocompleteCandidateKind::Reference => "reference",
+            AutocompleteCandidateKind::File { directory: true } => "folder",
+            AutocompleteCandidateKind::File { directory: false } => "file",
+        };
+        let mut item_row = row()
+            .key(format!("autocomplete-item-{index}"))
+            .min_h(28.0)
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(4.0)
+            .fill(if index == selected {
+                t.hover
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(
+                text(candidate.display.clone())
+                    .font(l.styles.composer)
+                    .color(t.text)
+                    .max_lines(1),
+            )
+            .child(
+                text(kind)
+                    .font(l.styles.ui_label)
+                    .color(l.theme.accent),
+            );
+        if candidate.detail.is_empty() {
+            item_row = item_row.child(el().grow(1.0));
+        } else {
+            item_row = item_row.child(
+                text(candidate.detail.clone())
+                    .font(l.styles.ui_label)
+                    .color(t.text_secondary)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .max_lines(1),
+            );
+        }
+        item_row = item_row.on_press(move |s: &mut State| select_autocomplete_index(s, index));
+        panel = panel.child(item_row);
+    }
+    Some(panel)
+}
+
 fn composer(s: &State, l: Look) -> El {
     let t = l.theme.t;
     let spans = Highlighter::builtin().shared_spans(
@@ -4418,7 +5418,7 @@ fn composer(s: &State, l: Look) -> El {
         .fill(l.theme.accent)
         .child(text("Send").font(l.styles.ui_label).color(t.bg))
         .on_press(|s: &mut State| send_prompt(s));
-    row()
+    let composer_row = row()
         .key("composer")
         .w_full()
         .gap(8.0)
@@ -4426,7 +5426,16 @@ fn composer(s: &State, l: Look) -> El {
         .center_y()
         .fill(t.card)
         .child(field)
-        .child(send)
+        .child(send);
+    let mut root = col()
+        .key("composer-area")
+        .w_full()
+        .min_w(0.0)
+        .fill(t.card);
+    if let Some(panel) = autocomplete_panel(s, l) {
+        root = root.child(panel);
+    }
+    root.child(composer_row)
 }
 
 fn session_view(s: &State, session_id: &str, l: Look, width: f32) -> El {

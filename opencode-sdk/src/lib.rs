@@ -1,6 +1,8 @@
 //! Minimal OpenCode server client. Operations so far: `GET /api/info`, `GET /api/project`,
 //! `GET /api/worktree`, `GET /api/session` (including `/active`, `/{sessionID}` and
-//! `/{sessionID}/message`), plus `POST` for prompts and `DELETE` for sessions and worktrees.
+//! `/{sessionID}/message`), `GET /api/command`, `/api/agent`, `/api/skill`, `/api/reference`
+//! and `/api/fs/find`, plus `POST` for prompts and commands and `DELETE` for sessions and
+//! worktrees.
 
 mod client;
 mod error;
@@ -13,13 +15,16 @@ use serde::Deserialize;
 pub use client::{MessageQuery, OpencodeClient, SessionQuery};
 pub use error::Error;
 pub use types::{
-    ContentKind, CreateSessionInput, CreateWorktreeInput, InfoResponse, InvalidRequestErrorEncoded,
-    MessageContent, MessageKind, MessageOrder, MessageTime, ModelRef, Project, ProjectCommands,
-    ProjectIcon, ProjectNotFoundErrorEncoded, ProjectTime, ServerCapabilities, ServerPaths, Session,
-    SessionActive, SessionLocation, SessionMessage, SessionMessagesPage,
-    SessionNotFoundErrorEncoded, SessionOutcome, SessionTime, SessionsCursor, SessionsPage,
-    TokenCache, TokenUsage, UnauthorizedErrorEncoded, Worktree, WorktreeErrorData,
-    WorktreeErrorEncoded,
+    AgentInfo, CommandInfo, ContentKind, CreateSessionInput, CreateWorktreeInput, FileSystemEntry,
+    FileSystemKind, InfoResponse, InvalidRequestErrorEncoded, MessageContent, MessageKind,
+    MessageOrder, MessageTime, ModelRef, Project, ProjectCommands, ProjectIcon,
+    ProjectNotFoundErrorEncoded, ProjectTime, PromptAgentAttachment, PromptFileAttachment,
+    PromptMention, PromptSkillAttachment, ReferenceInfo, ServerCapabilities, ServerPaths, Session,
+    SessionActive,
+    SessionCommandInput, SessionLocation, SessionMessage, SessionMessagesPage,
+    SessionNotFoundErrorEncoded, SessionOutcome, SessionPromptInput, SessionTime, SessionsCursor,
+    SessionsPage, SkillInfo, TokenCache, TokenUsage, UnauthorizedErrorEncoded, Worktree,
+    WorktreeErrorData, WorktreeErrorEncoded,
 };
 
 #[derive(Deserialize)]

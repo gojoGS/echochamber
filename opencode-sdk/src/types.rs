@@ -404,3 +404,122 @@ pub enum ContentKind {
     #[serde(other)]
     Other,
 }
+
+/// One item of `GET /api/command`'s 200 body (`Command.Info`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandInfo {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// One item of `GET /api/agent`'s 200 body (`Agent.Info`); unused fields are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+/// One item of `GET /api/skill`'s 200 body (`Skill.Info`); unused fields are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+
+/// One item of `GET /api/reference`'s 200 body (`Reference.Info`); unused fields are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferenceInfo {
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+/// Whether a `FileSystem.Entry` names a file or a directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileSystemKind {
+    File,
+    Directory,
+}
+
+/// One item of `GET /api/fs/find` or `/api/fs/list` (`FileSystem.Entry`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSystemEntry {
+    pub path: String,
+    #[serde(rename = "type")]
+    pub kind: FileSystemKind,
+}
+
+/// A structured prompt mention span (`Prompt.Mention`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptMention {
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+}
+
+/// A file referenced by the prompt (`PromptInput.FileAttachment`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptFileAttachment {
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention: Option<PromptMention>,
+}
+
+/// An `@agent` mention sent with the prompt (`Prompt.AgentAttachment`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptAgentAttachment {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention: Option<PromptMention>,
+}
+
+/// A skill mention sent with the prompt (`PromptInput.SkillAttachment`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptSkillAttachment {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention: Option<PromptMention>,
+}
+
+/// Body of `POST /api/session/{sessionID}/prompt`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SessionPromptInput {
+    pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<PromptFileAttachment>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<PromptAgentAttachment>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<PromptSkillAttachment>,
+}
+
+/// Body of `POST /api/session/{sessionID}/command`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SessionCommandInput {
+    pub name: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<PromptFileAttachment>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<PromptAgentAttachment>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<PromptSkillAttachment>,
+}

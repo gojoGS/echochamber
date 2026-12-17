@@ -1,18 +1,22 @@
 //! One connection pool per server. Operations so far: `GET /api/info`, `GET /api/project`,
-//! `GET /api/worktree`, `GET /api/session` (including `/active` and `/{sessionID}`), plus `POST`
-//! and `DELETE` for sessions and worktrees.
+//! `GET /api/worktree`, `GET /api/session` (including `/active` and `/{sessionID}`), composer
+//! catalogs (`/api/command`, `/api/agent`, `/api/skill`, `/api/reference`, `/api/fs/find`), plus
+//! `POST` and `DELETE` for sessions, prompts, commands and worktrees.
 
 use std::collections::HashMap;
 
 use base64::Engine as _;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
 use crate::types::{
-    CreateSessionInput, CreateWorktreeInput, InfoResponse, InvalidRequestErrorEncoded, MessageKind,
-    MessageOrder, ModelRef, Project, ProjectNotFoundErrorEncoded, Session, SessionActive,
-    SessionMessage, SessionMessagesPage, SessionNotFoundErrorEncoded, SessionsPage,
-    UnauthorizedErrorEncoded, Worktree, WorktreeErrorEncoded,
+    AgentInfo, CommandInfo, CreateSessionInput, CreateWorktreeInput, FileSystemEntry,
+    FileSystemKind, InfoResponse, InvalidRequestErrorEncoded, MessageKind, MessageOrder, ModelRef,
+    Project, ProjectNotFoundErrorEncoded, ReferenceInfo, Session, SessionActive,
+    SessionCommandInput, SessionMessage, SessionMessagesPage, SessionNotFoundErrorEncoded,
+    SessionPromptInput, SessionsPage, SkillInfo, UnauthorizedErrorEncoded, Worktree,
+    WorktreeErrorEncoded,
 };
 
 /// Filters for `GET /api/session`.
@@ -472,31 +476,150 @@ impl OpencodeClient {
 
     /// `POST /api/session/{sessionID}/prompt` (`session.prompt`): queues a user message and
     /// starts the agent. Returns once queued, not when the agent finishes.
-    pub fn session_prompt(&self, session_id: &str, text: &str) -> Result<(), Error> {
-        let payload = serde_json::json!({ "text": text });
-        let mut request = self
-            .agent
-            .post(format!("{}/api/session/{session_id}/prompt", self.base));
+    pub fn session_prompt(
+        &self,
+        session_id: &str,
+        input: &SessionPromptInput,
+    ) -> Result<(), Error> {
+        self.post_session_input(
+            &format!("/api/session/{session_id}/prompt"),
+            input,
+            200,
+        )
+    }
+
+    /// `POST /api/session/{sessionID}/command` (`session.command`): runs a named command in the
+    /// session. Returns once queued (204).
+    pub fn session_command(
+        &self,
+        session_id: &str,
+        input: &SessionCommandInput,
+    ) -> Result<(), Error> {
+        self.post_session_input(
+            &format!("/api/session/{session_id}/command"),
+            input,
+            204,
+        )
+    }
+
+    fn post_session_input<B: Serialize>(
+        &self,
+        path: &str,
+        input: &B,
+        success: u16,
+    ) -> Result<(), Error> {
+        let mut request = self.agent.post(format!("{}{}", self.base, path));
         if let Some(auth) = &self.auth {
             request = request.header("authorization", auth);
         }
-        let mut response = request.send_json(&payload).map_err(Error::Transport)?;
+        let mut response = request.send_json(input).map_err(Error::Transport)?;
         let status = response.status().as_u16();
         let body = response
             .body_mut()
             .read_to_string()
             .map_err(Error::Transport)?;
+        if status == success {
+            return Ok(());
+        }
         match status {
-            200 => Ok(()),
             400 => Err(Error::InvalidRequestError(
                 serde_json::from_str::<InvalidRequestErrorEncoded>(&body).map_err(Error::Decode)?,
             )),
             401 => Err(Error::UnauthorizedError(
                 serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
             )),
-            404 => Err(Error::SessionNotFound(
-                serde_json::from_str::<SessionNotFoundErrorEncoded>(&body)
-                    .map_err(Error::Decode)?,
+            404 => match serde_json::from_str::<SessionNotFoundErrorEncoded>(&body) {
+                Ok(error) => Err(Error::SessionNotFound(error)),
+                Err(_) => Err(Error::UnexpectedStatus { status, body }),
+            },
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `GET /api/command`: commands registered for `directory` (or the server's default).
+    pub fn command_list(&self, directory: Option<&str>) -> Result<Vec<CommandInfo>, Error> {
+        let params = location_params(directory);
+        self.get_list("/api/command", &params)
+    }
+
+    /// `GET /api/agent`: agents registered for `directory` (or the server's default).
+    pub fn agent_list(&self, directory: Option<&str>) -> Result<Vec<AgentInfo>, Error> {
+        let params = location_params(directory);
+        self.get_list("/api/agent", &params)
+    }
+
+    /// `GET /api/skill`: skills registered for `directory` (or the server's default).
+    pub fn skill_list(&self, directory: Option<&str>) -> Result<Vec<SkillInfo>, Error> {
+        let params = location_params(directory);
+        self.get_list("/api/skill", &params)
+    }
+
+    /// `GET /api/reference`: named references configured for `directory`.
+    pub fn reference_list(&self, directory: Option<&str>) -> Result<Vec<ReferenceInfo>, Error> {
+        let params = location_params(directory);
+        self.get_list("/api/reference", &params)
+    }
+
+    /// `GET /api/fs/find`: recursively searched filesystem entries relative to `directory`.
+    pub fn fs_find(
+        &self,
+        directory: Option<&str>,
+        query: &str,
+        kind: Option<FileSystemKind>,
+        limit: Option<u32>,
+    ) -> Result<Vec<FileSystemEntry>, Error> {
+        let mut params = location_params(directory);
+        params.push(("query", query.to_owned()));
+        if let Some(kind) = kind {
+            params.push((
+                "type",
+                match kind {
+                    FileSystemKind::File => "file",
+                    FileSystemKind::Directory => "directory",
+                }
+                .to_owned(),
+            ));
+        }
+        if let Some(limit) = limit {
+            params.push(("limit", limit.to_string()));
+        }
+        self.get_list("/api/fs/find", &params)
+    }
+
+    fn get_list<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<Vec<T>, Error> {
+        let envelope: ListEnvelope<T> = self.get_api(path, params)?;
+        Ok(envelope.data)
+    }
+
+    fn get_api<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<T, Error> {
+        let mut request = self.agent.get(format!("{}{}", self.base, path));
+        for (key, value) in params {
+            request = request.query(*key, value);
+        }
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.call().map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            200 => serde_json::from_str(&body).map_err(Error::Decode),
+            400 => Err(Error::InvalidRequestError(
+                serde_json::from_str::<InvalidRequestErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
             )),
             status => Err(Error::UnexpectedStatus { status, body }),
         }
@@ -627,6 +750,17 @@ impl OpencodeClient {
             status => Err(Error::UnexpectedStatus { status, body }),
         }
     }
+}
+
+fn location_params(directory: Option<&str>) -> Vec<(&'static str, String)> {
+    directory
+        .map(|directory| vec![("location[directory]", directory.to_owned())])
+        .unwrap_or_default()
+}
+
+#[derive(Deserialize)]
+struct ListEnvelope<T> {
+    data: Vec<T>,
 }
 
 /// The worktree endpoints return either `WorktreeError` or `InvalidRequestError` on 400; the

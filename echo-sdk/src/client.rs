@@ -1,6 +1,7 @@
 use opencode_sdk::{
-    Error, MessageKind, MessageOrder, MessageQuery, OpencodeClient, Project, Session,
-    SessionMessage, SessionQuery,
+    AgentInfo, CommandInfo, Error, FileSystemEntry, MessageKind, MessageOrder, MessageQuery,
+    OpencodeClient, Project, ReferenceInfo, Session, SessionCommandInput, SessionMessage,
+    SessionPromptInput, SessionQuery, SkillInfo,
 };
 
 #[derive(Clone)]
@@ -59,8 +60,41 @@ impl EchochamberClient {
         Ok(page.data.first().map(|message| message.time.created))
     }
 
-    pub fn send_prompt(&self, session_id: &str, text: &str) -> Result<(), Error> {
-        self.oc_client.session_prompt(session_id, text)
+    pub fn send_prompt(&self, session_id: &str, input: &SessionPromptInput) -> Result<(), Error> {
+        self.oc_client.session_prompt(session_id, input)
+    }
+
+    pub fn run_command(
+        &self,
+        session_id: &str,
+        input: &SessionCommandInput,
+    ) -> Result<(), Error> {
+        self.oc_client.session_command(session_id, input)
+    }
+
+    pub fn list_commands(&self, directory: Option<&str>) -> Result<Vec<CommandInfo>, Error> {
+        self.oc_client.command_list(directory)
+    }
+
+    pub fn list_agents(&self, directory: Option<&str>) -> Result<Vec<AgentInfo>, Error> {
+        self.oc_client.agent_list(directory)
+    }
+
+    pub fn list_skills(&self, directory: Option<&str>) -> Result<Vec<SkillInfo>, Error> {
+        self.oc_client.skill_list(directory)
+    }
+
+    pub fn list_references(&self, directory: Option<&str>) -> Result<Vec<ReferenceInfo>, Error> {
+        self.oc_client.reference_list(directory)
+    }
+
+    /// Server-side ranked workspace file search for composer `@` mentions.
+    pub fn find_files(
+        &self,
+        directory: Option<&str>,
+        query: &str,
+    ) -> Result<Vec<FileSystemEntry>, Error> {
+        self.oc_client.fs_find(directory, query, None, Some(50))
     }
 
     pub fn list_running(&self) -> Result<Vec<Session>, Error> {
