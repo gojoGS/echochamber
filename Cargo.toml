@@ -8,7 +8,20 @@ opencode-sdk = { path = "opencode-sdk" }
 
 [workspace]
 resolver = "3"
-members = ["opencode-sdk", "echo-sdk", "echochamber-desktop"]
+members = ["opencode-sdk", "echo-sdk", "echochamber-app", "echochamber-desktop", "echochamber-android"]
+
+[profile.dev]
+# Keep file/line backtraces without shipping hundreds of MB of DWARF.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Skip DWARF for dependencies (Rune/wgpu/...); app code keeps line tables.
+debug = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 
 # Rune patches its vendored crates; a dependency's `[patch]` does not apply to this workspace,
 # so the same rev-bound patch set must live in the workspace root.

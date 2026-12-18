@@ -12,18 +12,21 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-pub use client::{MessageQuery, OpencodeClient, SessionQuery};
+pub use client::{EventStream, MessageQuery, OpencodeClient, SessionQuery};
 pub use error::Error;
 pub use types::{
-    AgentInfo, CommandInfo, ContentKind, CreateSessionInput, CreateWorktreeInput, FileSystemEntry,
-    FileSystemKind, InfoResponse, InvalidRequestErrorEncoded, MessageContent, MessageKind,
-    MessageOrder, MessageTime, ModelInfo, ModelRef, ModelVariant, Project, ProjectCommands,
-    ProjectIcon, ProjectNotFoundErrorEncoded, ProjectTime, PromptAgentAttachment,
-    PromptFileAttachment, PromptMention, PromptSkillAttachment, ProviderInfo, ReferenceInfo,
-    ServerCapabilities, ServerPaths, Session, SessionActive, SessionCommandInput,
-    SessionContextUsage, SessionContextWindow, SessionLocation, SessionMessage,
-    SessionMessagesPage, SessionNotFoundErrorEncoded, SessionOutcome, SessionPromptInput,
-    SessionTime, SessionsCursor, SessionsPage, SkillInfo, TokenCache, TokenUsage,
+    AgentInfo, CommandInfo, ConflictErrorEncoded, ContentKind, CreateSessionInput, EventDurable,
+    CreateWorktreeInput, FileSystemEntry, FileSystemKind, InfoResponse, InvalidRequestErrorEncoded,
+    McpServer, McpStatus, MessageContent, MessageKind, MessageNotFoundErrorEncoded, MessageOrder,
+    MessageTime, ModelInfo, ModelRef, ModelVariant, Project, ProjectCommands, ProjectIcon,
+    ProjectNotFoundErrorEncoded, ProjectTime, PromptAgentAttachment, PromptFileAttachment,
+    PromptMention, PromptSkillAttachment, ProviderInfo, ReferenceInfo, RevertInfo,
+    ServerCapabilities, ServerPaths, Session, SessionActive, SessionBusyErrorEncoded,
+    SessionCommandInput, SessionContextUsage, SessionContextWindow, SessionExport, SessionFork,
+    SessionForkBoundary, SessionLocation, SessionMessage, SessionMessagesPage,
+    SessionNotFoundErrorEncoded, SessionOutcome, SessionPromptInput, SessionStats,
+    SessionStatsActivity, SessionStatsModel, SessionStatsRange,
+    ServerEvent, SessionTime, SessionsCursor, SessionsPage, SkillInfo, TokenCache, TokenUsage,
     UnauthorizedErrorEncoded, Worktree, WorktreeErrorData, WorktreeErrorEncoded,
 };
 

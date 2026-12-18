@@ -1,8 +1,9 @@
 use opencode_sdk::{
-    AgentInfo, CommandInfo, Error, FileSystemEntry, MessageKind, MessageOrder, MessageQuery,
-    ModelInfo, ModelRef, OpencodeClient, Project, ProviderInfo, ReferenceInfo, Session,
-    SessionCommandInput, SessionContextUsage, SessionMessage, SessionPromptInput, SessionQuery,
-    SkillInfo,
+    AgentInfo, CommandInfo, CreateSessionInput, CreateWorktreeInput, Error, FileSystemEntry,
+    McpServer, MessageKind, MessageOrder, MessageQuery, ModelInfo, ModelRef, OpencodeClient,
+    Project, ProviderInfo, ReferenceInfo, RevertInfo, Session, SessionCommandInput,
+    SessionContextUsage, SessionExport, SessionMessage, SessionPromptInput, SessionQuery,
+    SessionStats, SkillInfo, Worktree,
 };
 
 #[derive(Clone)]
@@ -25,6 +26,18 @@ impl EchochamberClient {
 
     pub fn get_messages(&self, session_id: &str) -> Result<Vec<SessionMessage>, Error> {
         self.oc_client.session_messages(session_id)
+    }
+
+    pub fn get_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<SessionMessage, Error> {
+        self.oc_client.session_message_get(session_id, message_id)
+    }
+
+    pub fn event_stream(&self, types: &[&str]) -> Result<opencode_sdk::EventStream, Error> {
+        self.oc_client.event_stream_types(types)
     }
 
     pub fn get_context_usage(&self, session_id: &str) -> Result<SessionContextUsage, Error> {
@@ -69,11 +82,7 @@ impl EchochamberClient {
         self.oc_client.session_prompt(session_id, input)
     }
 
-    pub fn run_command(
-        &self,
-        session_id: &str,
-        input: &SessionCommandInput,
-    ) -> Result<(), Error> {
+    pub fn run_command(&self, session_id: &str, input: &SessionCommandInput) -> Result<(), Error> {
         self.oc_client.session_command(session_id, input)
     }
 
@@ -107,6 +116,77 @@ impl EchochamberClient {
 
     pub fn mark_session_viewed(&self, session_id: &str, idle: f64) -> Result<(), Error> {
         self.oc_client.session_view(session_id, idle)
+    }
+
+    pub fn create_session(&self, directory: Option<&str>) -> Result<Session, Error> {
+        self.oc_client.session_create(&CreateSessionInput {
+            directory: directory.map(str::to_owned),
+            ..Default::default()
+        })
+    }
+
+    pub fn fork_session(&self, session_id: &str, before: Option<&str>) -> Result<Session, Error> {
+        self.oc_client.session_fork(session_id, before)
+    }
+
+    pub fn delete_session(&self, session_id: &str) -> Result<(), Error> {
+        self.oc_client.session_remove(session_id)
+    }
+
+    pub fn rename_session(&self, session_id: &str, title: &str) -> Result<Session, Error> {
+        self.oc_client.session_update_title(session_id, title)?;
+        self.oc_client.session_get(session_id)
+    }
+
+    pub fn stage_revert(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        files: Option<bool>,
+    ) -> Result<RevertInfo, Error> {
+        self.oc_client
+            .session_revert_stage(session_id, message_id, files)
+    }
+
+    pub fn clear_revert(&self, session_id: &str) -> Result<(), Error> {
+        self.oc_client.session_revert_clear(session_id)
+    }
+
+    pub fn commit_revert(&self, session_id: &str) -> Result<(), Error> {
+        self.oc_client.session_revert_commit(session_id)
+    }
+
+    pub fn compact_session(&self, session_id: &str) -> Result<(), Error> {
+        self.oc_client.session_compact(session_id)
+    }
+
+    pub fn export_session(&self, session_id: &str) -> Result<SessionExport, Error> {
+        self.oc_client.session_export(session_id)
+    }
+
+    pub fn session_stats(&self, project: Option<&str>) -> Result<SessionStats, Error> {
+        self.oc_client.session_stats(project)
+    }
+
+    pub fn list_mcp_servers(&self, directory: Option<&str>) -> Result<Vec<McpServer>, Error> {
+        self.oc_client.mcp_list(directory)
+    }
+
+    pub fn list_worktrees(&self, project_id: &str) -> Result<Vec<Worktree>, Error> {
+        self.oc_client.worktree_list(project_id, false)
+    }
+
+    pub fn create_worktree(&self, input: &CreateWorktreeInput) -> Result<Worktree, Error> {
+        self.oc_client.worktree_create(input)
+    }
+
+    pub fn remove_worktree(
+        &self,
+        project_id: &str,
+        directory: &str,
+        force: bool,
+    ) -> Result<(), Error> {
+        self.oc_client.worktree_remove(project_id, directory, force)
     }
 
     pub fn list_skills(&self, directory: Option<&str>) -> Result<Vec<SkillInfo>, Error> {

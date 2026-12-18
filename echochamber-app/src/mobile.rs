@@ -1,0 +1,981 @@
+use std::fs;
+use std::path::PathBuf;
+
+use rune::{
+    AppSpec, Cx, El, Key, KeyEvent, PopupMenuRequest, TextEdit, Transition, Tx, Waker, col, el,
+    icon, row, text, text_input,
+};
+
+use crate::*;
+
+const MOBILE_CONFIG_FILE: &str = "mobile-server.json";
+const MOBILE_CREDENTIAL_SERVICE: &str = "dev.echochamber.server";
+const MOBILE_DEFAULT_HOST: &str = "10.0.2.2";
+const MOBILE_DEFAULT_PORT: &str = "4096";
+
+fn mobile_server_path() -> PathBuf {
+    app_config_dir().join(MOBILE_CONFIG_FILE)
+}
+
+struct SavedServer {
+    host: String,
+    port: u16,
+    password: String,
+    exists: bool,
+}
+
+fn load_mobile_server() -> SavedServer {
+    let path = mobile_server_path();
+    let value = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let exists = value.is_some();
+    let host = value
+        .as_ref()
+        .and_then(|v| v.get("host"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .unwrap_or(MOBILE_DEFAULT_HOST)
+        .to_owned();
+    let port = value
+        .as_ref()
+        .and_then(|v| v.get("port"))
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+        .unwrap_or_else(|| MOBILE_DEFAULT_PORT.parse().unwrap_or(4096));
+    let password = rune::credentials::Credentials::system()
+        .read(MOBILE_CREDENTIAL_SERVICE)
+        .ok()
+        .flatten()
+        .map(|credential| String::from_utf8_lossy(credential.secret()).into_owned())
+        .unwrap_or_default();
+    SavedServer {
+        host,
+        port,
+        password,
+        exists,
+    }
+}
+
+fn save_mobile_server(host: &str, port: u16, password: &str) -> Result<(), String> {
+    let path = mobile_server_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not create config directory: {error}"))?;
+    }
+    let body = serde_json::json!({ "host": host, "port": port });
+    let text = serde_json::to_string_pretty(&body)
+        .map_err(|error| format!("Could not serialize server config: {error}"))?;
+    fs::write(&path, text).map_err(|error| format!("Could not save server config: {error}"))?;
+    let credentials = rune::credentials::Credentials::system();
+    if password.is_empty() {
+        let _ = credentials.delete(MOBILE_CREDENTIAL_SERVICE);
+        Ok(())
+    } else {
+        credentials
+            .write(MOBILE_CREDENTIAL_SERVICE, "opencode", password.as_bytes())
+            .map_err(|error| format!("Could not save server password: {error}"))
+    }
+}
+
+fn build_client(host: &str, port: u16, password: &str) -> OpencodeClient {
+    if password.is_empty() {
+        OpencodeClient::new(host, port)
+    } else {
+        OpencodeClient::new_with_password(host, port, password)
+    }
+}
+
+fn new_mobile() -> State {
+    let saved = load_mobile_server();
+    let client = build_client(&saved.host, saved.port, &saved.password);
+    let mut state = State::new(EchochamberClient::new(client));
+    state.mobile_host = TextEdit::new(saved.host);
+    state.mobile_port = TextEdit::new(saved.port.to_string());
+    state.mobile_password = TextEdit::new(saved.password);
+    state.mobile_settings_open = !saved.exists;
+    state
+}
+
+fn connect_mobile(s: &mut State) {
+    let host = s.mobile_host.text.trim().to_owned();
+    if host.is_empty() {
+        s.mobile_connect_error = Some("Server host is required".to_owned());
+        return;
+    }
+    if host.contains("://") || host.contains('/') {
+        s.mobile_connect_error = Some("Enter a host name or IP address, not a URL".to_owned());
+        return;
+    }
+    let Ok(port) = s.mobile_port.text.trim().parse::<u16>() else {
+        s.mobile_connect_error = Some("Enter a port between 1 and 65535".to_owned());
+        return;
+    };
+    if port == 0 {
+        s.mobile_connect_error = Some("Enter a port between 1 and 65535".to_owned());
+        return;
+    }
+    let password = s.mobile_password.text.clone();
+    if let Err(error) = save_mobile_server(&host, port, &password) {
+        s.mobile_connect_error = Some(error);
+        return;
+    }
+    let client = build_client(&host, port, &password);
+    let mut next = State::new(EchochamberClient::new(client));
+    next.mobile_host = TextEdit::new(host);
+    next.mobile_port = TextEdit::new(port.to_string());
+    next.mobile_password = TextEdit::new(password);
+    next.mobile_settings_open = false;
+    next.mobile_waker = s.mobile_waker.clone();
+    next.mobile_started = s.mobile_started;
+    if let Some(waker) = next.mobile_waker.clone() {
+        setup(&mut next, waker);
+        next.mobile_started = true;
+    }
+    *s = next;
+}
+
+fn setup_mobile(s: &mut State, waker: Waker) {
+    s.mobile_waker = Some(waker.clone());
+    if !s.mobile_settings_open && !s.mobile_started {
+        setup(s, waker);
+        s.mobile_started = true;
+    }
+}
+
+fn mobile_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = poll(s, now, tx);
+    let open_changed = s.open_session != s.mobile_prev_open_session;
+    let settings_changed = s.show_settings != s.mobile_prev_show_settings;
+    if s.mobile_drawer_open && (open_changed || settings_changed || s.mobile_server_settings) {
+        s.mobile_drawer_open = false;
+        changed = true;
+    }
+    s.mobile_prev_open_session = s.open_session.clone();
+    s.mobile_prev_show_settings = s.show_settings;
+    changed
+}
+
+fn mobile_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if event.key == Key::Escape && event.mods.is_empty() {
+        if s.mobile_drawer_open {
+            s.mobile_drawer_open = false;
+            return true;
+        }
+        if s.mobile_server_settings {
+            s.mobile_server_settings = false;
+            s.mobile_connect_error = None;
+            return true;
+        }
+        if s.show_settings {
+            commit_all_shortcut_edits(s);
+            s.show_settings = false;
+            return true;
+        }
+    }
+    on_key_capture(s, event, tx)
+}
+
+fn mobile_popup_menu(s: &mut State, request: PopupMenuRequest, tx: &mut Tx) {
+    on_popup_menu(s, request, tx);
+}
+
+fn mobile_header_button(
+    key: &str,
+    label: &str,
+    glyph: &'static Icon,
+    l: Look,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let t = l.theme.t;
+    el().key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .size(40.0, 40.0)
+        .center()
+        .radius(8.0)
+        .fill(t.card)
+        .press(t.press)
+        .focusable(true)
+        .child(icon(glyph, 18.0).color(t.text))
+        .on_press(move |s: &mut State, _tx: &mut Tx| on_press(s))
+}
+
+fn mobile_top_bar(title: &str, l: Look, back: impl Fn(&mut State) + 'static) -> El {
+    let t = l.theme.t;
+    row()
+        .key("mobile-topbar")
+        .w_full()
+        .min_h(52.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(10.0)
+        .center_y()
+        .fill(t.card)
+        .child(mobile_header_button(
+            "mobile-back-button",
+            "Back",
+            &ICON_CHEVRON_LEFT,
+            l,
+            back,
+        ))
+        .child(
+            text(title.to_owned())
+                .font(l.styles.ui_title)
+                .color(t.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .max_lines(1),
+        )
+}
+
+fn mobile_connect_view(s: &State, l: Look, can_cancel: bool) -> El {
+    let t = l.theme.t;
+    let mut root = col()
+        .key("mobile-connect")
+        .w_full()
+        .h_full()
+        .padding(24.0)
+        .gap(14.0)
+        .fill(t.bg);
+    if can_cancel {
+        root = root.child(mobile_top_bar("Server connection", l, |inner| {
+            inner.mobile_server_settings = false;
+        }));
+    }
+    let field = |key: &str, label: &str, placeholder: &str, edit: &TextEdit| {
+        text_input(edit, l.styles.ui_body)
+            .key(key.to_owned())
+            .label(label.to_owned())
+            .placeholder(placeholder.to_owned(), t.text_secondary)
+            .color(t.text)
+            .single_line()
+            .w_full()
+            .min_w(0.0)
+            .min_h(44.0)
+            .padding(10.0)
+            .radius(8.0)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+    };
+    let host = field(
+        "mobile-server-host",
+        "Server host",
+        "Host or IP",
+        &s.mobile_host,
+    )
+    .on_edit(|s: &mut State| &mut s.mobile_host);
+    let port = field("mobile-server-port", "Port", "4096", &s.mobile_port)
+        .on_edit(|s: &mut State| &mut s.mobile_port);
+    let password = field(
+        "mobile-server-password",
+        "Password",
+        "Server password",
+        &s.mobile_password,
+    )
+    .secure()
+    .on_edit(|s: &mut State| &mut s.mobile_password)
+    .on_submit(|s: &mut State, _tx: &mut Tx| connect_mobile(s));
+    root = root
+        .child(text("EchoChamber").font(l.styles.ui_title).color(t.text))
+        .child(
+            text("Connect to an OpenCode server")
+                .font(l.styles.ui_body)
+                .color(t.text_secondary),
+        )
+        .child(host)
+        .child(port)
+        .child(password);
+    if let Some(error) = &s.mobile_connect_error {
+        root = root.child(
+            text(error.clone())
+                .font(l.styles.ui_label)
+                .color(error_color(l.theme.dark))
+                .wrap_anywhere()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+    let mut buttons = row().w_full().min_w(0.0).gap(8.0).justify_end();
+    if can_cancel {
+        buttons = buttons.child(
+            el().key("mobile-connect-cancel")
+                .role("button")
+                .label("Cancel")
+                .min_h(42.0)
+                .px(16.0)
+                .center()
+                .radius(8.0)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(text("Cancel").font(l.styles.ui_label).color(t.text))
+                .on_press(|s: &mut State, _tx: &mut Tx| {
+                    s.mobile_connect_error = None;
+                    s.mobile_server_settings = false;
+                }),
+        );
+    }
+    buttons = buttons.child(
+        el().key("mobile-connect-button")
+            .role("button")
+            .label("Connect")
+            .min_h(42.0)
+            .px(20.0)
+            .center()
+            .radius(8.0)
+            .fill(l.theme.accent)
+            .child(text("Connect").font(l.styles.ui_label).color(t.bg))
+            .on_press(|s: &mut State, _tx: &mut Tx| connect_mobile(s)),
+    );
+    root.child(buttons)
+}
+
+fn mobile_home(l: Look) -> El {
+    let t = l.theme.t;
+    col()
+        .key("mobile-home")
+        .w_full()
+        .h_full()
+        .fill(t.bg)
+        .child(
+            row()
+                .w_full()
+                .min_h(52.0)
+                .px(12.0)
+                .py(8.0)
+                .gap(10.0)
+                .center_y()
+                .fill(t.card)
+                .child(mobile_header_button(
+                    "mobile-sessions-button",
+                    "Sessions",
+                    &ICON_CHEVRON_LEFT,
+                    l,
+                    |s| s.mobile_drawer_open = true,
+                ))
+                .child(
+                    text("EchoChamber")
+                        .font(l.styles.ui_title)
+                        .color(t.text)
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        )
+        .child(
+            col()
+                .key("mobile-home-empty")
+                .w_full()
+                .min_w(0.0)
+                .grow(1.0)
+                .min_h(0.0)
+                .center()
+                .padding(24.0)
+                .child(
+                    text("Choose a session from the sidebar")
+                        .font(l.styles.ui_body)
+                        .color(t.text_secondary),
+                ),
+        )
+}
+
+fn mobile_view(s: &State, cx: &mut Cx<State>) -> El {
+    let l = s.look();
+    let t = l.theme.t;
+    let [top, right, bottom, left] = cx.safe_area();
+    let bottom = bottom.max(cx.keyboard_inset());
+    let (window_width, window_height) = cx.window_size();
+    let width = (window_width - left - right).max(0.0);
+    let height = (window_height - top - bottom).max(0.0);
+    let mut overlays = Vec::new();
+
+    let content = if s.mobile_settings_open || s.mobile_server_settings {
+        mobile_connect_view(s, l, !s.mobile_settings_open)
+    } else if s.mobile_drawer_open {
+        sidebar_panel(s, l, width, true)
+    } else if s.show_settings {
+        let mut screen = col()
+            .key("mobile-settings")
+            .w_full()
+            .min_w(0.0)
+            .h_full()
+            .fill(t.bg)
+            .child(mobile_top_bar("Settings", l, |inner| {
+                commit_all_shortcut_edits(inner);
+                inner.show_settings = false;
+            }));
+        screen = screen.child(settings_view(s, l, width, true, &mut overlays));
+        screen
+    } else if s.brainstorm.open {
+        crate::brainstorm::brainstorm_view(s, l, true)
+    } else {
+        match &s.open_session {
+            Some(session_id) => session_view(s, session_id, l, width, true),
+            None => mobile_home(l),
+        }
+    };
+
+    if !s.mobile_settings_open
+        && !s.mobile_server_settings
+        && !s.show_settings
+        && !s.mobile_drawer_open
+        && !s.brainstorm.open
+        && !session_modal_open(s)
+        && !project_dialog_open(s)
+        && s.open_session.is_some()
+        && let Some(popup) = autocomplete_popup(s, l, (width - 120.0).max(260.0))
+    {
+        overlays.push(popup);
+    }
+    if !s.mobile_settings_open
+        && !s.mobile_server_settings
+        && !s.show_settings
+        && !s.mobile_drawer_open
+        && !s.brainstorm.open
+        && !session_modal_open(s)
+        && !project_dialog_open(s)
+        && s.open_session.is_some()
+        && let Some(popup) = composer_options_popup(s, l, (width - 48.0).max(240.0))
+    {
+        overlays.push(popup);
+    }
+    if !s.mobile_settings_open
+        && !s.mobile_server_settings
+        && !s.show_settings
+        && !s.mobile_drawer_open
+        && !s.brainstorm.open
+        && !session_modal_open(s)
+        && !project_dialog_open(s)
+        && s.open_session.is_some()
+        && let Some(popup) = composer_attachment_popup(s, l, (width - 48.0).max(260.0))
+    {
+        overlays.push(popup);
+    }
+    if !s.mobile_settings_open
+        && !s.mobile_server_settings
+        && !s.mobile_drawer_open
+        && !s.show_settings
+    {
+        if let Some(overlay) = image_overlay_view(s, l, width, height) {
+            overlays.push(overlay);
+        }
+        if let Some(overlay) = media_grid_view(s, l, width, height) {
+            overlays.push(overlay);
+        }
+        if let Some(overlay) = session_dialog_overlay(s, l, width, height) {
+            overlays.push(overlay);
+        }
+        if let Some(overlay) = worktree_dialog_overlay(s, l, width, height) {
+            overlays.push(overlay);
+        }
+        if let Some(request) = &s.popup_menu
+            && request.is_open()
+        {
+            let kit = settings_kit(l);
+            let _ = rune_kit::Menu::from_popup_menu(
+                "context-menu",
+                request,
+                |s: &mut State, picked, tx: &mut Tx| {
+                    s.popup_menu = None;
+                    tx.resolve_popup_menu(picked);
+                },
+            )
+            .build(&kit, &mut overlays);
+        }
+    }
+
+    let base = col()
+        .key("mobile-root")
+        .transition(Transition::opacity())
+        .instant_changes()
+        .w_full()
+        .h_full()
+        .fill(t.bg)
+        .pt(top)
+        .pr(right)
+        .pb(bottom)
+        .pl(left)
+        .child(content);
+    rune_kit::root(base, overlays)
+}
+
+/// Launches the touch-first client used by the Android app.
+pub fn run_mobile() {
+    AppSpec {
+        setup: Some(setup_mobile),
+        poll: Some(mobile_poll),
+        ..AppSpec::without_init("EchoChamber", (393.0, 852.0), mobile_view)
+    }
+    .with_init(new_mobile)
+    .on_key_capture(mobile_key_capture)
+    .on_popup_menu(mobile_popup_menu)
+    .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use rune::{Env, Runtime};
+
+    use super::*;
+
+    struct ConfigRoot(PathBuf);
+
+    impl ConfigRoot {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "echochamber-mobile-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).expect("create temp config root");
+            crate::TEST_CONFIG_HOME.with(|slot| *slot.borrow_mut() = Some(root.clone()));
+            Self(root)
+        }
+    }
+
+    impl Drop for ConfigRoot {
+        fn drop(&mut self) {
+            crate::TEST_CONFIG_HOME.with(|slot| *slot.borrow_mut() = None);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn mobile_state(settings_open: bool) -> State {
+        let client = build_client(MOBILE_DEFAULT_HOST, 4096, "");
+        let mut state = State::new(EchochamberClient::new(client));
+        state.mobile_settings_open = settings_open;
+        state.mobile_host = TextEdit::new(MOBILE_DEFAULT_HOST);
+        state.mobile_port = TextEdit::new("4096");
+        state.mobile_prev_show_settings = state.show_settings;
+        state.mobile_prev_open_session = state.open_session.clone();
+        state
+    }
+
+    fn mobile_runtime(state: State, size: (f32, f32)) -> Runtime<State> {
+        let app = AppSpec {
+            setup: None,
+            poll: Some(mobile_poll),
+            ..AppSpec::without_init("EchoChamber", size, mobile_view)
+        }
+        .with_init(move || state)
+        .on_key_capture(mobile_key_capture)
+        .on_popup_menu(mobile_popup_menu);
+        let mut rt = app.headless_runtime(size, Env::new(true, 3.0));
+        rt.set_safe_area([32.0, 0.0, 24.0, 0.0]);
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn mobile_connect_form_validates_and_pads_safe_area() {
+        let _config = ConfigRoot::new();
+        let mut rt = mobile_runtime(mobile_state(true), (393.0, 852.0));
+        assert!(rt.find("mobile-connect").is_some());
+        assert!(rt.find("mobile-server-host").is_some());
+        assert!(rt.find("mobile-server-port").is_some());
+        assert!(rt.find("mobile-server-password").is_some());
+
+        rt.state.mobile_port = TextEdit::new("not-a-port");
+        connect_mobile(&mut rt.state);
+        assert!(rt.state.mobile_settings_open);
+        assert!(rt.state.mobile_connect_error.is_some());
+    }
+
+    fn test_session(id: &str, title: &str) -> Session {
+        Session {
+            id: id.to_owned(),
+            project_id: "p1".to_owned(),
+            parent_id: None,
+            fork: None,
+            title: Some(title.to_owned()),
+            agent: None,
+            model: None,
+            outcome: None,
+            cost: 0.0,
+            tokens: opencode_sdk::TokenUsage {
+                input: 0.0,
+                output: 0.0,
+                reasoning: 0.0,
+                cache: opencode_sdk::TokenCache {
+                    read: 0.0,
+                    write: 0.0,
+                },
+            },
+            time: opencode_sdk::SessionTime {
+                created: 0.0,
+                updated: 0.0,
+                busy: None,
+                idle: Some(1.0),
+                viewed: None,
+                archived: None,
+            },
+            location: opencode_sdk::SessionLocation {
+                directory: "/tmp/p1".to_owned(),
+                workspace_id: None,
+            },
+            subpath: None,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    #[test]
+    fn mobile_settings_stack_controls_and_hide_shortcuts() {
+        let _config = ConfigRoot::new();
+        let mut state = mobile_state(false);
+        state.show_settings = true;
+        state.mobile_prev_show_settings = true;
+        let rt = mobile_runtime(state, (393.0, 852.0));
+
+        assert!(rt.find("mobile-settings").is_some());
+        assert!(rt.find("settings-view").is_some());
+        assert!(rt.find("settings-section-shortcuts").is_none());
+        assert!(rt.find("shortcut-send_message").is_none());
+        let settings_titles = rt
+            .elements()
+            .into_iter()
+            .filter(|element| element.text.as_deref() == Some("Settings"))
+            .count();
+        assert_eq!(settings_titles, 1, "mobile top bar owns the only Settings title");
+
+        let (theme, _) = rt.presented("theme-picker-trigger").expect("theme picker");
+        assert!(
+            theme[0] >= 0.0 && theme[0] + theme[2] <= 393.0 + 0.5,
+            "theme picker fits the phone width: {theme:?}"
+        );
+        let (font, _) = rt.presented("ui-font-trigger").expect("ui font picker");
+        assert!(
+            font[0] >= 0.0 && font[0] + font[2] <= 393.0 + 0.5,
+            "font picker fits the phone width: {font:?}"
+        );
+        let (theme_row, _) = rt
+            .presented("settings-row-theme-file-row")
+            .expect("theme file row");
+        assert!(
+            theme[1] > theme_row[1] + 12.0,
+            "stacked control sits below its label: row {theme_row:?}, control {theme:?}"
+        );
+    }
+
+    #[test]
+    fn mobile_composer_bar_scrolls_and_truncates_header_title() {
+        let _config = ConfigRoot::new();
+        let mut state = mobile_state(false);
+        state.open_session = Some("session-1".to_owned());
+        state.mobile_prev_open_session = Some("session-1".to_owned());
+        state.session = Some(test_session(
+            "session-1",
+            "A very long mobile session title that should not overlap the header controls",
+        ));
+        let rt = mobile_runtime(state, (393.0, 852.0));
+
+        assert!(rt.find("composer-options-scroll").is_some());
+        let (options, _) = rt
+            .presented("composer-options")
+            .expect("composer options bar");
+        assert!(
+            options[0] >= 0.0 && options[0] + options[2] <= 393.0 + 0.5,
+            "composer options stay inside the screen: {options:?}"
+        );
+        for key in ["composer-agent", "composer-model", "composer-thinking"] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+        let (title, _) = rt
+            .presented("session-title-text")
+            .expect("session title text");
+        let (usage, _) = rt.presented("context-usage").expect("context usage");
+        assert!(
+            title[0] + title[2] <= usage[0] + 0.5,
+            "truncated title must not overlap context usage: title {title:?}, usage {usage:?}"
+        );
+    }
+
+    #[test]
+    fn mobile_composer_attachment_popup_send_icon_and_sync_conveyor() {
+        let _config = ConfigRoot::new();
+        let mut state = mobile_state(false);
+        state.open_session = Some("session-1".to_owned());
+        state.mobile_prev_open_session = Some("session-1".to_owned());
+        state.session = Some(test_session("session-1", "Mobile chat"));
+        let mut rt = mobile_runtime(state, (393.0, 852.0));
+
+        assert!(rt.find("composer-attachment").is_some());
+        assert!(rt.find("send-icon").is_some());
+        rt.click("composer-attachment");
+        rt.frame(0.0);
+        assert!(rt.find("composer-attachment-popup").is_some());
+        assert!(rt.find("composer-attachment-files").is_some());
+        assert!(rt.find("composer-attachment-images").is_some());
+        let (popup, _) = rt
+            .presented("composer-attachment-popup")
+            .expect("mobile attachment popup");
+        assert!(
+            popup[0] >= 0.0 && popup[0] + popup[2] <= 393.0 + 0.5,
+            "attachment popup fits the phone width: {popup:?}"
+        );
+        rt.click("composer-attachment");
+        rt.frame(0.0);
+        assert!(rt.find("composer-attachment-popup").is_none());
+
+        rt.update(|s, _| {
+            s.pending.clear();
+            s.event_status = EventStatus::Connected;
+            s.event_connected_once = true;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("sync-conveyor").is_none());
+        rt.update(|s, _| {
+            s.pending.insert(9999, Request::Running);
+        });
+        rt.frame(0.0);
+        assert!(rt.find("sync-conveyor").is_some());
+        let (conveyor, _) = rt.presented("sync-conveyor").expect("mobile sync conveyor");
+        let (shell, _) = rt.presented("composer-shell").expect("mobile composer shell");
+        assert!(conveyor[1] + conveyor[3] <= shell[1] + 0.5);
+        rt.update(|s, _| s.pending.clear());
+        rt.frame(0.0);
+        assert!(rt.find("sync-conveyor").is_none());
+    }
+
+    #[test]
+    fn mobile_brainstorm_graph_opens_sessions_and_returns() {
+        let _config = ConfigRoot::new();
+        let mut state = mobile_state(false);
+        state.open_session = Some("session-1".to_owned());
+        state.session = Some(test_session("session-1", "Root chat"));
+        state.mobile_prev_open_session = Some("session-1".to_owned());
+        let mut branch = test_session("session-2", "Forked chat");
+        branch.fork = Some(opencode_sdk::SessionFork {
+            session_id: "session-1".to_owned(),
+            boundary: None,
+        });
+        let mut other_child = test_session("session-4", "Other fork");
+        other_child.fork = Some(opencode_sdk::SessionFork {
+            session_id: "session-3".to_owned(),
+            boundary: None,
+        });
+        state.brainstorm.sessions = vec![
+            test_session("session-1", "Root chat"),
+            branch,
+            test_session("session-3", "Other root"),
+            other_child,
+        ];
+        state.brainstorm.loaded = true;
+        let mut rt = mobile_runtime(state, (393.0, 852.0));
+
+        assert!(rt.find("session-brainstorm-button").is_some());
+        rt.click("session-brainstorm-button");
+        rt.frame(0.0);
+        assert!(rt.state.brainstorm.open);
+        assert!(rt.find("brainstorm-header").is_some());
+        assert!(rt.find("brainstorm-node-session-1").is_some());
+        assert!(rt.find("brainstorm-node-session-2").is_some());
+        assert!(rt.find("brainstorm-node-session-3").is_none());
+        assert!(rt.find("brainstorm-node-session-4").is_none());
+        let (header, _) = rt.presented("brainstorm-header").expect("mobile brainstorm header");
+        assert!(
+            header[0] >= 0.0 && header[0] + header[2] <= 393.0 + 0.5,
+            "brainstorm header fits the phone width: {header:?}"
+        );
+
+        // Right-clicking (or long-pressing) a child opens the delete action.
+        let (rect, _) = rt.presented("brainstorm-node-session-2").expect("child node");
+        let x = (rect[0] + 12.0).min(393.0 - 12.0);
+        let y = rect[1] + rect[3] * 0.5;
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.find("context-menu-item-delete-session").is_some());
+        rt.click("context-menu-item-delete-session");
+        rt.frame(0.0);
+        assert!(rt.state.pending.values().any(|request| {
+            matches!(request, Request::DeleteSession { session } if session == "session-2")
+        }));
+        rt.update(|s, _| s.pending.clear());
+
+        rt.click("brainstorm-node-session-2");
+        rt.frame(0.0);
+        assert!(!rt.state.brainstorm.open);
+        assert_eq!(rt.state.open_session.as_deref(), Some("session-2"));
+        assert!(rt.find("conversation-header").is_some());
+
+        rt.click("session-brainstorm-button");
+        rt.frame(0.0);
+        assert!(rt.state.brainstorm.open);
+        rt.click("brainstorm-back-button");
+        rt.frame(0.0);
+        assert!(!rt.state.brainstorm.open);
+        assert_eq!(rt.state.open_session.as_deref(), Some("session-2"));
+        assert!(rt.find("conversation-header").is_some());
+    }
+
+    #[test]
+    fn mobile_session_opens_drawer_and_closes_it_from_touch() {
+        let _config = ConfigRoot::new();
+        let mut state = mobile_state(false);
+        state.open_session = Some("session-1".to_owned());
+        state.show_settings = false;
+        state.mobile_prev_open_session = Some("session-1".to_owned());
+        let mut rt = mobile_runtime(state, (393.0, 852.0));
+
+        assert!(rt.find("conversation-header").is_some());
+        assert!(rt.find("composer").is_some());
+        assert!(rt.find("mobile-sessions-button").is_some());
+
+        rt.click("mobile-sessions-button");
+        rt.frame(0.0);
+        assert!(rt.find("sidebar").is_some());
+        assert!(rt.find("mobile-drawer-close").is_some());
+
+        rt.click("mobile-drawer-close");
+        rt.frame(0.0);
+        assert!(rt.find("sidebar").is_none());
+        assert!(rt.find("conversation-header").is_some());
+    }
+
+    fn test_project(id: &str, name: &str) -> Project {
+        Project {
+            id: id.to_owned(),
+            canonical: format!("/tmp/{id}"),
+            vcs: Some("git".to_owned()),
+            name: Some(name.to_owned()),
+            icon: None,
+            commands: None,
+            time: opencode_sdk::ProjectTime {
+                created: 0,
+                updated: 0,
+                active: 0,
+                archived: None,
+            },
+            sandboxes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mobile_worktree_icon_opens_dialog_and_closes_drawer() {
+        let _config = ConfigRoot::new();
+        let mut state = mobile_state(false);
+        state.mobile_drawer_open = true;
+        state.projects = vec![test_project("p1", "Alpha")];
+        let mut rt = mobile_runtime(state, (393.0, 852.0));
+
+        assert!(rt.find("sidebar").is_some());
+        rt.click("project-worktree-new-p1");
+        rt.frame(0.0);
+        assert!(!rt.state.mobile_drawer_open);
+        assert!(rt.state.worktree_create_open);
+        assert!(rt.find("worktree-create-overlay").is_some());
+        assert!(rt.find("worktree-create-name").is_some());
+    }
+
+    #[test]
+    fn mobile_sidebar_status_uses_running_dot_and_underlines_unread_names() {
+        let _config = ConfigRoot::new();
+        let mut state = mobile_state(false);
+        state.mobile_drawer_open = true;
+        state.projects = vec![test_project("p1", "Alpha")];
+        state.expanded_projects.insert("p1".to_owned());
+
+        let mut running = test_session("running", "Working chat");
+        running.project_id = "p1".to_owned();
+        running.time.idle = None;
+        state.running = vec![running.clone()];
+
+        let mut unread = test_session("unread", "Unread chat");
+        unread.project_id = "p1".to_owned();
+        unread.time.idle = Some(2.0);
+        unread.time.viewed = Some(1.0);
+
+        let mut read = test_session("read", "Read chat");
+        read.project_id = "p1".to_owned();
+        read.time.idle = Some(1.0);
+        read.time.viewed = Some(1.0);
+
+        state.project_sessions.insert(
+            "p1".to_owned(),
+            vec![
+                ProjectSession {
+                    session: running.clone(),
+                    latest_user: None,
+                },
+                ProjectSession {
+                    session: unread,
+                    latest_user: None,
+                },
+                ProjectSession {
+                    session: read,
+                    latest_user: None,
+                },
+            ],
+        );
+        let mut rt = mobile_runtime(state, (393.0, 852.0));
+        let frame = rt.frame_snapshot(0.0);
+        let underlined = |key: &str| {
+            frame.snapshot.commands.iter().any(|command| {
+                matches!(
+                    command,
+                    rune::PaintCommand::Text(run)
+                        if run.key.as_deref() == Some(key) && run.underline.is_some()
+                )
+            })
+        };
+
+        let project_dot = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("project-status-p1"))
+            .expect("project status dot");
+        assert!(
+            project_dot.loop_phase.is_some(),
+            "project with a working session gets a blinking dot"
+        );
+        assert!(rt.find("project-name-p1").is_some());
+        assert!(underlined("project-name-p1"), "unread project name is underlined");
+        assert!(
+            underlined("project-session-p1-unread-label"),
+            "unread session name is underlined"
+        );
+        assert!(
+            !underlined("project-session-p1-read-label"),
+            "read session name is not underlined"
+        );
+        assert!(
+            !underlined("project-session-p1-running-label"),
+            "running session name is not underlined"
+        );
+
+        let running_dot = rt
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.key.as_deref() == Some("project-session-p1-running-dot")
+            })
+            .expect("running session dot");
+        assert!(running_dot.loop_phase.is_some());
+
+        for key in [
+            "project-session-p1-unread-dot",
+            "project-session-p1-read-dot",
+        ] {
+            let dot = rt
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .expect("mobile non-running dot slot");
+            assert!(dot.loop_phase.is_none(), "{key} is not blinking");
+            assert!(
+                dot.border_color.is_none(),
+                "{key} has no outline circle"
+            );
+            assert!(
+                dot.effective_fill.is_none_or(|fill| fill.a == 0.0),
+                "{key} has no filled circle"
+            );
+        }
+    }
+}

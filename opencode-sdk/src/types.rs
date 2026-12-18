@@ -3,6 +3,35 @@
 
 use serde::{Deserialize, Serialize};
 
+
+/// One event from `GET /api/event` (`V2Event`). `data` stays a JSON value so new server event
+/// variants can be ignored by clients that don't know them yet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServerEvent {
+    pub id: String,
+    #[serde(default)]
+    pub created: Option<f64>,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub location: Option<SessionLocation>,
+    #[serde(default)]
+    pub metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    pub durable: Option<EventDurable>,
+    #[serde(default)]
+    pub data: serde_json::Value,
+}
+
+/// Durable-event position: `{aggregateID, seq, version}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventDurable {
+    #[serde(rename = "aggregateID")]
+    pub aggregate_id: String,
+    pub seq: u64,
+    pub version: u64,
+}
+
 /// `GET /api/info`'s 200 body: the server's identity, connection URLs and paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InfoResponse {
@@ -112,6 +141,26 @@ pub struct UnauthorizedErrorEncoded {
     pub message: String,
 }
 
+/// A session's fork provenance (`Session.Info.fork`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionFork {
+    /// The session this session was forked from.
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    #[serde(default)]
+    pub boundary: Option<SessionForkBoundary>,
+}
+
+/// Where in the source session's history a fork was cut (`Session.Info.fork.boundary`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionForkBoundary {
+    /// `"before"` or `"through"`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+}
+
 /// One item of `GET /api/session`'s 200 body (`Session.Info`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
@@ -120,6 +169,8 @@ pub struct Session {
     pub project_id: String,
     #[serde(default, rename = "parentID")]
     pub parent_id: Option<String>,
+    #[serde(default)]
+    pub fork: Option<SessionFork>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -134,7 +185,7 @@ pub struct Session {
     pub location: SessionLocation,
     #[serde(default)]
     pub subpath: Option<String>,
-    /// Fields this crate doesn't model yet (`fork`, `revert`, `permissions`, `metadata`).
+    /// Fields this crate doesn't model yet (`revert`, `permissions`, `metadata`).
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -491,7 +542,6 @@ pub struct SkillInfo {
     pub description: Option<String>,
 }
 
-
 /// One item of `GET /api/reference`'s 200 body (`Reference.Info`); unused fields are ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReferenceInfo {
@@ -576,4 +626,124 @@ pub struct SessionCommandInput {
     pub agents: Vec<PromptAgentAttachment>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<PromptSkillAttachment>,
+}
+
+/// `Session.Revert`: the staged revert boundary on a session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RevertInfo {
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+    #[serde(default, rename = "partID")]
+    pub part_id: Option<String>,
+    #[serde(default)]
+    pub snapshot: Option<String>,
+    #[serde(default)]
+    pub files: Vec<serde_json::Value>,
+}
+
+/// `GET /api/experimental/session/{sessionID}/export`'s 200 `data`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionExport {
+    pub info: Session,
+    pub messages: Vec<SessionMessage>,
+}
+
+/// One range of session statistics, in Unix milliseconds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionStatsRange {
+    pub from: f64,
+    pub to: f64,
+}
+
+/// `GET /api/experimental/session/stats`'s 200 `data`; fields the UI doesn't use are ignored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionStats {
+    pub range: SessionStatsRange,
+    #[serde(default)]
+    pub sessions: u64,
+    #[serde(default)]
+    pub subagents: u64,
+    #[serde(default)]
+    pub prompts: u64,
+    #[serde(default)]
+    pub steps: u64,
+    pub tokens: TokenUsage,
+    pub cost: f64,
+    #[serde(default, rename = "activeDays")]
+    pub active_days: u64,
+    #[serde(default)]
+    pub streak: u64,
+    #[serde(default)]
+    pub activity: Vec<SessionStatsActivity>,
+    #[serde(default)]
+    pub models: Vec<SessionStatsModel>,
+}
+
+/// One day of session activity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStatsActivity {
+    pub date: String,
+    #[serde(default)]
+    pub steps: u64,
+}
+
+/// Per-model usage inside [`SessionStats`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionStatsModel {
+    pub model: ModelRef,
+    #[serde(default)]
+    pub steps: u64,
+    pub tokens: TokenUsage,
+    pub cost: f64,
+}
+
+/// One item of `GET /api/mcp`'s 200 `data` (`Mcp.Server`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServer {
+    pub name: String,
+    pub status: McpStatus,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default, rename = "integrationID")]
+    pub integration_id: Option<String>,
+}
+
+/// Connection state of an MCP server (`Mcp.Status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpStatus {
+    pub status: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// 404 body of session message operations: no message with that ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageNotFoundErrorEncoded {
+    #[serde(rename = "_tag")]
+    pub tag: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+    pub message: String,
+}
+
+/// 409 body of session operations while a run is active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionBusyErrorEncoded {
+    #[serde(rename = "_tag")]
+    pub tag: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub message: String,
+}
+
+/// 409 body of compaction: a conflicting compaction is already pending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictErrorEncoded {
+    #[serde(rename = "_tag")]
+    pub tag: String,
+    pub message: String,
+    #[serde(default)]
+    pub resource: Option<String>,
 }

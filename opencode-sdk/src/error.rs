@@ -3,8 +3,8 @@
 use std::fmt;
 
 use crate::types::{
-    InvalidRequestErrorEncoded, ProjectNotFoundErrorEncoded, SessionNotFoundErrorEncoded,
-    UnauthorizedErrorEncoded, WorktreeErrorEncoded,
+    InvalidRequestErrorEncoded, MessageNotFoundErrorEncoded, ProjectNotFoundErrorEncoded,
+    SessionNotFoundErrorEncoded, UnauthorizedErrorEncoded, WorktreeErrorEncoded,
 };
 
 #[derive(Debug)]
@@ -19,6 +19,12 @@ pub enum Error {
     UnauthorizedError(UnauthorizedErrorEncoded),
     /// 404 on a session operation: no session with that ID.
     SessionNotFound(SessionNotFoundErrorEncoded),
+    /// 404 on a session message operation: no message with that ID.
+    MessageNotFound(MessageNotFoundErrorEncoded),
+    /// 409: the session is running and cannot be changed right now.
+    SessionBusy(String),
+    /// 409: the requested operation conflicts with an existing one.
+    Conflict(String),
     /// 404 on a worktree operation: no project with that ID.
     ProjectNotFound(ProjectNotFoundErrorEncoded),
     /// 400 on a worktree operation: the worktree could not be created or removed.
@@ -35,6 +41,9 @@ impl fmt::Display for Error {
             Self::InvalidRequestError(e) => write!(f, "invalid request: {}", e.message),
             Self::UnauthorizedError(e) => write!(f, "unauthorized: {}", e.message),
             Self::SessionNotFound(e) => write!(f, "session not found: {}", e.message),
+            Self::MessageNotFound(e) => write!(f, "message not found: {}", e.message),
+            Self::SessionBusy(message) => write!(f, "session busy: {message}"),
+            Self::Conflict(message) => write!(f, "conflict: {message}"),
             Self::ProjectNotFound(e) => write!(f, "project not found: {}", e.message),
             Self::Worktree(e) => write!(f, "worktree error: {}", e.data.message),
             Self::UnexpectedStatus { status, body } => {
@@ -52,6 +61,9 @@ impl std::error::Error for Error {
             Self::InvalidRequestError(_)
             | Self::UnauthorizedError(_)
             | Self::SessionNotFound(_)
+            | Self::MessageNotFound(_)
+            | Self::SessionBusy(_)
+            | Self::Conflict(_)
             | Self::ProjectNotFound(_)
             | Self::Worktree(_)
             | Self::UnexpectedStatus { .. } => None,

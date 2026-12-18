@@ -5,6 +5,7 @@
 //! prompts, commands, session selection and worktrees.
 
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
 
 use base64::Engine as _;
 use serde::de::DeserializeOwned;
@@ -12,12 +13,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
 use crate::types::{
-    AgentInfo, CommandInfo, CreateSessionInput, CreateWorktreeInput, FileSystemEntry,
-    FileSystemKind, InfoResponse, InvalidRequestErrorEncoded, MessageKind, MessageOrder, ModelInfo,
-    ModelRef, Project, ProjectNotFoundErrorEncoded, ProviderInfo, ReferenceInfo, Session,
-    SessionActive, SessionCommandInput, SessionContextUsage, SessionMessage, SessionMessagesPage,
-    SessionNotFoundErrorEncoded, SessionPromptInput, SessionsPage, SkillInfo,
-    UnauthorizedErrorEncoded, Worktree, WorktreeErrorEncoded,
+    AgentInfo, CommandInfo, ConflictErrorEncoded, CreateSessionInput, CreateWorktreeInput,
+    FileSystemEntry, FileSystemKind, InfoResponse, InvalidRequestErrorEncoded, McpServer,
+    MessageKind, MessageNotFoundErrorEncoded, MessageOrder, ModelInfo, ModelRef, Project,
+    ProjectNotFoundErrorEncoded, ProviderInfo, ReferenceInfo, RevertInfo, Session, SessionActive,
+    SessionBusyErrorEncoded, SessionCommandInput, SessionContextUsage, SessionExport,
+    SessionMessage, SessionMessagesPage, SessionNotFoundErrorEncoded, SessionPromptInput,
+    ServerEvent, SessionStats, SessionsPage, SkillInfo, UnauthorizedErrorEncoded, Worktree,
+    WorktreeErrorEncoded,
 };
 
 /// Filters for `GET /api/session`.
@@ -80,6 +83,53 @@ pub struct MessageQuery {
     pub kind: Option<MessageKind>,
 }
 
+/// Blocking SSE reader for `GET /api/event`. Comments/heartbeats are skipped; each
+/// `next_event` call returns the next JSON event, or `None` when the server closes the stream.
+pub struct EventStream {
+    reader: BufReader<ureq::BodyReader<'static>>,
+}
+
+impl EventStream {
+    fn new(reader: ureq::BodyReader<'static>) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+        }
+    }
+
+    pub fn next_event(&mut self) -> Result<Option<ServerEvent>, Error> {
+        let mut data = String::new();
+        loop {
+            let mut line = Vec::new();
+            let read = self.reader.read_until(b'\n', &mut line).map_err(|error| {
+                Error::Transport(ureq::Error::Io(error))
+            })?;
+            if read == 0 {
+                return Ok(None);
+            }
+            let text = String::from_utf8_lossy(&line);
+            let text = text.trim_end_matches(['\r', '\n']);
+            if text.is_empty() {
+                if data.is_empty() {
+                    continue;
+                }
+                let event = serde_json::from_str::<ServerEvent>(data.trim_end())
+                    .map_err(Error::Decode)?;
+                return Ok(Some(event));
+            }
+            if text.starts_with(':') {
+                continue;
+            }
+            if let Some(rest) = text.strip_prefix("data:") {
+                let rest = rest.strip_prefix(' ').unwrap_or(rest);
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(rest);
+            }
+        }
+    }
+}
+
 /// A client for one OpenCode server.
 #[derive(Clone)]
 pub struct OpencodeClient {
@@ -140,6 +190,45 @@ impl OpencodeClient {
             )),
             status => Err(Error::UnexpectedStatus { status, body }),
         }
+    }
+
+    /// `GET /api/event`: open the global SSE event stream. The caller reads events until the
+    /// stream ends; the server sends `server.connected` first and then events/heartbeats.
+    pub fn event_stream(&self) -> Result<EventStream, Error> {
+        self.event_stream_types(&[])
+    }
+
+    /// Like [`event_stream`](Self::event_stream), but asks the server to send only `types`
+    /// (plus the initial `server.connected` event). Repeated `types=` query parameters are used.
+    pub fn event_stream_types(&self, types: &[&str]) -> Result<EventStream, Error> {
+        let mut request = self.agent.get(format!("{}/api/event", self.base));
+        for kind in types {
+            request = request.query("types", *kind);
+        }
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.call().map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            let body = response
+                .body_mut()
+                .read_to_string()
+                .map_err(Error::Transport)?;
+            return match status {
+                400 => Err(Error::InvalidRequestError(
+                    serde_json::from_str::<InvalidRequestErrorEncoded>(&body)
+                        .map_err(Error::Decode)?,
+                )),
+                401 => Err(Error::UnauthorizedError(
+                    serde_json::from_str::<UnauthorizedErrorEncoded>(&body)
+                        .map_err(Error::Decode)?,
+                )),
+                status => Err(Error::UnexpectedStatus { status, body }),
+            };
+        }
+        let (_, body) = response.into_parts();
+        Ok(EventStream::new(body.into_reader()))
     }
 
     /// `GET /api/project`: known projects, archived ones excluded. 400 and 401 as [`Error`].
@@ -402,10 +491,7 @@ impl OpencodeClient {
     /// `GET /api/experimental/session/{sessionID}/context/usage`
     /// (`experimental.session.contextUsage`): token usage against the context window. 404 is
     /// [`Error::SessionNotFound`].
-    pub fn session_context_usage(
-        &self,
-        session_id: &str,
-    ) -> Result<SessionContextUsage, Error> {
+    pub fn session_context_usage(&self, session_id: &str) -> Result<SessionContextUsage, Error> {
         #[derive(Deserialize)]
         struct GotContextUsage {
             data: SessionContextUsage,
@@ -488,6 +574,24 @@ impl OpencodeClient {
         }
     }
 
+    /// `GET /api/session/{sessionID}/message/{messageID}` (`session.message.get`): one message.
+    pub fn session_message_get(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<SessionMessage, Error> {
+        #[derive(Deserialize)]
+        struct MessageEnvelope {
+            data: SessionMessage,
+        }
+
+        let envelope: MessageEnvelope = self.get_api(
+            &format!("/api/session/{session_id}/message/{message_id}"),
+            &[],
+        )?;
+        Ok(envelope.data)
+    }
+
     /// `GET /api/session/{sessionID}/message` (`session.message.list`): all messages, paged
     /// backwards from the newest, returned oldest first so they can be appended to a transcript.
     pub fn session_messages(&self, session_id: &str) -> Result<Vec<SessionMessage>, Error> {
@@ -525,11 +629,7 @@ impl OpencodeClient {
         session_id: &str,
         input: &SessionPromptInput,
     ) -> Result<(), Error> {
-        self.post_session_input(
-            &format!("/api/session/{session_id}/prompt"),
-            input,
-            200,
-        )
+        self.post_session_input(&format!("/api/session/{session_id}/prompt"), input, 200)
     }
 
     /// `POST /api/session/{sessionID}/command` (`session.command`): runs a named command in the
@@ -539,11 +639,7 @@ impl OpencodeClient {
         session_id: &str,
         input: &SessionCommandInput,
     ) -> Result<(), Error> {
-        self.post_session_input(
-            &format!("/api/session/{session_id}/command"),
-            input,
-            204,
-        )
+        self.post_session_input(&format!("/api/session/{session_id}/command"), input, 204)
     }
 
     /// `POST /api/session/{sessionID}/agent` (`session.switchAgent`): changes the agent the
@@ -563,11 +659,7 @@ impl OpencodeClient {
 
     /// `POST /api/session/{sessionID}/model` (`session.switchModel`): changes the model and
     /// optional thinking variant the session uses from its next model call on. Returns 204.
-    pub fn session_switch_model(
-        &self,
-        session_id: &str,
-        model: &ModelRef,
-    ) -> Result<(), Error> {
+    pub fn session_switch_model(&self, session_id: &str, model: &ModelRef) -> Result<(), Error> {
         #[derive(Serialize)]
         struct Body<'a> {
             model: &'a ModelRef,
@@ -823,6 +915,273 @@ impl OpencodeClient {
         }
     }
 
+    /// `PATCH /api/session/{sessionID}` (`session.update`): renames the session. An empty title
+    /// asks the server to generate one. 204 becomes `()`.
+    pub fn session_update_title(&self, session_id: &str, title: &str) -> Result<(), Error> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            title: &'a str,
+        }
+
+        let mut request = self
+            .agent
+            .patch(format!("{}/api/session/{session_id}", self.base));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request
+            .send_json(&Body { title })
+            .map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            204 => Ok(()),
+            400 => Err(Error::InvalidRequestError(
+                serde_json::from_str::<InvalidRequestErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            404 => Err(decode_not_found(&body, status)),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `POST /api/session/{sessionID}/fork` (`session.fork`): creates a child session with the
+    /// parent's history before `before`, or the full history when `before` is `None`.
+    pub fn session_fork(&self, session_id: &str, before: Option<&str>) -> Result<Session, Error> {
+        #[derive(Deserialize)]
+        struct ForkedSession {
+            data: Session,
+        }
+
+        #[derive(Serialize)]
+        struct Body<'a> {
+            before: Option<&'a str>,
+        }
+
+        let mut request = self
+            .agent
+            .post(format!("{}/api/session/{session_id}/fork", self.base));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request
+            .send_json(&Body { before })
+            .map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            200 => serde_json::from_str::<ForkedSession>(&body)
+                .map(|forked| forked.data)
+                .map_err(Error::Decode),
+            400 => Err(decode_invalid_request(&body)),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            404 => Err(decode_not_found(&body, status)),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `POST /api/session/{sessionID}/revert/stage` (`session.revert.stage`): stages a reversible
+    /// revert boundary at `message_id`. Returns the staged revert state.
+    pub fn session_revert_stage(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        files: Option<bool>,
+    ) -> Result<RevertInfo, Error> {
+        #[derive(Deserialize)]
+        struct StagedRevert {
+            data: RevertInfo,
+        }
+
+        #[derive(Serialize)]
+        struct Body<'a> {
+            #[serde(rename = "messageID")]
+            message_id: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            files: Option<bool>,
+        }
+
+        let mut request = self.agent.post(format!(
+            "{}/api/session/{session_id}/revert/stage",
+            self.base
+        ));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request
+            .send_json(&Body { message_id, files })
+            .map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            200 => serde_json::from_str::<StagedRevert>(&body)
+                .map(|staged| staged.data)
+                .map_err(Error::Decode),
+            400 => Err(decode_invalid_request(&body)),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            404 => Err(decode_not_found(&body, status)),
+            409 => Err(decode_busy(&body)),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `DELETE /api/session/{sessionID}/revert` (`session.revert.clear`): clears a staged revert.
+    pub fn session_revert_clear(&self, session_id: &str) -> Result<(), Error> {
+        let mut request = self
+            .agent
+            .delete(format!("{}/api/session/{session_id}/revert", self.base));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.call().map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            204 => Ok(()),
+            400 => Err(decode_invalid_request(&body)),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            404 => Err(decode_not_found(&body, status)),
+            409 => Err(decode_busy(&body)),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `POST /api/session/{sessionID}/revert/commit` (`session.revert.commit`): commits the
+    /// staged revert and drops the reverted messages.
+    pub fn session_revert_commit(&self, session_id: &str) -> Result<(), Error> {
+        let mut request = self.agent.post(format!(
+            "{}/api/session/{session_id}/revert/commit",
+            self.base
+        ));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request
+            .send_json(&serde_json::json!({}))
+            .map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            204 => Ok(()),
+            400 => Err(decode_invalid_request(&body)),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            404 => Err(decode_not_found(&body, status)),
+            409 => Err(decode_busy(&body)),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `POST /api/session/{sessionID}/compact` (`session.compact`): queues a summary of the
+    /// session's history. Returns once queued (200).
+    pub fn session_compact(&self, session_id: &str) -> Result<(), Error> {
+        let mut request = self
+            .agent
+            .post(format!("{}/api/session/{session_id}/compact", self.base));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request
+            .send_json(&serde_json::json!({}))
+            .map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            200 => Ok(()),
+            400 => Err(decode_invalid_request(&body)),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            404 => Err(decode_not_found(&body, status)),
+            409 => Err(decode_conflict(&body)),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `GET /api/experimental/session/{sessionID}/export`
+    /// (`experimental.session.export`): the complete projected session transcript.
+    pub fn session_export(&self, session_id: &str) -> Result<SessionExport, Error> {
+        #[derive(Deserialize)]
+        struct ExportEnvelope {
+            data: SessionExport,
+        }
+
+        let mut request = self.agent.get(format!(
+            "{}/api/experimental/session/{session_id}/export",
+            self.base
+        ));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.call().map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            200 => serde_json::from_str::<ExportEnvelope>(&body)
+                .map(|export| export.data)
+                .map_err(Error::Decode),
+            400 => Err(decode_invalid_request(&body)),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            404 => Err(decode_not_found(&body, status)),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `GET /api/experimental/session/stats` (`experimental.session.stats`): aggregated usage
+    /// statistics, optionally narrowed to one project.
+    pub fn session_stats(&self, project: Option<&str>) -> Result<SessionStats, Error> {
+        #[derive(Deserialize)]
+        struct StatsEnvelope {
+            data: SessionStats,
+        }
+
+        let mut params = Vec::new();
+        if let Some(project) = project {
+            params.push(("project", project.to_owned()));
+        }
+        params.push(("tools", "none".to_owned()));
+        let envelope: StatsEnvelope = self.get_api("/api/experimental/session/stats", &params)?;
+        Ok(envelope.data)
+    }
+
+    /// `GET /api/mcp` (`mcp.list`): configured MCP servers and their connection state.
+    pub fn mcp_list(&self, directory: Option<&str>) -> Result<Vec<McpServer>, Error> {
+        let params = location_params(directory);
+        self.get_list("/api/mcp", &params)
+    }
+
     fn collect_sessions(
         &self,
         first_query: impl IntoIterator<Item = (&'static str, String)>,
@@ -866,6 +1225,59 @@ impl OpencodeClient {
             )),
             status => Err(Error::UnexpectedStatus { status, body }),
         }
+    }
+}
+
+fn decode_invalid_request(body: &str) -> Error {
+    match serde_json::from_str::<InvalidRequestErrorEncoded>(body) {
+        Ok(error) => Error::InvalidRequestError(error),
+        Err(error) => Error::Decode(error),
+    }
+}
+
+fn decode_not_found(body: &str, status: u16) -> Error {
+    if let Ok(error) = serde_json::from_str::<MessageNotFoundErrorEncoded>(body)
+        && error.tag == "MessageNotFoundError"
+    {
+        return Error::MessageNotFound(error);
+    }
+    if let Ok(error) = serde_json::from_str::<SessionNotFoundErrorEncoded>(body)
+        && error.tag == "SessionNotFoundError"
+    {
+        return Error::SessionNotFound(error);
+    }
+    Error::UnexpectedStatus {
+        status,
+        body: body.to_owned(),
+    }
+}
+
+fn decode_busy(body: &str) -> Error {
+    if let Ok(error) = serde_json::from_str::<SessionBusyErrorEncoded>(body)
+        && error.tag == "SessionBusyError"
+    {
+        return Error::SessionBusy(error.message);
+    }
+    Error::UnexpectedStatus {
+        status: 409,
+        body: body.to_owned(),
+    }
+}
+
+fn decode_conflict(body: &str) -> Error {
+    if let Ok(error) = serde_json::from_str::<ConflictErrorEncoded>(body)
+        && error.tag == "ConflictError"
+    {
+        return Error::Conflict(error.message);
+    }
+    if let Ok(error) = serde_json::from_str::<SessionBusyErrorEncoded>(body)
+        && error.tag == "SessionBusyError"
+    {
+        return Error::SessionBusy(error.message);
+    }
+    Error::UnexpectedStatus {
+        status: 409,
+        body: body.to_owned(),
     }
 }
 
