@@ -13502,6 +13502,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 /// Launches the desktop client using the local OpenCode server on `127.0.0.1:4096`.
 pub fn run_desktop() {
+    rune::set_app_icon(include_bytes!("../../icon.png").to_vec())
+        .expect("embedded app icon must be a valid PNG");
     let password = std::env::var("OPENCODE_SERVER_PASSWORD")
         .ok()
         .or_else(opencode_sdk::local_service_password)

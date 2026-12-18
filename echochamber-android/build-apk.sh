@@ -63,7 +63,9 @@ OUT="$ROOT/target/android/$PKG/$ABI"
 rm -rf "$OUT"
 mkdir -p "$OUT/dex" "$OUT/apk/lib/$ABI"
 
-"$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest "$ROOT/echochamber-android/AndroidManifest.xml" -o "$OUT/unaligned.apk"
+RES_DIR="$ROOT/echochamber-android/res"
+"$BUILD_TOOLS/aapt2" compile --dir "$RES_DIR" -o "$OUT/resources.zip"
+"$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest "$ROOT/echochamber-android/AndroidManifest.xml" -o "$OUT/unaligned.apk" "$OUT/resources.zip"
 
 KOTLIN_HOME="$(cd "$(dirname "$(command -v kotlinc)")/.." && pwd)"
 KOTLIN_STDLIB="$KOTLIN_HOME/lib/kotlin-stdlib.jar"
