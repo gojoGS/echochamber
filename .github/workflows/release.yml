@@ -1,0 +1,166 @@
+name: Release
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Compute next major version
+        id: next
+        shell: bash
+        run: |
+          set -euo pipefail
+          latest="$(git tag -l 'v*' | sed -nE 's/^v([0-9]+)$/\1/p' | sort -n | tail -n 1 || true)"
+          version=$(( ${latest:-0} + 1 ))
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Next release: v$version"
+
+  android:
+    needs: version
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, x86_64]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-${{ matrix.abi }}
+          cache-on-failure: true
+      - name: Install Kotlin compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -sSL -o /tmp/kotlin-compiler.zip \
+            https://github.com/JetBrains/kotlin/releases/download/v2.1.20/kotlin-compiler-2.1.20.zip
+          unzip -q /tmp/kotlin-compiler.zip -d "$HOME/.local"
+          echo "$HOME/.local/kotlinc/bin" >> "$GITHUB_PATH"
+      - name: Decode release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 secret is not configured"
+            exit 1
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+      - name: Build signed release APK
+        env:
+          APP_VERSION: ${{ needs.version.outputs.version }}
+          APP_VERSION_CODE: ${{ needs.version.outputs.version }}
+          ANDROID_KEYSTORE: ${{ runner.temp }}/release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          abi="${{ matrix.abi }}"
+          ./echochamber-android/build-apk.sh "$abi"
+          apk="target/android/echochamber-android/$abi/echochamber-${APP_VERSION}-${abi}-release.apk"
+          test -f "$apk"
+          build_tools="$(ls -1d "${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"/build-tools/* | sort -V | tail -n 1)"
+          "$build_tools/apksigner" verify --print-certs "$apk"
+          mkdir -p dist
+          cp "$apk" "dist/echochamber-${APP_VERSION}-${abi}-release.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ matrix.abi }}
+          path: dist/*.apk
+
+  desktop:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: desktop-linux
+          cache-on-failure: true
+      - name: Build desktop app
+        run: cargo build --release --locked -p echochamber-desktop
+      - name: Package desktop app
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="echochamber-${VERSION}-linux-x86_64"
+          mkdir -p \
+            "dist/${name}/bin" \
+            "dist/${name}/share/applications" \
+            "dist/${name}/share/icons/hicolor/512x512/apps"
+          install -m 0755 target/release/echochamber-desktop "dist/${name}/bin/echochamber"
+          install -m 0644 icon.png "dist/${name}/share/icons/hicolor/512x512/apps/echochamber.png"
+          cat > "dist/${name}/share/applications/echochamber.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=EchoChamber
+          Comment=OpenCode client
+          Exec=echochamber
+          Icon=echochamber
+          Terminal=false
+          Categories=Development;
+          EOF
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-linux-x86_64
+          path: dist/*.tar.gz
+
+  release:
+    needs: [version, android, desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh dist
+          tag="v${VERSION}"
+          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "::error::Release $tag already exists"
+            exit 1
+          fi
+          gh release create "$tag" dist/* \
+            --repo "${{ github.repository }}" \
+            --target "$GITHUB_SHA" \
+            --title "EchoChamber ${VERSION}" \
+            --generate-notes

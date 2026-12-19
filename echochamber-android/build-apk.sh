@@ -54,7 +54,8 @@ fi
 
 PKG="echochamber-android"
 LIB_STEM="echochamber_android"
-VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' "$ROOT/echochamber-android/Cargo.toml")"
+VERSION="${APP_VERSION:-$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' "$ROOT/echochamber-android/Cargo.toml")}"
+VERSION_CODE="${APP_VERSION_CODE:-$(awk -F'"' '/android:versionCode=/{print $2; exit}' "$ROOT/echochamber-android/AndroidManifest.xml")}"
 
 cargo build --release --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p "$PKG"
 SO="$ROOT/target/$TARGET/release/lib${LIB_STEM}.so"
@@ -65,10 +66,20 @@ mkdir -p "$OUT/dex" "$OUT/apk/lib/$ABI"
 
 RES_DIR="$ROOT/echochamber-android/res"
 "$BUILD_TOOLS/aapt2" compile --dir "$RES_DIR" -o "$OUT/resources.zip"
-"$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest "$ROOT/echochamber-android/AndroidManifest.xml" -o "$OUT/unaligned.apk" "$OUT/resources.zip"
+"$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest "$ROOT/echochamber-android/AndroidManifest.xml" \
+  --replace-version --version-code "$VERSION_CODE" --version-name "$VERSION" \
+  -o "$OUT/unaligned.apk" "$OUT/resources.zip"
 
-KOTLIN_HOME="$(cd "$(dirname "$(command -v kotlinc)")/.." && pwd)"
-KOTLIN_STDLIB="$KOTLIN_HOME/lib/kotlin-stdlib.jar"
+KOTLINC_BIN="$(command -v kotlinc)"
+KOTLIN_HOME="$(cd "$(dirname "$KOTLINC_BIN")/.." && pwd)"
+if [ -f "$KOTLIN_HOME/lib/kotlin-stdlib.jar" ]; then
+  KOTLIN_STDLIB="$KOTLIN_HOME/lib/kotlin-stdlib.jar"
+elif [ -f "$KOTLIN_HOME/libexec/lib/kotlin-stdlib.jar" ]; then
+  KOTLIN_STDLIB="$KOTLIN_HOME/libexec/lib/kotlin-stdlib.jar"
+else
+  echo "kotlin-stdlib.jar not found under $KOTLIN_HOME" >&2
+  exit 1
+fi
 kotlinc -cp "$ANDROID_JAR" -jvm-target 11 -d "$OUT/classes.jar" "$RUNE_DIR"/crates/rune/android/src/main/java/dev/rune/*.kt
 "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" "$OUT/classes.jar" "$KOTLIN_STDLIB" >/dev/null 2>&1
 
@@ -78,13 +89,25 @@ cp "$OUT"/dex/classes*.dex "$OUT/apk/"
 
 "$BUILD_TOOLS/zipalign" -f -P 16 4 "$OUT/unaligned.apk" "$OUT/aligned.apk"
 "$BUILD_TOOLS/zipalign" -c -P 16 4 "$OUT/aligned.apk"
-KEYSTORE="$ROOT/target/android/echochamber-debug.keystore"
-mkdir -p "$(dirname "$KEYSTORE")"
-if [ ! -f "$KEYSTORE" ]; then
-  keytool -genkeypair -noprompt -keystore "$KEYSTORE" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=EchoChamber Debug,O=EchoChamber,C=US" >/dev/null 2>&1
-fi
 
 APK="$OUT/echochamber-$VERSION-$ABI-release.apk"
-"$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android --out "$APK" "$OUT/aligned.apk"
+if [ -n "${ANDROID_KEYSTORE:-}" ]; then
+  : "${ANDROID_KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD is required when ANDROID_KEYSTORE is set}"
+  : "${ANDROID_KEY_ALIAS:?ANDROID_KEY_ALIAS is required when ANDROID_KEYSTORE is set}"
+  : "${ANDROID_KEY_PASSWORD:?ANDROID_KEY_PASSWORD is required when ANDROID_KEYSTORE is set}"
+  "$BUILD_TOOLS/apksigner" sign \
+    --ks "$ANDROID_KEYSTORE" \
+    --ks-key-alias "$ANDROID_KEY_ALIAS" \
+    --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+    --key-pass env:ANDROID_KEY_PASSWORD \
+    --out "$APK" "$OUT/aligned.apk"
+else
+  KEYSTORE="$ROOT/target/android/echochamber-debug.keystore"
+  mkdir -p "$(dirname "$KEYSTORE")"
+  if [ ! -f "$KEYSTORE" ]; then
+    keytool -genkeypair -noprompt -keystore "$KEYSTORE" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=EchoChamber Debug,O=EchoChamber,C=US" >/dev/null 2>&1
+  fi
+  "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android --out "$APK" "$OUT/aligned.apk"
+fi
 "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
 ls -lh "$APK"
