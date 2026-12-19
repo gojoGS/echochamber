@@ -4407,7 +4407,6 @@ fn remove_session(s: &mut State, session_id: &str) -> bool {
         changed = true;
     }
     s.brainstorm.usage.remove(session_id);
-    s.brainstorm.positions.remove(session_id);
     for items in s.project_sessions.values_mut() {
         let before = items.len();
         items.retain(|item| item.session.id != session_id);
@@ -5457,19 +5456,15 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 let session = *session;
                 let session_id = session.id.clone();
                 remember_session_meta(s, &session);
-                if let Some(pending) = s.brainstorm.pending_fork.take() {
-                    s.brainstorm
-                        .positions
-                        .insert(session_id.clone(), pending.position);
-                    if s.brainstorm.loaded
-                        && !s
-                            .brainstorm
-                            .sessions
-                            .iter()
-                            .any(|item| item.id == session_id)
-                    {
-                        s.brainstorm.sessions.push(session.clone());
-                    }
+                if s.brainstorm.pending_fork.take().is_some()
+                    && s.brainstorm.loaded
+                    && !s
+                        .brainstorm
+                        .sessions
+                        .iter()
+                        .any(|item| item.id == session_id)
+                {
+                    s.brainstorm.sessions.push(session.clone());
                 }
                 open_session(s, session_id);
                 s.notice = Some("Forked session".to_owned());

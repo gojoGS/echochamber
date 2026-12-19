@@ -3791,15 +3791,6 @@ fn headless_brainstorm_graph_navigates_and_forks_by_ctrl_drag() {
         matches!(request, Request::ForkSession { session, before: None } if session == "s1")
     }));
     assert!(rt.state.brainstorm.pending_fork.is_some());
-    let source_placement = crate::brainstorm::brainstorm_layout(
-        &rt.state.brainstorm.sessions,
-        &rt.state.brainstorm.positions,
-    )
-    .0
-    .into_iter()
-    .find(|placement| placement.id == "s1")
-    .expect("source placement");
-    let expected_position = [source_placement.x + 120.0, source_placement.y + 40.0];
 
     let mut forked = session("s3", "Canvas fork");
     forked.fork = Some(SessionFork {
@@ -3818,15 +3809,26 @@ fn headless_brainstorm_graph_navigates_and_forks_by_ctrl_drag() {
     assert!(!rt.state.brainstorm.open, "forking opens the conversation view");
     assert_eq!(rt.state.open_session.as_deref(), Some("s3"));
     assert!(rt.state.brainstorm.pending_fork.is_none());
-    let stored = rt
-        .state
-        .brainstorm
-        .positions
-        .get("s3")
-        .copied()
-        .expect("forked node position is remembered");
-    assert!((stored[0] - expected_position[0]).abs() < 1.0);
-    assert!((stored[1] - expected_position[1]).abs() < 1.0);
+
+    // The drop point is only a visual preview; the forked node joins the source's children
+    // and the tree layout places it without keeping the dropped coordinates.
+    let (placements, _, _) =
+        crate::brainstorm::brainstorm_layout(&rt.state.brainstorm.sessions);
+    let placement = |id: &str| {
+        placements
+            .iter()
+            .find(|placement| placement.id == id)
+            .unwrap_or_else(|| panic!("placement for {id}"))
+    };
+    let root = placement("s1");
+    let branch = placement("s2");
+    let fork = placement("s3");
+    assert_eq!(branch.depth, 1);
+    assert_eq!(fork.depth, 1);
+    assert!(branch.x > root.x && fork.x > root.x);
+    assert_eq!(branch.x, fork.x);
+    assert_eq!(branch.y, root.y, "first child aligns with the root");
+    assert!(fork.y > branch.y, "later sibling stacks below the first subtree");
 }
 
 #[test]
@@ -3991,19 +3993,107 @@ fn brainstorm_layout_places_nested_forks_by_depth() {
             ("s2".to_owned(), "s3".to_owned())
         ]
     );
-    let (placements, width, height) =
-        crate::brainstorm::brainstorm_layout(&sessions, &HashMap::new());
+    let (placements, width, height) = crate::brainstorm::brainstorm_layout(&sessions);
     let depth = |id: &str| {
         placements
             .iter()
             .find(|placement| placement.id == id)
             .map(|placement| placement.depth)
     };
+    let placement = |id: &str| {
+        placements
+            .iter()
+            .find(|placement| placement.id == id)
+            .unwrap_or_else(|| panic!("placement for {id}"))
+    };
     assert_eq!(depth("s1"), Some(0));
     assert_eq!(depth("s2"), Some(1));
     assert_eq!(depth("s3"), Some(2));
+    assert_eq!(placement("s1").y, placement("s2").y);
+    assert_eq!(placement("s2").y, placement("s3").y);
+    assert!(placement("s1").x < placement("s2").x);
+    assert!(placement("s2").x < placement("s3").x);
     assert!(width > 3.0 * 248.0);
     assert!(height > 104.0);
+}
+
+#[test]
+fn brainstorm_layout_aligns_first_child_and_stacks_siblings_below_subtrees() {
+    let mut root = session("r", "Root");
+    root.time.updated = 10.0;
+    let mut a = session("a", "A");
+    a.fork = Some(SessionFork {
+        session_id: "r".to_owned(),
+        boundary: None,
+    });
+    a.time.updated = 30.0;
+    let mut a1 = session("a1", "A1");
+    a1.fork = Some(SessionFork {
+        session_id: "a".to_owned(),
+        boundary: None,
+    });
+    a1.time.updated = 32.0;
+    let mut a2 = session("a2", "A2");
+    a2.fork = Some(SessionFork {
+        session_id: "a".to_owned(),
+        boundary: None,
+    });
+    a2.time.updated = 31.0;
+    let mut a2a = session("a2a", "A2a");
+    a2a.fork = Some(SessionFork {
+        session_id: "a2".to_owned(),
+        boundary: None,
+    });
+    a2a.time.updated = 33.0;
+    let mut b = session("b", "B");
+    b.fork = Some(SessionFork {
+        session_id: "r".to_owned(),
+        boundary: None,
+    });
+    b.time.updated = 20.0;
+    let mut b1 = session("b1", "B1");
+    b1.fork = Some(SessionFork {
+        session_id: "b".to_owned(),
+        boundary: None,
+    });
+    b1.time.updated = 34.0;
+    let sessions = vec![root, a, a1, a2, a2a, b, b1];
+    let (placements, _, _) = crate::brainstorm::brainstorm_layout(&sessions);
+    let placement = |id: &str| {
+        placements
+            .iter()
+            .find(|placement| placement.id == id)
+            .unwrap_or_else(|| panic!("placement for {id}"))
+    };
+    let (r, a, a1, a2, a2a, b, b1) = (
+        placement("r"),
+        placement("a"),
+        placement("a1"),
+        placement("a2"),
+        placement("a2a"),
+        placement("b"),
+        placement("b1"),
+    );
+    assert_eq!(a.y, r.y, "first child starts on the root row");
+    assert_eq!(a1.y, a.y, "first child starts on its parent's row");
+    assert!(a2.y > a1.y, "second child starts below the first subtree");
+    assert_eq!(a2a.y, a2.y, "grandchild aligns with its parent");
+    assert!(b.y > a2.y, "later sibling starts below the whole A subtree");
+    assert_eq!(b1.y, b.y, "B's first child aligns with B");
+    assert_eq!(a.x, b.x);
+    assert_eq!(a1.x, a2.x);
+    assert_eq!(a1.x, b1.x);
+    for (index, left) in placements.iter().enumerate() {
+        for right in &placements[index + 1..] {
+            let overlap = (left.x - right.x).abs() < 248.0
+                && (left.y - right.y).abs() < 104.0;
+            assert!(
+                !overlap,
+                "{} overlaps {}: {left:?} vs {right:?}",
+                left.id, right.id
+            );
+        }
+    }
 }
 #[test]
 fn headless_markdown_references_resolve_universally() {

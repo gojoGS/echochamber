@@ -22,8 +22,6 @@ pub(crate) struct BrainstormState {
     pub error: Option<String>,
     pub sessions: Vec<Session>,
     pub usage: HashMap<String, SessionContextUsage>,
-    /// Canvas positions chosen for sessions dropped by a canvas fork gesture.
-    pub positions: HashMap<String, [f32; 2]>,
     /// Session whose connected fork component is shown; `None` shows every loaded session.
     pub focus: Option<String>,
     pub drag: Option<BrainstormDrag>,
@@ -189,7 +187,6 @@ pub(crate) fn brainstorm_visible_sessions(
 
 pub(crate) fn brainstorm_layout(
     sessions: &[Session],
-    custom: &HashMap<String, [f32; 2]>,
 ) -> (Vec<BrainstormPlacement>, f32, f32) {
     let count = sessions.len();
     if count == 0 {
@@ -236,69 +233,63 @@ pub(crate) fn brainstorm_layout(
 
     let mut visited = vec![false; count];
     let mut depth = vec![0usize; count];
-    let mut row = vec![0.0f32; count];
-    let mut next_row = 0usize;
+    let mut row = vec![0usize; count];
     fn place(
         index: usize,
         level: usize,
+        start_row: usize,
         children: &[Vec<usize>],
         visited: &mut [bool],
         depth: &mut [usize],
-        row: &mut [f32],
-        next_row: &mut usize,
-    ) -> f32 {
+        row: &mut [usize],
+    ) -> usize {
         if visited[index] {
             return row[index];
         }
         visited[index] = true;
         depth[index] = level;
-        let kids = &children[index];
-        let placed = if kids.is_empty() {
-            let row_index = *next_row;
-            *next_row += 1;
-            row_index as f32
-        } else {
-            let mut total = 0.0;
-            let mut placed_kids = 0usize;
-            for &kid in kids {
-                if !visited[kid] {
-                    total += place(kid, level + 1, children, visited, depth, row, next_row);
-                    placed_kids += 1;
-                }
+        row[index] = start_row;
+        let mut bottom = start_row;
+        let mut first = true;
+        for &kid in &children[index] {
+            if visited[kid] {
+                continue;
             }
-            if placed_kids == 0 {
-                let row_index = *next_row;
-                *next_row += 1;
-                row_index as f32
-            } else {
-                total / placed_kids as f32
-            }
-        };
-        row[index] = placed;
-        placed
+            let child_start = if first { start_row } else { bottom + 1 };
+            first = false;
+            let child_bottom = place(kid, level + 1, child_start, children, visited, depth, row);
+            bottom = bottom.max(child_bottom);
+        }
+        bottom
     }
+    let mut next_row = 0usize;
     for &root in &roots {
-        place(
+        if visited[root] {
+            continue;
+        }
+        let bottom = place(
             root,
             0,
+            next_row,
             &children,
             &mut visited,
             &mut depth,
             &mut row,
-            &mut next_row,
         );
+        next_row = bottom + 1;
     }
     for index in 0..count {
         if !visited[index] {
-            place(
+            let bottom = place(
                 index,
                 0,
+                next_row,
                 &children,
                 &mut visited,
                 &mut depth,
                 &mut row,
-                &mut next_row,
             );
+            next_row = bottom + 1;
         }
     }
 
@@ -306,12 +297,8 @@ pub(crate) fn brainstorm_layout(
     let mut max_x = 0.0f32;
     let mut max_y = 0.0f32;
     for index in 0..count {
-        let default_x = PAD + depth[index] as f32 * (NODE_W + GAP_X);
-        let default_y = PAD + row[index] * (NODE_H + GAP_Y);
-        let (x, y) = custom
-            .get(&sessions[index].id)
-            .map(|position| (position[0], position[1]))
-            .unwrap_or((default_x, default_y));
+        let x = PAD + depth[index] as f32 * (NODE_W + GAP_X);
+        let y = PAD + row[index] as f32 * (NODE_H + GAP_Y);
         max_x = max_x.max(x + NODE_W);
         max_y = max_y.max(y + NODE_H);
         placements.push(BrainstormPlacement {
@@ -431,8 +418,7 @@ fn handle_brainstorm_drag(s: &mut State, source: &str, d: &mut Drag) {
     match d.phase {
         Phase::Down => {
             if ctrl {
-                let (placements, _, _) =
-                    brainstorm_layout(&s.brainstorm.sessions, &s.brainstorm.positions);
+                let (placements, _, _) = brainstorm_layout(&s.brainstorm.sessions);
                 s.brainstorm.drag = Some(BrainstormDrag {
                     source: source.to_owned(),
                     origin: node_origin(&placements, source),
@@ -648,8 +634,7 @@ pub(crate) fn brainstorm_view(s: &State, l: Look, compact: bool) -> El {
         return root.child(empty);
     }
 
-    let (placements, mut content_w, mut content_h) =
-        brainstorm_layout(&sessions, &s.brainstorm.positions);
+    let (placements, mut content_w, mut content_h) = brainstorm_layout(&sessions);
     let mut preview: Option<([f32; 2], [f32; 2], bool)> = None;
     if let Some(drag) = &s.brainstorm.drag {
         let position = drag_ghost_position(drag);
