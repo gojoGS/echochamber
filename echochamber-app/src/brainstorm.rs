@@ -413,25 +413,12 @@ pub(crate) fn brainstorm_status_label(s: &State, session: &Session) -> (&'static
     }
 }
 
-fn edge_curve(from: [f32; 2], to: [f32; 2]) -> Vec<[f32; 2]> {
-    let direction = if to[0] >= from[0] { 1.0 } else { -1.0 };
-    let pull = ((to[0] - from[0]).abs() * 0.45).max(24.0);
-    let p1 = [from[0] + direction * pull, from[1]];
-    let p2 = [to[0] - direction * pull, to[1]];
-    (0..=16)
-        .map(|step| {
-            let t = step as f32 / 16.0;
-            let u = 1.0 - t;
-            let a = u * u * u;
-            let b = 3.0 * u * u * t;
-            let c = 3.0 * u * t * t;
-            let d = t * t * t;
-            [
-                a * from[0] + b * p1[0] + c * p2[0] + d * to[0],
-                a * from[1] + b * p1[1] + c * p2[1] + d * to[1],
-            ]
-        })
-        .collect()
+fn edge_path(from: [f32; 2], to: [f32; 2]) -> Vec<[f32; 2]> {
+    if (from[1] - to[1]).abs() < 0.5 {
+        return vec![from, to];
+    }
+    let mid_x = (from[0] + to[0]) * 0.5;
+    vec![from, [mid_x, from[1]], [mid_x, to[1]], to]
 }
 
 fn node_origin(placements: &[BrainstormPlacement], session_id: &str) -> [f32; 2] {
@@ -726,12 +713,12 @@ pub(crate) fn brainstorm_view(s: &State, l: Look, compact: bool) -> El {
         };
         let from = [source.x + NODE_W, source.y + NODE_H * 0.5];
         let to = [target.x, target.y + NODE_H * 0.5];
-        edge_shape = edge_shape.stroke(edge_curve(from, to), 1.5, edge_color);
+        edge_shape = edge_shape.stroke(edge_path(from, to), 1.5, edge_color);
     }
     if let Some((origin, position, _)) = preview {
         let from = [origin[0] + NODE_W, origin[1] + NODE_H * 0.5];
         let to = [position[0], position[1] + NODE_H * 0.5];
-        edge_shape = edge_shape.stroke(edge_curve(from, to), 2.0, preview_color);
+        edge_shape = edge_shape.stroke(edge_path(from, to), 2.0, preview_color);
     }
 
     let mut canvas = el()
@@ -912,4 +899,21 @@ pub(crate) fn brainstorm_view(s: &State, l: Look, compact: bool) -> El {
         .scroll_xy()
         .child(canvas);
     root.child(scroll)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_path_uses_rectangular_elbow() {
+        assert_eq!(
+            edge_path([280.0, 84.0], [600.0, 216.0]),
+            vec![[280.0, 84.0], [440.0, 84.0], [440.0, 216.0], [600.0, 216.0]]
+        );
+        assert_eq!(
+            edge_path([280.0, 84.0], [600.0, 84.0]),
+            vec![[280.0, 84.0], [600.0, 84.0]]
+        );
+    }
 }
