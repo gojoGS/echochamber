@@ -206,6 +206,11 @@ impl EchochamberClient {
         self.oc_client.fs_find(directory, query, None, Some(50))
     }
 
+    /// Server-side file bytes for a path relative to `directory`, or an absolute path under it.
+    pub fn read_file(&self, path: &str, directory: Option<&str>) -> Result<Vec<u8>, Error> {
+        self.oc_client.fs_read(path, directory)
+    }
+
     pub fn list_running(&self) -> Result<Vec<Session>, Error> {
         let active = self.oc_client.session_active()?;
         let mut sessions = Vec::with_capacity(active.len());

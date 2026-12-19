@@ -1,8 +1,8 @@
 //! One connection pool per server. Operations so far: `GET /api/info`, `GET /api/project`,
 //! `GET /api/worktree`, `GET /api/session` (including `/active`, `/{sessionID}` and context
 //! usage), composer catalogs (`/api/command`, `/api/agent`, `/api/model`, `/api/provider`,
-//! `/api/skill`, `/api/reference`, `/api/fs/find`), plus `POST` and `DELETE` for sessions,
-//! prompts, commands, session selection and worktrees.
+//! `/api/skill`, `/api/reference`, `/api/fs/find`, `/api/fs/read`), plus `POST` and `DELETE` for
+//! sessions, prompts, commands, session selection and worktrees.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
@@ -769,6 +769,45 @@ impl OpencodeClient {
         self.get_list("/api/reference", &params)
     }
 
+    /// `GET /api/fs/read/{path}`: read a file relative to `directory`, or an absolute path under
+    /// it. The server streams the raw bytes.
+    pub fn fs_read(&self, path: &str, directory: Option<&str>) -> Result<Vec<u8>, Error> {
+        let mut request = self.agent.get(format!(
+            "{}/api/fs/read/{}",
+            self.base,
+            encode_uri_path(path)
+        ));
+        if let Some(directory) = directory {
+            request = request.query("location[directory]", directory);
+        }
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.call().map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        if status == 200 {
+            return response
+                .body_mut()
+                .with_config()
+                .limit(20 * 1024 * 1024)
+                .read_to_vec()
+                .map_err(Error::Transport);
+        }
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            400 => Err(Error::InvalidRequestError(
+                serde_json::from_str(&body).map_err(Error::Decode)?,
+            )),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str(&body).map_err(Error::Decode)?,
+            )),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
     /// `GET /api/fs/find`: recursively searched filesystem entries relative to `directory`.
     pub fn fs_find(
         &self,
@@ -1285,6 +1324,18 @@ fn location_params(directory: Option<&str>) -> Vec<(&'static str, String)> {
     directory
         .map(|directory| vec![("location[directory]", directory.to_owned())])
         .unwrap_or_default()
+}
+
+fn encode_uri_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 #[derive(Deserialize)]

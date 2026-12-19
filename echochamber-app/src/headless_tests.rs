@@ -3786,3 +3786,155 @@ fn brainstorm_layout_places_nested_forks_by_depth() {
     assert!(width > 3.0 * 248.0);
     assert!(height > 104.0);
 }
+#[test]
+fn headless_markdown_image_sources_resolve_relative_absolute_and_file_urls() {
+    assert_eq!(
+        markdown_image_fetch_target("charts/chart.png", "/tmp/p1"),
+        Some(("charts/chart.png".to_owned(), Some("/tmp/p1".to_owned())))
+    );
+    assert_eq!(
+        markdown_image_fetch_target("/tmp/shots/a.png", "/tmp/p1"),
+        Some(("/tmp/shots/a.png".to_owned(), Some("/tmp/shots".to_owned())))
+    );
+    assert_eq!(
+        markdown_image_fetch_target("file:///tmp/a%20b.png", "/tmp/p1"),
+        Some(("/tmp/a b.png".to_owned(), Some("/tmp".to_owned())))
+    );
+    assert_eq!(
+        markdown_image_fetch_target("https://example.com/a.png", "/tmp/p1"),
+        None
+    );
+    assert_eq!(
+        markdown_image_fetch_target("//example.com/a.png", "/tmp/p1"),
+        None
+    );
+    assert_eq!(markdown_image_name("file:///tmp/a%20b.png"), "a b.png");
+}
+
+#[test]
+fn headless_markdown_images_render_inline_and_open_overlay() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1000.0, 1200.0));
+    rt.update(|s, _| {
+        s.image_cache = Some(ImageCache::new(Arc::new(|| {})));
+        s.open_session = Some("s1".to_owned());
+        s.session = None;
+        s.messages.clear();
+        s.pending.clear();
+        s.settings.markdown = MarkdownMode::Render;
+    });
+    deliver(
+        &mut rt,
+        Request::Session("s1".to_owned()),
+        Ok(Payload::Session(Box::new(session("s1", "Images")))),
+    );
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    let data_src = format!("data:image/png;base64,{png_b64}");
+    let data_markdown = format!("Before\n\n![Inline pixel]({data_src})\n\nAfter");
+    let messages = vec![
+        user_message("u1", &data_markdown),
+        assistant_message(
+            "a1",
+            vec![
+                part(ContentKind::Text, Some("![File chart](charts/chart.png)")),
+                part(
+                    ContentKind::Text,
+                    Some("![Remote diagram](https://example.com/diagram.png)"),
+                ),
+            ],
+        ),
+    ];
+    deliver(
+        &mut rt,
+        Request::Messages("s1".to_owned()),
+        Ok(Payload::Messages {
+            session_id: "s1".to_owned(),
+            messages,
+        }),
+    );
+    let data_key = markdown_image_key("/tmp/p1", &data_src);
+    assert!(rt.state.read_images.contains_key(&data_key));
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(
+            request,
+            Request::ReadMarkdownImage { session_id, directory, src }
+                if session_id == "s1"
+                    && directory == "/tmp/p1"
+                    && src == "charts/chart.png"
+        )
+    }));
+    assert!(!rt.state.pending.values().any(|request| {
+        matches!(
+            request,
+            Request::ReadMarkdownImage { src, .. } if src.contains("example.com")
+        )
+    }));
+    {
+        let asset = rt.state.read_images.get(&data_key).expect("data image");
+        asset.full.as_ref().expect("full image").wait().unwrap();
+        asset.thumb.wait().unwrap();
+    }
+    rt.update(|s, _| s.notice = None);
+    rt.frame(0.0);
+    let inline_key = markdown_image_el_key("user-u1", &data_src);
+    assert!(
+        rt.elements().iter().any(|element| {
+            element.key.as_deref() == Some(inline_key.as_str())
+                && element.label.as_deref() == Some("Inline pixel")
+        }),
+        "data URI markdown image renders inline"
+    );
+    assert!(
+        rt.elements().iter().any(|element| {
+            element.role == "image" && element.label.as_deref() == Some("Remote diagram")
+        }),
+        "remote markdown image falls back to alt text"
+    );
+
+    rt.click(&inline_key);
+    rt.frame(0.0);
+    let overlay = rt.state.image_overlay.as_ref().expect("image overlay");
+    assert_eq!(overlay.keys, vec![data_key.clone()]);
+    assert!(rt.find("image-overlay").is_some());
+    key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.image_overlay.is_none());
+
+    let png_bytes = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(png_b64)
+            .expect("decode test png")
+    };
+    deliver(
+        &mut rt,
+        Request::ReadMarkdownImage {
+            session_id: "s1".to_owned(),
+            directory: "/tmp/p1".to_owned(),
+            src: "charts/chart.png".to_owned(),
+        },
+        Ok(Payload::MarkdownImage {
+            session_id: "s1".to_owned(),
+            directory: "/tmp/p1".to_owned(),
+            src: "charts/chart.png".to_owned(),
+            bytes: png_bytes,
+        }),
+    );
+    let file_key = markdown_image_key("/tmp/p1", "charts/chart.png");
+    assert!(rt.state.read_images.contains_key(&file_key));
+    {
+        let asset = rt.state.read_images.get(&file_key).expect("file image");
+        asset.full.as_ref().expect("full image").wait().unwrap();
+        asset.thumb.wait().unwrap();
+    }
+    rt.update(|s, _| s.notice = None);
+    rt.frame(0.0);
+    let file_element_key = markdown_image_el_key("assistant-a1:0", "charts/chart.png");
+    assert!(
+        rt.elements().iter().any(|element| {
+            element.key.as_deref() == Some(file_element_key.as_str())
+                && element.label.as_deref() == Some("File chart")
+        }),
+        "server markdown image renders inline"
+    );
+}

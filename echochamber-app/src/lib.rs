@@ -19,7 +19,8 @@ use opencode_sdk::{
 use rune::tok::{self, Theme};
 use rune::{
     Align, AppSpec, Color, ColorScheme, Cx, Cycle, Easing, El, Family, FileDialogOptions, FileHandle,
-    GrowthSpec, Icon, Image, ImageCache, Key, KeyEvent, Keybind, Live, LoopSpec, Mods, PointerPress,
+    GrowthSpec, Icon, Image, ImageCache, ImageLimits, Key, KeyEvent, Keybind, Live, LoopSpec, Mods,
+    PointerPress,
     PopupItem, PopupMenu, PopupMenuRequest, ScrollSpec, Side, Span, SurfaceFit, TextDecoration,
     TextEdit, TextStyle, Transition, Tx, Waker, auto_grow, col, el, icon, row, text, text_input,
 };
@@ -306,6 +307,9 @@ const MEDIA_TILE_W: f32 = 148.0;
 const MEDIA_TILE_H: f32 = 108.0;
 const IMAGE_SCALE: f32 = 2.0;
 const IMAGE_FULL_BOX: [f32; 2] = [1400.0, 1000.0];
+const MARKDOWN_IMAGE_MAX_SIDE: u32 = 4096;
+const MARKDOWN_IMAGE_MAX_PIXELS: u64 = 4096 * 4096;
+const MARKDOWN_IMAGE_MAX_ALLOC: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AgentStepKind {
@@ -494,6 +498,11 @@ enum Request {
     },
     ReadAttachment {
         handle: AttachmentHandle,
+    },
+    ReadMarkdownImage {
+        session_id: String,
+        directory: String,
+        src: String,
     },
 }
 
@@ -1793,6 +1802,12 @@ enum Payload {
         uri: String,
         is_image: bool,
     },
+    MarkdownImage {
+        session_id: String,
+        directory: String,
+        src: String,
+        bytes: Vec<u8>,
+    },
 }
 
 struct Res {
@@ -1868,6 +1883,12 @@ struct ReadImage {
     bytes: Arc<[u8]>,
 }
 
+#[derive(Clone, Default)]
+struct MarkdownImageLookup {
+    images: Rc<HashMap<String, Image>>,
+    overlay_keys: Rc<HashMap<String, String>>,
+}
+
 struct ImageOverlay {
     keys: Vec<String>,
     index: usize,
@@ -1899,6 +1920,8 @@ struct State {
     messages: Vec<SessionMessage>,
     context_usage: Option<SessionContextUsage>,
     read_images: HashMap<String, ReadImage>,
+    markdown_image_keys: HashMap<String, String>,
+    markdown_image_requested: HashSet<String>,
     image_cache: Option<ImageCache>,
     image_overlay: Option<ImageOverlay>,
     media_grid_open: bool,
@@ -2021,6 +2044,8 @@ impl State {
             messages: Vec::new(),
             context_usage: None,
             read_images: HashMap::new(),
+            markdown_image_keys: HashMap::new(),
+            markdown_image_requested: HashSet::new(),
             image_cache: None,
             image_overlay: None,
             media_grid_open: false,
@@ -2165,6 +2190,52 @@ impl State {
                 _ => {}
             }
         }
+        let directory = self
+            .session
+            .as_ref()
+            .map(|session| session.location.directory.clone());
+        let mut markdown_keys = HashMap::new();
+        let mut markdown_requests = Vec::new();
+        if let Some(directory) = directory.as_deref() {
+            let session_id = self.open_session.clone().unwrap_or_default();
+            for src in collect_markdown_image_sources(&self.messages) {
+                let key = markdown_image_key(directory, &src);
+                present.insert(key.clone());
+                markdown_keys.insert(src.clone(), key.clone());
+                if self.read_images.contains_key(&key)
+                    || self.markdown_image_requested.contains(&key)
+                {
+                    continue;
+                }
+                self.markdown_image_requested.insert(key.clone());
+                if src.starts_with("data:") {
+                    let Some(bytes) = decode_data_uri(&src) else {
+                        continue;
+                    };
+                    let bytes: Arc<[u8]> = bytes.into();
+                    let full = cache.load_with_limits(bytes.clone(), markdown_image_limits());
+                    let thumb = cache.load_scaled(bytes.clone(), IMAGE_THUMB_W, IMAGE_SCALE);
+                    self.read_images.insert(
+                        key,
+                        ReadImage {
+                            name: markdown_image_name(&src),
+                            thumb,
+                            full: Some(full),
+                            bytes,
+                        },
+                    );
+                } else if markdown_image_fetch_target(&src, directory).is_some() {
+                    markdown_requests.push(Request::ReadMarkdownImage {
+                        session_id: session_id.clone(),
+                        directory: directory.to_owned(),
+                        src,
+                    });
+                }
+            }
+        }
+        self.markdown_image_keys = markdown_keys;
+        self.markdown_image_requested
+            .retain(|key| present.contains(key));
         self.read_images.retain(|key, _| present.contains(key));
         let missing_overlay = self.image_overlay.as_ref().is_some_and(|overlay| {
             overlay
@@ -2174,6 +2245,48 @@ impl State {
         });
         if missing_overlay {
             self.image_overlay = None;
+        }
+        for request in markdown_requests {
+            self.request(request);
+        }
+    }
+
+    fn insert_markdown_image(&mut self, key: String, src: &str, bytes: Vec<u8>) -> bool {
+        if self.read_images.contains_key(&key) {
+            return false;
+        }
+        let Some(cache) = self.image_cache.as_ref() else {
+            return false;
+        };
+        let bytes: Arc<[u8]> = bytes.into();
+        let full = cache.load_with_limits(bytes.clone(), markdown_image_limits());
+        let thumb = cache.load_scaled(bytes.clone(), IMAGE_THUMB_W, IMAGE_SCALE);
+        self.read_images.insert(
+            key,
+            ReadImage {
+                name: markdown_image_name(src),
+                thumb,
+                full: Some(full),
+                bytes,
+            },
+        );
+        true
+    }
+
+    fn markdown_image_lookup(&self) -> MarkdownImageLookup {
+        let mut images = HashMap::new();
+        let mut overlay_keys = HashMap::new();
+        for (src, key) in &self.markdown_image_keys {
+            if let Some(asset) = self.read_images.get(key)
+                && let Some(image) = asset.full.as_ref()
+            {
+                images.insert(src.clone(), image.clone());
+                overlay_keys.insert(src.clone(), key.clone());
+            }
+        }
+        MarkdownImageLookup {
+            images: Rc::new(images),
+            overlay_keys: Rc::new(overlay_keys),
         }
     }
 
@@ -3624,6 +3737,23 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
             .map(|servers| Payload::McpServers { servers })
             .map_err(|error| error.to_string()),
         Request::ReadAttachment { handle } => prepare_attachment(&handle.0),
+        Request::ReadMarkdownImage {
+            session_id,
+            directory,
+            src,
+        } => {
+            let (path, location) = markdown_image_fetch_target(src, directory)
+                .ok_or_else(|| format!("Unsupported markdown image source: {src}"))?;
+            client
+                .read_file(&path, location.as_deref())
+                .map(|bytes| Payload::MarkdownImage {
+                    session_id: session_id.clone(),
+                    directory: directory.clone(),
+                    src: src.clone(),
+                    bytes,
+                })
+                .map_err(|error| error.to_string())
+        }
     }
 }
 
@@ -4071,6 +4201,8 @@ fn remove_session(s: &mut State, session_id: &str) -> bool {
         s.messages.clear();
         s.context_usage = None;
         s.read_images.clear();
+        s.markdown_image_keys.clear();
+        s.markdown_image_requested.clear();
         s.image_overlay = None;
         s.media_grid_open = false;
         clear_inspect(s);
@@ -4882,6 +5014,7 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                         .then_some(session.time.idle)
                         .flatten();
                     set_if_changed(&mut s.session, Some(*session), &mut changed);
+                    s.sync_read_images();
                     apply_revert_boundary(s);
                     if let Some(idle) = unread_idle {
                         s.request(Request::ViewSession {
@@ -5228,6 +5361,27 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 }
                 changed = true;
             }
+            Ok(Payload::MarkdownImage {
+                session_id,
+                directory,
+                src,
+                bytes,
+            }) => {
+                let key = markdown_image_key(&directory, &src);
+                let current_directory = s
+                    .session
+                    .as_ref()
+                    .map(|session| session.location.directory.as_str());
+                if s.open_session.as_deref() == Some(session_id.as_str())
+                    && current_directory == Some(directory.as_str())
+                    && s.markdown_image_keys
+                        .get(&src)
+                        .is_some_and(|current| *current == key)
+                    && s.insert_markdown_image(key, &src, bytes)
+                {
+                    changed = true;
+                }
+            }
             Err(error) => match &cmd.request {
                 Request::AutocompleteFiles { directory, query } => {
                     let key = (directory_key(directory), query.clone());
@@ -5248,7 +5402,8 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 }
                 Request::ContextUsage(_)
                 | Request::ViewSession { .. }
-                | Request::Message { .. } => {}
+                | Request::Message { .. }
+                | Request::ReadMarkdownImage { .. } => {}
                 Request::SessionStats { .. } => {
                     s.stats_loading = false;
                     if s.stats_error.as_deref() != Some(error.as_str()) {
@@ -5482,6 +5637,8 @@ fn open_session(s: &mut State, session_id: String) {
     s.messages.clear();
     s.context_usage = None;
     s.read_images.clear();
+    s.markdown_image_keys.clear();
+    s.markdown_image_requested.clear();
     s.image_overlay = None;
     s.media_grid_open = false;
     clear_inspect(s);
@@ -7048,20 +7205,49 @@ fn markdown_style(l: Look, width: f32) -> rune_kit::MarkdownStyle {
     style
 }
 
-fn rendered_markdown(key: String, body: &str, l: Look, width: f32) -> El {
+fn rendered_markdown(
+    key: String,
+    body: &str,
+    l: Look,
+    width: f32,
+    markdown_images: &MarkdownImageLookup,
+) -> El {
     let style = markdown_style(l, width);
+    let images = Rc::clone(&markdown_images.images);
+    let overlay_keys = Rc::clone(&markdown_images.overlay_keys);
+    let root_key = key.clone();
     let view = rune_kit::Markdown::new(body)
         .key(key)
         .selectable(true)
         .wrap_anywhere(true)
+        .images(move |src| images.get(src).cloned())
+        .image_frame(move |el, frame| {
+            let image_key = markdown_image_el_key(&root_key, frame.src);
+            let overlay_key = overlay_keys.get(frame.src).cloned();
+            let el = el.key(image_key);
+            match overlay_key {
+                Some(key) => el.on_press(move |s: &mut State| {
+                    open_image_overlay(s, vec![key.clone()], 0);
+                }),
+                None => el,
+            }
+        })
+        .missing_image(rune_kit::MissingImage::AltText)
         .render(&style);
     col().w_full().min_w(0.0).max_w(width.max(80.0)).child(view)
 }
 
-fn markdown_body(key: String, body: &str, l: Look, width: f32, mode: MarkdownMode) -> El {
+fn markdown_body(
+    key: String,
+    body: &str,
+    l: Look,
+    width: f32,
+    mode: MarkdownMode,
+    markdown_images: &MarkdownImageLookup,
+) -> El {
     match mode {
         MarkdownMode::Highlight => highlighted(key, body, l, width),
-        MarkdownMode::Render => rendered_markdown(key, body, l, width),
+        MarkdownMode::Render => rendered_markdown(key, body, l, width, markdown_images),
     }
 }
 
@@ -7506,6 +7692,7 @@ fn bubble(
     l: Look,
     width: f32,
     markdown: MarkdownMode,
+    markdown_images: &MarkdownImageLookup,
     focused: bool,
     inspected: Option<&TextEdit>,
 ) -> El {
@@ -7543,7 +7730,7 @@ fn bubble(
     let focus_target = key.clone();
     let body = match inspected {
         Some(edit) => inspect_field(edit, l),
-        None => markdown_body(key, body, l, content_width, markdown),
+        None => markdown_body(key, body, l, content_width, markdown, markdown_images),
     };
     card = card
         .child(
@@ -7995,11 +8182,175 @@ fn session_media_keys(messages: &[SessionMessage]) -> Vec<String> {
     keys
 }
 
+fn session_markdown_image_keys(s: &State) -> Vec<String> {
+    let Some(directory) = s
+        .session
+        .as_ref()
+        .map(|session| session.location.directory.clone())
+    else {
+        return Vec::new();
+    };
+    collect_markdown_image_sources(&s.messages)
+        .into_iter()
+        .filter_map(|src| {
+            let key = s.markdown_image_keys.get(&src)?.clone();
+            (key == markdown_image_key(&directory, &src)).then_some(key)
+        })
+        .collect()
+}
+
 fn read_image_keys(message_id: &str, part_index: usize, part: &MessageContent) -> Vec<String> {
     read_image_items(part)
         .into_iter()
         .map(|item| read_image_key(message_id, part_index, item.item_index))
         .collect()
+}
+
+fn markdown_image_limits() -> ImageLimits {
+    ImageLimits::new()
+        .with_max_side(MARKDOWN_IMAGE_MAX_SIDE)
+        .with_max_pixels(MARKDOWN_IMAGE_MAX_PIXELS)
+        .with_max_alloc(MARKDOWN_IMAGE_MAX_ALLOC)
+}
+
+fn markdown_image_key(directory: &str, src: &str) -> String {
+    format!("markdown:{directory}\0{src}")
+}
+
+fn markdown_image_name(src: &str) -> String {
+    if src.starts_with("data:") {
+        return "image".to_owned();
+    }
+    let raw = src
+        .strip_prefix("file://")
+        .or_else(|| src.strip_prefix("file:"))
+        .unwrap_or(src);
+    let raw = percent_decode(raw);
+    let path = raw.split(['?', '#']).next().unwrap_or(raw.as_str());
+    path.rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("image")
+        .to_owned()
+}
+
+fn percent_decode(input: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn collect_markdown_image_sources(messages: &[SessionMessage]) -> Vec<String> {
+    fn walk_blocks(
+        blocks: &[rune_kit::markdown::Block],
+        seen: &mut HashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        for block in blocks {
+            match block {
+                rune_kit::markdown::Block::Image { src, .. } => {
+                    if !src.trim().is_empty() && seen.insert(src.clone()) {
+                        out.push(src.clone());
+                    }
+                }
+                rune_kit::markdown::Block::List { items, .. } => {
+                    for item in items {
+                        walk_blocks(item, seen, out);
+                    }
+                }
+                rune_kit::markdown::Block::Quote(blocks) => walk_blocks(blocks, seen, out),
+                _ => {}
+            }
+        }
+    }
+    fn collect(body: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+        if !body.contains("![") {
+            return;
+        }
+        let blocks = rune_kit::markdown::parse_cached(body);
+        walk_blocks(&blocks, seen, out);
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for message in messages {
+        if let Some(text) = message.text.as_deref() {
+            collect(text, &mut seen, &mut out);
+        }
+        for part in &message.content {
+            if let Some(text) = part.text.as_deref() {
+                collect(text, &mut seen, &mut out);
+            }
+        }
+        if let Some(summary) = message.extra.get("summary").and_then(Value::as_str) {
+            collect(summary, &mut seen, &mut out);
+        }
+    }
+    out
+}
+
+fn markdown_image_fetch_target(src: &str, directory: &str) -> Option<(String, Option<String>)> {
+    if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("//") {
+        return None;
+    }
+    let raw = if let Some(rest) = src.strip_prefix("file://") {
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        percent_decode(rest)
+    } else if let Some(rest) = src.strip_prefix("file:") {
+        percent_decode(rest)
+    } else {
+        if let Some(colon) = src.find(':') {
+            let scheme = &src[..colon];
+            if !scheme.is_empty()
+                && !scheme.contains(['/', '\\'])
+                && !(scheme.len() == 1 && scheme.as_bytes()[0].is_ascii_alphabetic())
+            {
+                return None;
+            }
+        }
+        src.to_owned()
+    };
+    if raw.trim().is_empty() {
+        return None;
+    }
+    if raw.starts_with('/') {
+        let path = Path::new(&raw);
+        let parent = path
+            .parent()
+            .map(|parent| parent.to_string_lossy().into_owned())
+            .filter(|parent| !parent.is_empty())
+            .unwrap_or_else(|| "/".to_owned());
+        Some((raw, Some(parent)))
+    } else {
+        Some((raw, Some(directory.to_owned())))
+    }
+}
+
+fn markdown_image_el_key(root: &str, src: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    src.hash(&mut hasher);
+    format!("{root}:img:{:x}", hasher.finish())
 }
 
 fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
@@ -8323,10 +8674,15 @@ fn media_grid_view(s: &State, l: Look, window_width: f32, window_height: f32) ->
         return None;
     }
     let t = l.theme.t;
-    let keys: Vec<String> = session_media_keys(&s.messages)
+    let mut keys: Vec<String> = session_media_keys(&s.messages)
         .into_iter()
         .filter(|key| s.read_images.contains_key(key))
         .collect();
+    for key in session_markdown_image_keys(s) {
+        if s.read_images.contains_key(&key) && !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
     let panel_w = (window_width - 64.0).max(240.0).min(920.0);
     let panel_h = (window_height - 64.0).max(200.0).min(680.0);
     let panel_x = ((window_width - panel_w) * 0.5).max(0.0);
@@ -8449,6 +8805,7 @@ fn drawer(
     l: Look,
     width: f32,
     markdown: MarkdownMode,
+    markdown_images: &MarkdownImageLookup,
     extra: Option<El>,
     focused: bool,
     inspected: Option<&TextEdit>,
@@ -8492,6 +8849,7 @@ fn drawer(
                         l,
                         body_width,
                         markdown,
+                        markdown_images,
                     )),
             );
         }
@@ -9456,7 +9814,13 @@ fn event_row(
     })
 }
 
-fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32) -> El {
+fn conversation_row(
+    s: &State,
+    descriptor: &ConversationRow,
+    l: Look,
+    width: f32,
+    markdown_images: &MarkdownImageLookup,
+) -> El {
     let row_focused = s.focused_target.as_deref() == Some(descriptor.key.as_str());
     let row_inspected = s.inspect_target.as_deref() == Some(descriptor.key.as_str());
     match &descriptor.kind {
@@ -9474,6 +9838,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                     l,
                     width,
                     s.settings.markdown,
+                    markdown_images,
                     row_focused,
                     row_inspected.then_some(&s.inspect_edit),
                 )
@@ -9494,6 +9859,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                     l,
                     width,
                     s.settings.markdown,
+                    markdown_images,
                     row_focused,
                     row_inspected.then_some(&s.inspect_edit),
                 )
@@ -9514,6 +9880,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                     l,
                     width,
                     s.settings.markdown,
+                    markdown_images,
                     row_focused,
                     row_inspected.then_some(&s.inspect_edit),
                 )
@@ -9537,6 +9904,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                     l,
                     width,
                     s.settings.markdown,
+                    markdown_images,
                     None,
                     row_focused,
                     row_inspected.then_some(&s.inspect_edit),
@@ -9558,6 +9926,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                     l,
                     width,
                     s.settings.markdown,
+                    markdown_images,
                     row_focused,
                     row_inspected.then_some(&s.inspect_edit),
                 )
@@ -9577,6 +9946,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                     l,
                     width,
                     s.settings.markdown,
+                    markdown_images,
                     None,
                     row_focused,
                     row_inspected.then_some(&s.inspect_edit),
@@ -9598,6 +9968,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                     l,
                     width,
                     s.settings.markdown,
+                    markdown_images,
                     None,
                     row_focused,
                     row_inspected.then_some(&s.inspect_edit),
@@ -9664,6 +10035,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                     l,
                     width,
                     s.settings.markdown,
+                    markdown_images,
                     None,
                     row_focused,
                     row_inspected.then_some(&s.inspect_edit),
@@ -9707,6 +10079,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                     l,
                     width,
                     s.settings.markdown,
+                    markdown_images,
                     row_focused,
                     row_inspected.then_some(&s.inspect_edit),
                 )
@@ -9766,6 +10139,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                                 l,
                                 step_width,
                                 s.settings.markdown,
+                                markdown_images,
                                 None,
                                 step_focused,
                                 step_inspected.then_some(&s.inspect_edit),
@@ -9790,6 +10164,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                                 l,
                                 step_width,
                                 s.settings.markdown,
+                                markdown_images,
                                 extra,
                                 step_focused,
                                 step_inspected.then_some(&s.inspect_edit),
@@ -10132,6 +10507,7 @@ fn messages_view(s: &State, l: Look, width: f32) -> El {
     let descriptors = Rc::new(conversation_descriptors(&s.messages));
     let count = descriptors.len();
     let text_width = (width - 72.0).max(100.0);
+    let markdown_images = s.markdown_image_lookup();
     let key_descriptors = Rc::clone(&descriptors);
     let rows = col()
         .key("messages")
@@ -10150,7 +10526,9 @@ fn messages_view(s: &State, l: Look, width: f32) -> El {
                 }
             },
             move |s: &State, i| match descriptors.get(i) {
-                Some(descriptor) => conversation_row(s, descriptor, l, text_width),
+                Some(descriptor) => {
+                    conversation_row(s, descriptor, l, text_width, &markdown_images)
+                }
                 None => el(),
             },
         );
