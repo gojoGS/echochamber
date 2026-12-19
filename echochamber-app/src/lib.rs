@@ -371,6 +371,12 @@ fn warning_color(dark: bool) -> Color {
     rune::oklch(if dark { 0.80 } else { 0.62 }, 0.13, 75.0)
 }
 
+/// Softens non-primary message accents without stripping their identifying hue.
+fn muted_color(color: Color) -> Color {
+    let [l, a, b, alpha] = color.to_oklab();
+    Color::from_oklab([l, a * 0.8, b * 0.8, alpha])
+}
+
 fn tool_step_kind(name: &str) -> AgentStepKind {
     match name {
         "read" => AgentStepKind::Read,
@@ -8939,7 +8945,7 @@ fn drawer_header(
 ) -> El {
     let t = l.theme.t;
     let toggle = key.to_owned();
-    let color = kind.color(l.theme.dark);
+    let color = muted_color(kind.color(l.theme.dark));
     let focus = focused.then(|| focus_ring_overlay(key, 6.0, l));
     let mut header = row()
         .key(format!("drawer-{key}"))
@@ -8950,7 +8956,6 @@ fn drawer_header(
         .center_y()
         .radius(6.0)
         .fill(color.alpha(if l.theme.dark { 0.12 } else { 0.14 }))
-        .border(1.0, color.alpha(0.30))
         .child(
             text(if open { "▾" } else { "▸" })
                 .font(l.styles.ui_label)
@@ -10280,6 +10285,7 @@ fn event_row(
     focused: bool,
     inspected: Option<&TextEdit>,
 ) -> El {
+    let color = muted_color(color);
     let focus = focused.then(|| focus_ring_overlay(&key, 6.0, l));
     let focus_target = key.clone();
     let mut block = col()
@@ -10290,7 +10296,6 @@ fn event_row(
         .padding(8.0)
         .radius(6.0)
         .fill(color.alpha(if l.theme.dark { 0.10 } else { 0.10 }))
-        .border(1.0, color.alpha(0.25))
         .child(
             row()
                 .w_full()
