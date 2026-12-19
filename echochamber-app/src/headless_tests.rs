@@ -365,8 +365,14 @@ fn headless_pair_overlay_shows_qr_and_closes() {
     let _lock = lock();
     let _config = TestConfig::new();
     let mut rt = runtime((1000.0, 900.0));
-    let credentials =
-        ServerCredentials::new("192.168.1.20", PORT, "secret/password").expect("credentials");
+    let credentials = ServerCredentials::new(
+        [
+            ServerOrigin::new("192.168.1.20", PORT).expect("origin"),
+            ServerOrigin::new("100.64.1.2", PORT).expect("origin"),
+        ],
+        "secret/password",
+    )
+    .expect("credentials");
     rt.update(|s, _| s.set_server_credentials(credentials.clone()));
     rt.frame(0.0);
 

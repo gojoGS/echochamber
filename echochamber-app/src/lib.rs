@@ -31,7 +31,7 @@ mod brainstorm;
 mod mobile;
 mod pair;
 pub use mobile::run_mobile;
-pub use pair::{PAIR_URI_PREFIX, ServerCredentials, decode_pair_qr_luma};
+pub use pair::{PAIR_URI_PREFIX, ServerCredentials, ServerOrigin, decode_pair_qr_luma};
 
 pub type FileOpenHandler = fn(&str, &str) -> Result<(), String>;
 pub type PairScanHandler = fn() -> Result<(), String>;
@@ -2130,6 +2130,7 @@ struct State {
     mobile_prev_open_session: Option<String>,
     mobile_prev_show_settings: bool,
     mobile_scan_in_flight: bool,
+    mobile_resolve_in_flight: bool,
     server_credentials: Option<ServerCredentials>,
     pair_qr: Option<Pixels>,
     pair_qr_error: Option<String>,
@@ -2262,6 +2263,7 @@ impl State {
             mobile_prev_open_session: None,
             mobile_prev_show_settings: false,
             mobile_scan_in_flight: false,
+            mobile_resolve_in_flight: false,
             server_credentials: None,
             pair_qr: None,
             pair_qr_error: None,
@@ -14769,12 +14771,19 @@ fn pair_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
                         .fill(t.bg)
                         .border(1.0, t.card_border)
                         .child(
-                            text(format!("{}:{}", credentials.host, credentials.port))
-                                .font(l.styles.ui_label)
-                                .color(t.text)
-                                .wrap_anywhere()
-                                .w_full()
-                                .min_w(0.0),
+                            text(
+                                credentials
+                                    .origins
+                                    .iter()
+                                    .map(|origin| format!("{}:{}", origin.host, origin.port))
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            )
+                            .font(l.styles.ui_label)
+                            .color(t.text)
+                            .wrap_anywhere()
+                            .w_full()
+                            .min_w(0.0),
                         )
                         .child(
                             text(
@@ -15055,9 +15064,14 @@ pub fn run_desktop() {
         .ok()
         .or_else(opencode_sdk::local_service_password)
         .expect("OPENCODE_SERVER_PASSWORD is not set and opencode/service.json has no password");
-    let pair_host = pair::advertised_pair_host(opencode_sdk::local_service_hostname().as_deref());
-    let credentials = ServerCredentials::new(pair_host, PORT, password.clone())
-        .expect("pairing credentials must be valid");
+    let pair_hosts = pair::advertised_pair_hosts(opencode_sdk::local_service_hostname().as_deref());
+    let origins = pair_hosts
+        .into_iter()
+        .map(|host| ServerOrigin::new(host, PORT))
+        .collect::<Result<Vec<_>, _>>()
+        .expect("advertised pairing hosts must be valid");
+    let credentials =
+        ServerCredentials::new(origins, password.clone()).expect("pairing credentials must be valid");
     let client = OpencodeClient::new_with_password(HOST, PORT, &password);
     AppSpec {
         setup: Some(setup),

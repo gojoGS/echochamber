@@ -1,5 +1,10 @@
 use std::fs;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use rune::{
     AppSpec, Cx, El, Key, KeyEvent, PopupMenuRequest, TextEdit, Transition, Tx, Waker, col, el,
@@ -12,6 +17,83 @@ const MOBILE_CONFIG_FILE: &str = "mobile-server.json";
 const MOBILE_CREDENTIAL_SERVICE: &str = "dev.echochamber.server";
 const MOBILE_DEFAULT_HOST: &str = "10.0.2.2";
 const MOBILE_DEFAULT_PORT: &str = "4096";
+const RESOLVE_CONNECT_TIMEOUT: Duration = Duration::from_millis(900);
+
+static MOBILE_RESOLVE_WAKER: Mutex<Option<Waker>> = Mutex::new(None);
+static MOBILE_RESOLVE_OUTCOME: Mutex<Option<Result<ServerOrigin, String>>> = Mutex::new(None);
+
+fn set_mobile_resolve_waker(waker: Waker) {
+    if let Ok(mut slot) = MOBILE_RESOLVE_WAKER.lock() {
+        *slot = Some(waker);
+    }
+}
+
+fn deliver_mobile_resolve_outcome(outcome: Result<ServerOrigin, String>) {
+    if let Ok(mut slot) = MOBILE_RESOLVE_OUTCOME.lock() {
+        *slot = Some(outcome);
+    }
+    let waker = MOBILE_RESOLVE_WAKER
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(waker) = waker {
+        waker();
+    }
+}
+
+fn take_mobile_resolve_outcome() -> Option<Result<ServerOrigin, String>> {
+    MOBILE_RESOLVE_OUTCOME
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
+
+fn probe_origin(origin: &ServerOrigin) -> bool {
+    let host = if origin.host.contains(':') && !origin.host.starts_with('[') {
+        format!("[{}]", origin.host)
+    } else {
+        origin.host.clone()
+    };
+    let address = format!("{host}:{}", origin.port);
+    let Ok(addresses) = address.to_socket_addrs() else {
+        return false;
+    };
+    for address in addresses {
+        if TcpStream::connect_timeout(&address, RESOLVE_CONNECT_TIMEOUT).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+fn start_mobile_resolve(origins: Vec<ServerOrigin>) {
+    thread::spawn(move || {
+        let (tx, rx) = mpsc::channel();
+        let total = origins.len();
+        for origin in origins {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let reachable = probe_origin(&origin);
+                let _ = tx.send(reachable.then_some(origin));
+            });
+        }
+        drop(tx);
+        for _ in 0..total {
+            match rx.recv() {
+                Ok(Some(origin)) => {
+                    deliver_mobile_resolve_outcome(Ok(origin));
+                    return;
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+        deliver_mobile_resolve_outcome(Err(
+            "Could not reach any advertised server address; check this device's network or tailnet connection"
+                .to_owned(),
+        ));
+    });
+}
 
 fn mobile_server_path() -> PathBuf {
     app_config_dir().join(MOBILE_CONFIG_FILE)
@@ -100,6 +182,9 @@ fn new_mobile() -> State {
 }
 
 fn connect_mobile(s: &mut State) {
+    if s.mobile_resolve_in_flight {
+        return;
+    }
     let host = s.mobile_host.text.trim().to_owned();
     if host.is_empty() {
         s.mobile_connect_error = Some("Server host is required".to_owned());
@@ -140,6 +225,7 @@ fn connect_mobile(s: &mut State) {
 fn setup_mobile(s: &mut State, waker: Waker) {
     s.mobile_waker = Some(waker.clone());
     set_pair_scan_waker(waker.clone());
+    set_mobile_resolve_waker(waker.clone());
     if !s.mobile_settings_open && !s.mobile_started {
         setup(s, waker);
         s.mobile_started = true;
@@ -150,12 +236,21 @@ fn apply_pair_scan_outcome(s: &mut State, outcome: PairScanOutcome) -> bool {
     match outcome {
         PairScanOutcome::Payload(payload) => match ServerCredentials::parse_pairing_uri(&payload) {
             Ok(credentials) => {
-                s.mobile_host = TextEdit::new(credentials.host);
-                s.mobile_port = TextEdit::new(credentials.port.to_string());
-                s.mobile_password = TextEdit::new(credentials.password);
+                let ServerCredentials { origins, password } = credentials;
+                let first = &origins[0];
+                s.mobile_host = TextEdit::new(first.host.clone());
+                s.mobile_port = TextEdit::new(first.port.to_string());
+                s.mobile_password = TextEdit::new(password);
                 s.mobile_connect_error = None;
+                let _ = take_mobile_resolve_outcome();
+                let resolve = origins.len() > 1;
+                s.mobile_resolve_in_flight = resolve;
+                if resolve {
+                    start_mobile_resolve(origins);
+                }
             }
             Err(error) => {
+                s.mobile_resolve_in_flight = false;
                 s.mobile_connect_error = Some(error);
             }
         },
@@ -176,6 +271,22 @@ fn mobile_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if apply_pair_scan_outcome(s, outcome) {
             changed = true;
         }
+    }
+    if s.mobile_resolve_in_flight
+        && let Some(outcome) = take_mobile_resolve_outcome()
+    {
+        s.mobile_resolve_in_flight = false;
+        match outcome {
+            Ok(origin) => {
+                s.mobile_host = TextEdit::new(origin.host);
+                s.mobile_port = TextEdit::new(origin.port.to_string());
+                s.mobile_connect_error = None;
+            }
+            Err(error) => {
+                s.mobile_connect_error = Some(error);
+            }
+        }
+        changed = true;
     }
     let open_changed = s.open_session != s.mobile_prev_open_session;
     let settings_changed = s.show_settings != s.mobile_prev_show_settings;
@@ -329,6 +440,7 @@ fn mobile_connect_view(s: &State, l: Look, can_cancel: bool) -> El {
                 .hover(t.hover)
                 .press(t.press)
                 .focusable(true)
+                .disabled(s.mobile_resolve_in_flight)
                 .child(
                     row()
                         .gap(8.0)
@@ -341,7 +453,7 @@ fn mobile_connect_view(s: &State, l: Look, can_cancel: bool) -> El {
                         ),
                 )
                 .on_press(|s: &mut State, _tx: &mut Tx| {
-                    if s.mobile_scan_in_flight {
+                    if s.mobile_scan_in_flight || s.mobile_resolve_in_flight {
                         return;
                     }
                     let _ = take_pair_scan_outcome();
@@ -359,6 +471,17 @@ fn mobile_connect_view(s: &State, l: Look, can_cancel: bool) -> El {
         .child(host)
         .child(port)
         .child(password);
+    if s.mobile_resolve_in_flight {
+        root = root.child(
+            text("Finding a reachable server address…")
+                .key("mobile-resolve-status")
+                .font(l.styles.ui_label)
+                .color(t.text_secondary)
+                .wrap_anywhere()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
     if let Some(error) = &s.mobile_connect_error {
         root = root.child(
             text(error.clone())
@@ -397,6 +520,8 @@ fn mobile_connect_view(s: &State, l: Look, can_cancel: bool) -> El {
             .center()
             .radius(8.0)
             .fill(l.theme.accent)
+            .focusable(true)
+            .disabled(s.mobile_resolve_in_flight)
             .child(text("Connect").font(l.styles.ui_label).color(t.bg))
             .on_press(|s: &mut State, _tx: &mut Tx| connect_mobile(s)),
     );
@@ -678,18 +803,25 @@ mod tests {
     fn mobile_scan_outcomes_fill_credentials_and_surface_errors() {
         let _config = ConfigRoot::new();
         let credentials =
-            ServerCredentials::new("192.168.50.7", 4097, "p@ss word/x").expect("credentials");
+            ServerCredentials::single("192.168.50.7", 4097, "p@ss word/x").expect("credentials");
         let mut rt = mobile_runtime(mobile_state(true), (393.0, 852.0));
 
         rt.update(|s, _| s.mobile_scan_in_flight = true);
         deliver_pair_scan_outcome(PairScanOutcome::Payload(credentials.pairing_uri()));
         rt.frame(0.0);
         assert!(!rt.state.mobile_scan_in_flight);
-        assert_eq!(rt.state.mobile_host.text, credentials.host);
+        assert!(!rt.state.mobile_resolve_in_flight);
+        assert_eq!(
+            rt.state.mobile_host.text,
+            credentials.primary_origin().host
+        );
         assert_eq!(rt.state.mobile_port.text, "4097");
         assert_eq!(rt.state.mobile_password.text, credentials.password);
         assert!(rt.state.mobile_connect_error.is_none());
-        assert!(rt.state.mobile_settings_open, "scanning fills the form without connecting");
+        assert!(
+            rt.state.mobile_settings_open,
+            "scanning fills the form without connecting"
+        );
 
         rt.update(|s, _| s.mobile_scan_in_flight = true);
         deliver_pair_scan_outcome(PairScanOutcome::Payload(
@@ -719,6 +851,74 @@ mod tests {
         rt.frame(0.0);
         assert!(!rt.state.mobile_scan_in_flight);
         assert!(rt.state.mobile_connect_error.is_none());
+    }
+
+    #[test]
+    fn mobile_scan_resolves_reachable_origin_from_candidates() {
+        let _config = ConfigRoot::new();
+        let reachable_listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind reachable listener");
+        let reachable_port = reachable_listener.local_addr().unwrap().port();
+        let closed_listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind closed listener");
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let credentials = ServerCredentials::new(
+            [
+                ServerOrigin::new("127.0.0.1", closed_port).unwrap(),
+                ServerOrigin::new("127.0.0.1", reachable_port).unwrap(),
+            ],
+            "secret",
+        )
+        .expect("credentials");
+        let mut rt = mobile_runtime(mobile_state(true), (393.0, 852.0));
+        rt.update(|s, _| s.mobile_scan_in_flight = true);
+        deliver_pair_scan_outcome(PairScanOutcome::Payload(credentials.pairing_uri()));
+        rt.frame(0.0);
+        assert!(!rt.state.mobile_scan_in_flight);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rt.state.mobile_resolve_in_flight && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            rt.frame(0.0);
+        }
+        assert!(!rt.state.mobile_resolve_in_flight, "resolution should finish");
+        assert!(rt.state.mobile_connect_error.is_none());
+        assert_eq!(rt.state.mobile_host.text, "127.0.0.1");
+        assert_eq!(rt.state.mobile_port.text, reachable_port.to_string());
+        assert_eq!(rt.state.mobile_password.text, "secret");
+        drop(reachable_listener);
+
+        // When no candidate is reachable, keep the form filled and surface the error.
+        let closed_a = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let closed_a_port = closed_a.local_addr().unwrap().port();
+        drop(closed_a);
+        let closed_b = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let closed_b_port = closed_b.local_addr().unwrap().port();
+        drop(closed_b);
+        let unreachable = ServerCredentials::new(
+            [
+                ServerOrigin::new("127.0.0.1", closed_a_port).unwrap(),
+                ServerOrigin::new("127.0.0.1", closed_b_port).unwrap(),
+            ],
+            "secret",
+        )
+        .unwrap();
+        rt.update(|s, _| s.mobile_scan_in_flight = true);
+        deliver_pair_scan_outcome(PairScanOutcome::Payload(unreachable.pairing_uri()));
+        rt.frame(0.0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rt.state.mobile_resolve_in_flight && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            rt.frame(0.0);
+        }
+        assert!(!rt.state.mobile_resolve_in_flight, "resolution should finish");
+        assert!(
+            rt.state
+                .mobile_connect_error
+                .as_deref()
+                .is_some_and(|error| error.contains("Could not reach any advertised server address"))
+        );
     }
 
     fn test_session(id: &str, title: &str) -> Session {
