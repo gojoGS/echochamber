@@ -7480,11 +7480,28 @@ fn inspect_field(edit: &TextEdit, l: Look) -> El {
         .min_w(0.0)
 }
 
+fn assistant_accent(dark: bool) -> Color {
+    tok::accent(3, dark)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BubbleRole {
+    User,
+    Assistant,
+    Other,
+}
+
+impl BubbleRole {
+    fn is_accented(self) -> bool {
+        matches!(self, Self::User | Self::Assistant)
+    }
+}
+
 fn bubble(
     key: String,
     author: &str,
     author_icon: &'static Icon,
-    is_user: bool,
+    role: BubbleRole,
     body: &str,
     l: Look,
     width: f32,
@@ -7492,16 +7509,32 @@ fn bubble(
     focused: bool,
     inspected: Option<&TextEdit>,
 ) -> El {
+    let accent = match role {
+        BubbleRole::User => l.theme.accent,
+        BubbleRole::Assistant => assistant_accent(l.theme.dark),
+        BubbleRole::Other => l.theme.accent,
+    };
+    let l = if role == BubbleRole::Assistant {
+        Look {
+            theme: AppTheme {
+                accent,
+                ..l.theme
+            },
+            styles: l.styles,
+        }
+    } else {
+        l
+    };
     let t = l.theme.t;
     let content_width = (width - 24.0).max(80.0);
-    let author_color = if is_user {
+    let author_color = if role.is_accented() {
         l.theme.accent
     } else {
         t.text_secondary
     };
     let focus = focused.then(|| focus_ring_overlay(&key, 8.0, l));
     let mut card = col().w_full().min_w(0.0).gap(4.0).padding(12.0).radius(8.0);
-    card = if is_user {
+    card = if role.is_accented() {
         card.fill(l.theme.accent.alpha(if l.theme.dark { 0.16 } else { 0.10 }))
             .border(1.0, l.theme.accent.alpha(0.45))
     } else {
@@ -9436,7 +9469,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                     descriptor.key.clone(),
                     "You",
                     &ICON_PERSON,
-                    true,
+                    BubbleRole::User,
                     body,
                     l,
                     width,
@@ -9456,7 +9489,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                     descriptor.key.clone(),
                     "Assistant",
                     &ICON_BOT,
-                    false,
+                    BubbleRole::Assistant,
                     body,
                     l,
                     width,
@@ -9476,7 +9509,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                     descriptor.key.clone(),
                     "Assistant",
                     &ICON_BOT,
-                    false,
+                    BubbleRole::Assistant,
                     &body,
                     l,
                     width,
@@ -9520,7 +9553,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                     descriptor.key.clone(),
                     &author,
                     &ICON_INFO,
-                    false,
+                    BubbleRole::Other,
                     message.text.as_deref().unwrap_or(""),
                     l,
                     width,
@@ -9669,7 +9702,7 @@ fn conversation_row(s: &State, descriptor: &ConversationRow, l: Look, width: f32
                     descriptor.key.clone(),
                     "Unknown message",
                     &ICON_INFO,
-                    false,
+                    BubbleRole::Other,
                     &body,
                     l,
                     width,
