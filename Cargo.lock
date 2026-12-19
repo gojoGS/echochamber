@@ -668,6 +668,7 @@ name = "echochamber-android"
 version = "0.1.0"
 dependencies = [
  "echochamber-app",
+ "jni-sys 0.3.1",
  "rune",
 ]
 

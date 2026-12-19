@@ -31,6 +31,17 @@ mod brainstorm;
 mod mobile;
 pub use mobile::run_mobile;
 
+pub type FileOpenHandler = fn(&str, &str) -> Result<(), String>;
+
+static FILE_OPEN_HANDLER: OnceLock<FileOpenHandler> = OnceLock::new();
+
+/// Registers the platform host's opener for local files fetched from the OpenCode server.
+/// Android uses this to hand a cached copy to the system file handler; desktop opens via
+/// Rune's `Tx::open_path` when no handler is registered.
+pub fn set_file_open_handler(handler: FileOpenHandler) {
+    let _ = FILE_OPEN_HANDLER.set(handler);
+}
+
 const HOST: &str = "127.0.0.1";
 const PORT: u16 = 4096;
 const WORKERS: usize = 3;
@@ -396,6 +407,29 @@ fn group_step_kind(parts: &[&MessageContent]) -> AgentStepKind {
     kind.unwrap_or(AgentStepKind::ToolCall)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ServerFileRef {
+    fetch_path: String,
+    location: Option<String>,
+    name: String,
+    mime: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OpenTarget {
+    ServerFile(ServerFileRef),
+    DataUri(String),
+}
+
+impl OpenTarget {
+    fn display_name(&self) -> String {
+        match self {
+            Self::ServerFile(file) => file.name.clone(),
+            Self::DataUri(uri) => data_uri_file_name(uri),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Request {
     Running,
@@ -503,6 +537,9 @@ enum Request {
         session_id: String,
         directory: String,
         src: String,
+    },
+    OpenReference {
+        target: OpenTarget,
     },
 }
 
@@ -1808,6 +1845,10 @@ enum Payload {
         src: String,
         bytes: Vec<u8>,
     },
+    FileReady {
+        path: String,
+        mime: String,
+    },
 }
 
 struct Res {
@@ -2208,28 +2249,34 @@ impl State {
                     continue;
                 }
                 self.markdown_image_requested.insert(key.clone());
-                if src.starts_with("data:") {
-                    let Some(bytes) = decode_data_uri(&src) else {
-                        continue;
-                    };
-                    let bytes: Arc<[u8]> = bytes.into();
-                    let full = cache.load_with_limits(bytes.clone(), markdown_image_limits());
-                    let thumb = cache.load_scaled(bytes.clone(), IMAGE_THUMB_W, IMAGE_SCALE);
-                    self.read_images.insert(
-                        key,
-                        ReadImage {
-                            name: markdown_image_name(&src),
-                            thumb,
-                            full: Some(full),
-                            bytes,
-                        },
-                    );
-                } else if markdown_image_fetch_target(&src, directory).is_some() {
-                    markdown_requests.push(Request::ReadMarkdownImage {
-                        session_id: session_id.clone(),
-                        directory: directory.to_owned(),
-                        src,
-                    });
+                match parse_reference(&src) {
+                    ParsedReference::DataUri(_) => {
+                        let Some(bytes) = decode_data_uri(&src) else {
+                            continue;
+                        };
+                        let bytes: Arc<[u8]> = bytes.into();
+                        let full = cache.load_with_limits(bytes.clone(), markdown_image_limits());
+                        let thumb = cache.load_scaled(bytes.clone(), IMAGE_THUMB_W, IMAGE_SCALE);
+                        self.read_images.insert(
+                            key,
+                            ReadImage {
+                                name: markdown_image_name(&src),
+                                thumb,
+                                full: Some(full),
+                                bytes,
+                            },
+                        );
+                    }
+                    ParsedReference::LocalPath(_) => {
+                        if resolve_server_file(&src, directory).is_some() {
+                            markdown_requests.push(Request::ReadMarkdownImage {
+                                session_id: session_id.clone(),
+                                directory: directory.to_owned(),
+                                src,
+                            });
+                        }
+                    }
+                    ParsedReference::ExternalUrl(_) | ParsedReference::Unsupported => {}
                 }
             }
         }
@@ -3742,10 +3789,10 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
             directory,
             src,
         } => {
-            let (path, location) = markdown_image_fetch_target(src, directory)
+            let file = resolve_server_file(src, directory)
                 .ok_or_else(|| format!("Unsupported markdown image source: {src}"))?;
             client
-                .read_file(&path, location.as_deref())
+                .read_file(&file.fetch_path, file.location.as_deref())
                 .map(|bytes| Payload::MarkdownImage {
                     session_id: session_id.clone(),
                     directory: directory.clone(),
@@ -3753,6 +3800,24 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
                     bytes,
                 })
                 .map_err(|error| error.to_string())
+        }
+        Request::OpenReference { target } => {
+            let (name, mime, bytes) = match target {
+                OpenTarget::DataUri(uri) => {
+                    let (mime, bytes) = decode_data_uri_parts(uri)
+                        .ok_or_else(|| "Unsupported data URI".to_owned())?;
+                    let name = data_uri_file_name(uri);
+                    (name, mime, bytes)
+                }
+                OpenTarget::ServerFile(file) => {
+                    let bytes = client
+                        .read_file(&file.fetch_path, file.location.as_deref())
+                        .map_err(|error| error.to_string())?;
+                    (file.name.clone(), file.mime.clone(), bytes)
+                }
+            };
+            let path = write_open_file(&name, &bytes)?;
+            Ok(Payload::FileReady { path, mime })
         }
     }
 }
@@ -3762,28 +3827,7 @@ fn attachment_mime(handle: &FileHandle) -> String {
         return mime.to_owned();
     }
     let extension = handle.extension().unwrap_or_default().to_ascii_lowercase();
-    match extension.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "bmp" => "image/bmp",
-        "svg" => "image/svg+xml",
-        "heic" => "image/heic",
-        "heif" => "image/heif",
-        "pdf" => "application/pdf",
-        "json" => "application/json",
-        "csv" => "text/csv",
-        "html" | "htm" => "text/html",
-        "css" => "text/css",
-        "js" | "mjs" | "cjs" => "text/javascript",
-        "xml" => "application/xml",
-        "md" | "markdown" | "txt" | "log" | "rs" | "ts" | "tsx" | "jsx" | "py" | "go"
-        | "c" | "h" | "cc" | "cpp" | "hpp" | "java" | "kt" | "swift" | "sh" | "bash"
-        | "zsh" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "sql" => "text/plain",
-        _ => "application/octet-stream",
-    }
-    .to_owned()
+    mime_for_extension(&extension).to_owned()
 }
 
 fn attachment_is_image(handle: &FileHandle) -> bool {
@@ -5382,6 +5426,10 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                     changed = true;
                 }
             }
+            Ok(Payload::FileReady { path, mime }) => {
+                open_local_file(s, tx, &path, &mime);
+                changed = true;
+            }
             Err(error) => match &cmd.request {
                 Request::AutocompleteFiles { directory, query } => {
                     let key = (directory_key(directory), query.clone());
@@ -5404,6 +5452,13 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 | Request::ViewSession { .. }
                 | Request::Message { .. }
                 | Request::ReadMarkdownImage { .. } => {}
+                Request::OpenReference { target } => {
+                    s.notice = Some(format!(
+                        "Could not open {}: {error}",
+                        target.display_name()
+                    ));
+                    changed = true;
+                }
                 Request::SessionStats { .. } => {
                     s.stats_loading = false;
                     if s.stats_error.as_deref() != Some(error.as_str()) {
@@ -7233,6 +7288,10 @@ fn rendered_markdown(
             }
         })
         .missing_image(rune_kit::MissingImage::AltText)
+        .link_targets(|src| reference_supported(src))
+        .on_link_tx(|s: &mut State, src: &str, tx: &mut Tx| {
+            open_markdown_link(s, src, tx);
+        })
         .render(&style);
     col().w_full().min_w(0.0).max_w(width.max(80.0)).child(view)
 }
@@ -8218,23 +8277,18 @@ fn markdown_image_key(directory: &str, src: &str) -> String {
 }
 
 fn markdown_image_name(src: &str) -> String {
-    if src.starts_with("data:") {
-        return "image".to_owned();
+    match parse_reference(src) {
+        ParsedReference::DataUri(_) => "image".to_owned(),
+        ParsedReference::LocalPath(path) => file_name_for_path(&path),
+        _ => "image".to_owned(),
     }
-    let raw = src
-        .strip_prefix("file://")
-        .or_else(|| src.strip_prefix("file:"))
-        .unwrap_or(src);
-    let raw = percent_decode(raw);
-    let path = raw.split(['?', '#']).next().unwrap_or(raw.as_str());
-    path.rsplit(['/', '\\'])
-        .next()
-        .filter(|name| !name.is_empty())
-        .unwrap_or("image")
-        .to_owned()
 }
 
 fn percent_decode(input: &str) -> String {
+    String::from_utf8_lossy(&percent_decode_bytes(input)).into_owned()
+}
+
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
     fn hex(byte: u8) -> Option<u8> {
         match byte {
             b'0'..=b'9' => Some(byte - b'0'),
@@ -8258,7 +8312,7 @@ fn percent_decode(input: &str) -> String {
         out.push(bytes[index]);
         index += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 fn collect_markdown_image_sources(messages: &[SessionMessage]) -> Vec<String> {
@@ -8309,41 +8363,365 @@ fn collect_markdown_image_sources(messages: &[SessionMessage]) -> Vec<String> {
     out
 }
 
-fn markdown_image_fetch_target(src: &str, directory: &str) -> Option<(String, Option<String>)> {
-    if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("//") {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParsedReference {
+    ExternalUrl(String),
+    DataUri(String),
+    LocalPath(String),
+    Unsupported,
+}
+
+fn parse_reference(src: &str) -> ParsedReference {
+    let src = src.trim();
+    if src.is_empty() || src.starts_with('#') || src.starts_with('?') {
+        return ParsedReference::Unsupported;
+    }
+    if src
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
+        return ParsedReference::DataUri(src.to_owned());
+    }
+    if src.starts_with("//") {
+        return ParsedReference::ExternalUrl(format!("https:{src}"));
+    }
+    if let Some(colon) = reference_scheme_end(src) {
+        let scheme = &src[..colon];
+        let rest = &src[colon + 1..];
+        if scheme.len() == 1 && scheme.as_bytes()[0].is_ascii_alphabetic() {
+            return ParsedReference::LocalPath(local_path_from_reference(src));
+        }
+        if scheme.eq_ignore_ascii_case("http")
+            || scheme.eq_ignore_ascii_case("https")
+            || scheme.eq_ignore_ascii_case("mailto")
+        {
+            return ParsedReference::ExternalUrl(src.to_owned());
+        }
+        if scheme.eq_ignore_ascii_case("file") {
+            return parse_file_reference(rest);
+        }
+        return ParsedReference::Unsupported;
+    }
+    let path = local_path_from_reference(src);
+    if path.is_empty() {
+        ParsedReference::Unsupported
+    } else {
+        ParsedReference::LocalPath(path)
+    }
+}
+
+fn reference_scheme_end(src: &str) -> Option<usize> {
+    let colon = src.find(':')?;
+    if colon == 0 {
         return None;
     }
-    let raw = if let Some(rest) = src.strip_prefix("file://") {
-        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-        percent_decode(rest)
-    } else if let Some(rest) = src.strip_prefix("file:") {
-        percent_decode(rest)
+    let scheme = &src[..colon];
+    let mut bytes = scheme.bytes();
+    let first = bytes.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')) {
+        return None;
+    }
+    Some(colon)
+}
+
+fn local_path_from_reference(src: &str) -> String {
+    let end = src.find(['?', '#']).unwrap_or(src.len());
+    percent_decode(&src[..end])
+}
+
+fn parse_file_reference(rest: &str) -> ParsedReference {
+    let raw = if let Some(after) = rest.strip_prefix("//") {
+        if after.is_empty() {
+            return ParsedReference::Unsupported;
+        }
+        let split = after.find(['/', '\\']);
+        let (host, path) = match split {
+            Some(index) => (&after[..index], &after[index..]),
+            None => (after, ""),
+        };
+        if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+            path.to_owned()
+        } else if host.len() == 2
+            && host.as_bytes()[0].is_ascii_alphabetic()
+            && host.as_bytes()[1] == b':'
+        {
+            after.to_owned()
+        } else {
+            return ParsedReference::Unsupported;
+        }
     } else {
-        if let Some(colon) = src.find(':') {
-            let scheme = &src[..colon];
-            if !scheme.is_empty()
-                && !scheme.contains(['/', '\\'])
-                && !(scheme.len() == 1 && scheme.as_bytes()[0].is_ascii_alphabetic())
-            {
-                return None;
+        rest.to_owned()
+    };
+    let path = local_path_from_reference(&raw);
+    let path = strip_windows_file_url_drive(&path);
+    if path.is_empty() {
+        ParsedReference::Unsupported
+    } else {
+        ParsedReference::LocalPath(path)
+    }
+}
+
+fn strip_windows_file_url_drive(path: &str) -> String {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && matches!(bytes[3], b'/' | b'\\')
+    {
+        path[1..].to_owned()
+    } else {
+        path.to_owned()
+    }
+}
+
+fn resolve_server_file(src: &str, directory: &str) -> Option<ServerFileRef> {
+    match parse_reference(src) {
+        ParsedReference::LocalPath(path) => resolve_local_path(&path, directory),
+        _ => None,
+    }
+}
+
+fn resolve_local_path(path: &str, directory: &str) -> Option<ServerFileRef> {
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let name = file_name_for_path(path);
+    let mime = mime_for_name(&name).to_owned();
+    if is_absolute_path(path) {
+        Some(ServerFileRef {
+            fetch_path: path.to_owned(),
+            location: path_parent(path),
+            name,
+            mime,
+        })
+    } else {
+        Some(ServerFileRef {
+            fetch_path: path.to_owned(),
+            location: Some(directory.to_owned()),
+            name,
+            mime,
+        })
+    }
+}
+
+fn is_absolute_path(path: &str) -> bool {
+    path.starts_with('/')
+        || path.starts_with("\\\\")
+        || path.starts_with("//")
+        || is_windows_drive_path(path)
+}
+
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn path_parent(path: &str) -> Option<String> {
+    if path.starts_with('/') {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Some("/".to_owned());
+        }
+        let index = trimmed.rfind('/')?;
+        if index == 0 {
+            Some("/".to_owned())
+        } else {
+            Some(trimmed[..index].to_owned())
+        }
+    } else if is_windows_drive_path(path) {
+        windows_drive_parent(path)
+    } else if path.starts_with("\\\\") {
+        unc_parent(path)
+    } else {
+        None
+    }
+}
+
+fn windows_drive_parent(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    if trimmed.len() <= 2 {
+        return Some(format!("{}\\", &path[..1]));
+    }
+    if trimmed.len() == 3 && matches!(bytes[2], b'/' | b'\\') {
+        return Some(trimmed.to_owned());
+    }
+    match trimmed.rfind(['/', '\\']) {
+        Some(2) => Some(trimmed[..3].to_owned()),
+        Some(index) if index > 2 => Some(trimmed[..index].to_owned()),
+        _ => Some(format!("{}\\", &path[..1])),
+    }
+}
+
+fn unc_parent(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    if bytes.len() < 3
+        || !matches!(bytes[0], b'/' | b'\\')
+        || !matches!(bytes[1], b'/' | b'\\')
+    {
+        return None;
+    }
+    let mut index = 2;
+    while index < bytes.len() && !matches!(bytes[index], b'/' | b'\\') {
+        index += 1;
+    }
+    if index >= bytes.len() {
+        return None;
+    }
+    index += 1;
+    while index < bytes.len() && !matches!(bytes[index], b'/' | b'\\') {
+        index += 1;
+    }
+    let root_end = index;
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let last = trimmed.rfind(['/', '\\'])?;
+    if last >= root_end {
+        Some(trimmed[..last].to_owned())
+    } else {
+        Some(trimmed[..root_end].to_owned())
+    }
+}
+
+fn file_name_for_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let name = trimmed.rsplit(['/', '\\']).next().unwrap_or("");
+    if name.is_empty() || name == "." || name == ".." {
+        "file".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn reference_supported(src: &str) -> bool {
+    !matches!(parse_reference(src), ParsedReference::Unsupported)
+}
+
+fn open_markdown_link(s: &mut State, src: &str, tx: &mut Tx) {
+    match parse_reference(src) {
+        ParsedReference::ExternalUrl(url) => {
+            if let Err(error) = tx.open_url_then(&url, |s: &mut State, result, _| {
+                if let Err(error) = result {
+                    s.notice = Some(format!("Could not open link: {error}"));
+                }
+            }) {
+                s.notice = Some(format!("Could not open link: {error}"));
             }
         }
-        src.to_owned()
+        ParsedReference::DataUri(uri) => {
+            s.enqueue(Request::OpenReference {
+                target: OpenTarget::DataUri(uri),
+            });
+        }
+        ParsedReference::LocalPath(_) => {
+            let Some(directory) = s
+                .session
+                .as_ref()
+                .map(|session| session.location.directory.clone())
+            else {
+                s.notice = Some("Could not open file: no session directory".to_owned());
+                return;
+            };
+            let Some(file) = resolve_server_file(src, &directory) else {
+                s.notice = Some(format!("Could not open file: unsupported reference {src}"));
+                return;
+            };
+            s.enqueue(Request::OpenReference {
+                target: OpenTarget::ServerFile(file),
+            });
+        }
+        ParsedReference::Unsupported => {}
+    }
+}
+
+fn open_local_file(s: &mut State, tx: &mut Tx, path: &str, mime: &str) {
+    if let Some(handler) = FILE_OPEN_HANDLER.get().copied() {
+        if let Err(error) = handler(path, mime) {
+            s.notice = Some(format!("Could not open file: {error}"));
+        }
+        return;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = mime;
+        if let Err(error) = tx.open_path(path) {
+            s.notice = Some(format!("Could not open file: {error}"));
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = tx;
+        s.notice = Some("Could not open file: Android file opener unavailable".to_owned());
+    }
+}
+
+fn local_file_cache_dir() -> PathBuf {
+    if let Some(dirs) = rune::dirs::AppDirs::new("dev.echochamber") {
+        return dirs.cache().to_path_buf();
+    }
+    std::env::temp_dir().join("echochamber-cache")
+}
+
+fn write_open_file(name: &str, bytes: &[u8]) -> Result<String, String> {
+    let root = local_file_cache_dir().join("open-files");
+    fs::create_dir_all(&root)
+        .map_err(|error| format!("Could not create file cache {}: {error}", root.display()))?;
+    let token = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        format!(
+            "{}-{nanos}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
     };
-    if raw.trim().is_empty() {
-        return None;
+    let dir = root.join(token);
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("Could not create file directory {}: {error}", dir.display()))?;
+    let path = dir.join(sanitize_file_name(name));
+    fs::write(&path, bytes)
+        .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
+    Ok(path.display().to_string())
+}
+
+fn sanitize_file_name(name: &str) -> String {
+    let raw = name.rsplit(['/', '\\']).next().unwrap_or("file");
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch == '\0'
+            || ch.is_control()
+            || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
     }
-    if raw.starts_with('/') {
-        let path = Path::new(&raw);
-        let parent = path
-            .parent()
-            .map(|parent| parent.to_string_lossy().into_owned())
-            .filter(|parent| !parent.is_empty())
-            .unwrap_or_else(|| "/".to_owned());
-        Some((raw, Some(parent)))
-    } else {
-        Some((raw, Some(directory.to_owned())))
+    if out.trim().is_empty() || out.chars().all(|ch| ch == '.') {
+        return "file".to_owned();
     }
+    if out.chars().count() > 120 {
+        let extension = Path::new(&out)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(|extension| format!(".{extension}"))
+            .unwrap_or_default();
+        let budget = 120usize.saturating_sub(extension.chars().count());
+        let stem: String = out.chars().take(budget).collect();
+        out = format!("{stem}{extension}");
+    }
+    out
 }
 
 fn markdown_image_el_key(root: &str, src: &str) -> String {
@@ -8353,24 +8731,151 @@ fn markdown_image_el_key(root: &str, src: &str) -> String {
     format!("{root}:img:{:x}", hasher.finish())
 }
 
-fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
-    use base64::Engine as _;
-    let rest = uri.strip_prefix("data:")?;
+fn strip_data_uri_prefix(uri: &str) -> Option<&str> {
+    let prefix = uri.get(..5)?;
+    prefix.eq_ignore_ascii_case("data:").then(|| &uri[5..])
+}
+
+fn decode_data_uri_parts(uri: &str) -> Option<(String, Vec<u8>)> {
+    let rest = strip_data_uri_prefix(uri)?;
     let (meta, payload) = rest.split_once(',')?;
-    if !meta
+    let mime = meta
         .split(';')
-        .any(|part| part.eq_ignore_ascii_case("base64"))
-    {
-        return None;
+        .next()
+        .map(str::trim)
+        .filter(|mime| !mime.is_empty())
+        .unwrap_or("text/plain");
+    let is_base64 = meta
+        .split(';')
+        .skip(1)
+        .any(|part| part.trim().eq_ignore_ascii_case("base64"));
+    let bytes = if is_base64 {
+        use base64::Engine as _;
+        let engine = base64::engine::general_purpose::STANDARD;
+        engine.decode(payload.as_bytes()).ok().or_else(|| {
+            let cleaned: Vec<u8> = payload
+                .bytes()
+                .filter(|byte| !byte.is_ascii_whitespace())
+                .collect();
+            engine.decode(&cleaned).ok()
+        })?
+    } else {
+        percent_decode_bytes(payload)
+    };
+    Some((mime.to_owned(), bytes))
+}
+
+fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
+    decode_data_uri_parts(uri).map(|(_, bytes)| bytes)
+}
+
+fn data_uri_file_name(uri: &str) -> String {
+    let mime = strip_data_uri_prefix(uri)
+        .and_then(|rest| rest.split_once(',').map(|(meta, _)| meta))
+        .and_then(|meta| meta.split(';').next())
+        .map(str::trim)
+        .unwrap_or("");
+    let extension = extension_for_mime(mime);
+    if extension.is_empty() {
+        "file".to_owned()
+    } else {
+        format!("file.{extension}")
     }
-    let engine = base64::engine::general_purpose::STANDARD;
-    engine.decode(payload.as_bytes()).ok().or_else(|| {
-        let cleaned: Vec<u8> = payload
-            .bytes()
-            .filter(|byte| !byte.is_ascii_whitespace())
-            .collect();
-        engine.decode(&cleaned).ok()
-    })
+}
+
+fn extension_for_mime(mime: &str) -> &'static str {
+    let mime = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match mime.as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        "image/svg+xml" => "svg",
+        "image/heic" => "heic",
+        "image/heif" => "heif",
+        "application/pdf" => "pdf",
+        "application/json" => "json",
+        "text/csv" => "csv",
+        "text/html" => "html",
+        "text/css" => "css",
+        "text/javascript" | "application/javascript" => "js",
+        "text/plain" => "txt",
+        "application/xml" | "text/xml" => "xml",
+        "audio/mpeg" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/ogg" => "ogg",
+        "audio/mp4" => "m4a",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
+        "application/zip" => "zip",
+        "application/gzip" => "gz",
+        _ => "",
+    }
+}
+
+fn mime_for_extension(extension: &str) -> &'static str {
+    match extension {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "ico" => "image/x-icon",
+        "tif" | "tiff" => "image/tiff",
+        "avif" => "image/avif",
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" | "cjs" => "text/javascript",
+        "xml" => "application/xml",
+        "md" | "markdown" | "txt" | "log" | "rs" | "ts" | "tsx" | "jsx" | "py" | "go"
+        | "c" | "h" | "cc" | "cpp" | "hpp" | "java" | "kt" | "swift" | "sh" | "bash"
+        | "zsh" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "sql" => "text/plain",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "gz" => "application/gzip",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "apk" => "application/vnd.android.package-archive",
+        _ => "application/octet-stream",
+    }
+}
+
+fn mime_for_name(name: &str) -> &'static str {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    mime_for_extension(&extension)
 }
 
 fn open_image_overlay(s: &mut State, keys: Vec<String>, index: usize) {

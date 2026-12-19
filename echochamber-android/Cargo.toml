@@ -9,3 +9,6 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "8ea656151f38618c92757b7af6f4abb5cc0244a5", default-features = false }
 echochamber-app = { path = "../echochamber-app" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni-sys = "0.3"

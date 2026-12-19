@@ -80,7 +80,9 @@ else
   echo "kotlin-stdlib.jar not found under $KOTLIN_HOME" >&2
   exit 1
 fi
-kotlinc -cp "$ANDROID_JAR" -jvm-target 11 -d "$OUT/classes.jar" "$RUNE_DIR"/crates/rune/android/src/main/java/dev/rune/*.kt
+kotlinc -cp "$ANDROID_JAR" -jvm-target 11 -d "$OUT/classes.jar" \
+  "$RUNE_DIR"/crates/rune/android/src/main/java/dev/rune/*.kt \
+  "$ROOT"/echochamber-android/java/dev/echochamber/*.kt
 "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" "$OUT/classes.jar" "$KOTLIN_STDLIB" >/dev/null 2>&1
 
 cp "$OUT"/dex/classes*.dex "$OUT/apk/"

@@ -3787,28 +3787,260 @@ fn brainstorm_layout_places_nested_forks_by_depth() {
     assert!(height > 104.0);
 }
 #[test]
-fn headless_markdown_image_sources_resolve_relative_absolute_and_file_urls() {
+fn headless_markdown_references_resolve_universally() {
+    fn resolved(
+        src: &str,
+        directory: &str,
+    ) -> Option<(String, Option<String>, String, String)> {
+        resolve_server_file(src, directory)
+            .map(|file| (file.fetch_path, file.location, file.name, file.mime))
+    }
     assert_eq!(
-        markdown_image_fetch_target("charts/chart.png", "/tmp/p1"),
-        Some(("charts/chart.png".to_owned(), Some("/tmp/p1".to_owned())))
+        resolved("charts/chart.png", "/tmp/p1"),
+        Some((
+            "charts/chart.png".to_owned(),
+            Some("/tmp/p1".to_owned()),
+            "chart.png".to_owned(),
+            "image/png".to_owned()
+        ))
     );
     assert_eq!(
-        markdown_image_fetch_target("/tmp/shots/a.png", "/tmp/p1"),
-        Some(("/tmp/shots/a.png".to_owned(), Some("/tmp/shots".to_owned())))
+        resolved("docs/report.pdf?x=1#top", "/tmp/p1"),
+        Some((
+            "docs/report.pdf".to_owned(),
+            Some("/tmp/p1".to_owned()),
+            "report.pdf".to_owned(),
+            "application/pdf".to_owned()
+        ))
     );
     assert_eq!(
-        markdown_image_fetch_target("file:///tmp/a%20b.png", "/tmp/p1"),
-        Some(("/tmp/a b.png".to_owned(), Some("/tmp".to_owned())))
+        resolved("/tmp/shots/a.png", "/tmp/p1"),
+        Some((
+            "/tmp/shots/a.png".to_owned(),
+            Some("/tmp/shots".to_owned()),
+            "a.png".to_owned(),
+            "image/png".to_owned()
+        ))
     );
     assert_eq!(
-        markdown_image_fetch_target("https://example.com/a.png", "/tmp/p1"),
+        resolved("file:///tmp/a%20b.png", "/tmp/p1"),
+        Some((
+            "/tmp/a b.png".to_owned(),
+            Some("/tmp".to_owned()),
+            "a b.png".to_owned(),
+            "image/png".to_owned()
+        ))
+    );
+    assert_eq!(
+        resolved("file://localhost/tmp/notes.txt", "/tmp/p1"),
+        Some((
+            "/tmp/notes.txt".to_owned(),
+            Some("/tmp".to_owned()),
+            "notes.txt".to_owned(),
+            "text/plain".to_owned()
+        ))
+    );
+    assert_eq!(
+        resolved("file://remote/tmp/notes.txt", "/tmp/p1"),
         None
     );
     assert_eq!(
-        markdown_image_fetch_target("//example.com/a.png", "/tmp/p1"),
-        None
+        resolved("file:///C:/Users/me/report.pdf", "/tmp/p1"),
+        Some((
+            "C:/Users/me/report.pdf".to_owned(),
+            Some("C:/Users/me".to_owned()),
+            "report.pdf".to_owned(),
+            "application/pdf".to_owned()
+        ))
     );
+    assert_eq!(
+        resolved(r"C:\Users\me\report.pdf", "/tmp/p1"),
+        Some((
+            r"C:\Users\me\report.pdf".to_owned(),
+            Some(r"C:\Users\me".to_owned()),
+            "report.pdf".to_owned(),
+            "application/pdf".to_owned()
+        ))
+    );
+    assert_eq!(
+        resolved(r"\\server\share\dir\file.txt", "/tmp/p1"),
+        Some((
+            r"\\server\share\dir\file.txt".to_owned(),
+            Some(r"\\server\share\dir".to_owned()),
+            "file.txt".to_owned(),
+            "text/plain".to_owned()
+        ))
+    );
+    assert_eq!(
+        resolved(r"\\server\share\file.txt", "/tmp/p1"),
+        Some((
+            r"\\server\share\file.txt".to_owned(),
+            Some(r"\\server\share".to_owned()),
+            "file.txt".to_owned(),
+            "text/plain".to_owned()
+        ))
+    );
+    assert_eq!(resolved("https://example.com/a.png", "/tmp/p1"), None);
+    assert_eq!(resolved("//example.com/a.png", "/tmp/p1"), None);
+    assert_eq!(resolved("mailto:help@example.com", "/tmp/p1"), None);
+    assert_eq!(resolved("javascript:alert(1)", "/tmp/p1"), None);
+    assert_eq!(resolved("#section", "/tmp/p1"), None);
+    assert_eq!(resolved("data:text/plain,hello", "/tmp/p1"), None);
+    assert_eq!(
+        parse_reference("//example.com/a.png"),
+        ParsedReference::ExternalUrl("https://example.com/a.png".to_owned())
+    );
+    assert_eq!(
+        parse_reference("javascript:alert(1)"),
+        ParsedReference::Unsupported
+    );
+    assert!(reference_supported("docs/report.pdf"));
+    assert!(reference_supported("data:text/plain,hello"));
+    assert!(!reference_supported("javascript:alert(1)"));
     assert_eq!(markdown_image_name("file:///tmp/a%20b.png"), "a b.png");
+    assert_eq!(
+        decode_data_uri("data:text/plain,hello%20world"),
+        Some(b"hello world".to_vec())
+    );
+    assert_eq!(
+        decode_data_uri_parts("data:image/png;base64,iVBORw0KGgo="),
+        Some(("image/png".to_owned(), vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]))
+    );
+}
+
+#[test]
+fn headless_markdown_links_open_urls_and_fetch_server_files() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1000.0, 1200.0));
+    rt.update(|s, _| {
+        s.image_cache = Some(ImageCache::new(Arc::new(|| {})));
+        s.open_session = Some("s1".to_owned());
+        s.session = None;
+        s.messages.clear();
+        s.pending.clear();
+        s.settings.markdown = MarkdownMode::Render;
+    });
+    deliver(
+        &mut rt,
+        Request::Session("s1".to_owned()),
+        Ok(Payload::Session(Box::new(session("s1", "Links")))),
+    );
+    let body = "[Web](https://example.com/page)\n\n[Mail](mailto:help@example.com)\n\n[Report](docs/report.pdf)\n\n[Abs](/tmp/p1/chart.png?x=1#top)\n\n[Bad](javascript:alert(1))";
+    deliver(
+        &mut rt,
+        Request::Messages("s1".to_owned()),
+        Ok(Payload::Messages {
+            session_id: "s1".to_owned(),
+            messages: vec![user_message("u1", body)],
+        }),
+    );
+    rt.update(|s, _| s.notice = None);
+    rt.frame(0.0);
+    assert!(
+        rt.elements().iter().any(|element| {
+            element.key.as_deref() == Some("https://example.com/page")
+                && element.role == "link"
+        }),
+        "http link is interactive"
+    );
+    assert!(
+        !rt.elements().iter().any(|element| {
+            element.key.as_deref() == Some("javascript:alert(1)") && element.role == "link"
+        }),
+        "unsupported scheme is not interactive"
+    );
+
+    rt.click("https://example.com/page");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.take_url_requests(),
+        vec!["https://example.com/page".to_owned()]
+    );
+    rt.click("mailto:help@example.com");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.take_url_requests(),
+        vec!["mailto:help@example.com".to_owned()]
+    );
+
+    rt.click("docs/report.pdf");
+    rt.frame(0.0);
+    let report_target = rt
+        .state
+        .pending
+        .values()
+        .find_map(|request| match request {
+            Request::OpenReference { target } => Some(target.clone()),
+            _ => None,
+        })
+        .expect("relative file request");
+    assert_eq!(
+        report_target,
+        OpenTarget::ServerFile(ServerFileRef {
+            fetch_path: "docs/report.pdf".to_owned(),
+            location: Some("/tmp/p1".to_owned()),
+            name: "report.pdf".to_owned(),
+            mime: "application/pdf".to_owned(),
+        })
+    );
+    deliver(
+        &mut rt,
+        Request::OpenReference {
+            target: report_target,
+        },
+        Ok(Payload::FileReady {
+            path: "/tmp/cache/report.pdf".to_owned(),
+            mime: "application/pdf".to_owned(),
+        }),
+    );
+    assert_eq!(
+        rt.take_path_requests(),
+        vec![rune::PathRequest {
+            path: PathBuf::from("/tmp/cache/report.pdf"),
+            action: rune::PathAction::Open,
+        }]
+    );
+
+    rt.click("/tmp/p1/chart.png?x=1#top");
+    rt.frame(0.0);
+    let absolute_target = rt
+        .state
+        .pending
+        .values()
+        .find_map(|request| match request {
+            Request::OpenReference { target }
+                if matches!(
+                    target,
+                    OpenTarget::ServerFile(ServerFileRef { fetch_path, .. })
+                        if fetch_path == "/tmp/p1/chart.png"
+                ) =>
+            {
+                Some(target.clone())
+            }
+            _ => None,
+        })
+        .expect("absolute file request");
+    assert_eq!(
+        absolute_target,
+        OpenTarget::ServerFile(ServerFileRef {
+            fetch_path: "/tmp/p1/chart.png".to_owned(),
+            location: Some("/tmp/p1".to_owned()),
+            name: "chart.png".to_owned(),
+            mime: "image/png".to_owned(),
+        })
+    );
+    deliver(
+        &mut rt,
+        Request::OpenReference {
+            target: absolute_target,
+        },
+        Err("not found".to_owned()),
+    );
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some("Could not open chart.png: not found")
+    );
 }
 
 #[test]
