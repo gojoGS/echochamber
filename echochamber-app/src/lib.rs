@@ -6466,10 +6466,10 @@ fn fold_spacer() -> El {
 
 fn running_sessions(running: &[Session], collapsed: &HashSet<String>, l: Look) -> El {
     let t = l.theme.t;
-    let mut root = col();
-    root = root.child(heading("Running", l));
+    let mut root = col().key("running-sessions");
+    root = root.child(heading("Running", l).key("running-heading"));
     if running.is_empty() {
-        root = root.child(note("No running sessions", l));
+        root = root.child(note("No running sessions", l).key("running-empty"));
     }
     let sessions: Vec<&Session> = running.iter().collect();
     let (order, has_children) = session_tree_layout(&sessions, collapsed);
@@ -7055,10 +7055,10 @@ fn project_session_row(
 
 fn projects_list(s: &State, l: Look) -> El {
     let t = l.theme.t;
-    let mut root = col();
-    root = root.child(heading("Projects", l));
+    let mut root = col().key("projects-list");
+    root = root.child(heading("Projects", l).key("projects-heading"));
     if s.projects.is_empty() {
-        root = root.child(note("No projects", l));
+        root = root.child(note("No projects", l).key("projects-empty"));
     }
     for project in ordered_projects(s) {
         let label = project_label(project);
@@ -7156,10 +7156,15 @@ fn projects_list(s: &State, l: Look) -> El {
         let base_loaded = s.project_sessions.contains_key(&id);
         let worktrees_loaded = s.project_worktrees.contains_key(&id);
         if !base_loaded && !worktrees_loaded {
-            root = root.child(note("Loading…", l));
+            root = root.child(note("Loading…", l).key(format!("project-loading-{id}")));
             continue;
         }
-        let mut nested = col().w_full().min_w(0.0).gap(2.0).padding(4.0);
+        let mut nested = col()
+            .key(format!("project-nested-{id}"))
+            .w_full()
+            .min_w(0.0)
+            .gap(2.0)
+            .padding(4.0);
         let mut has_content = false;
         if let Some(items) = s.project_sessions.get(&id) {
             let sessions: Vec<&Session> = items.iter().map(|ps| &ps.session).collect();
@@ -7183,7 +7188,8 @@ fn projects_list(s: &State, l: Look) -> El {
                 has_content = true;
             }
         } else {
-            nested = nested.child(note("Loading sessions…", l));
+            nested = nested
+                .child(note("Loading sessions…", l).key(format!("project-sessions-loading-{id}")));
             has_content = true;
         }
         if let Some(worktrees) = s.project_worktrees.get(&id) {
@@ -7312,13 +7318,14 @@ fn projects_list(s: &State, l: Look) -> El {
                 }
             }
         } else {
-            nested = nested.child(note("Loading worktrees…", l));
+            nested = nested
+                .child(note("Loading worktrees…", l).key(format!("project-worktrees-loading-{id}")));
             has_content = true;
         }
         if has_content {
             root = root.child(nested);
         } else {
-            root = root.child(note("No sessions", l));
+            root = root.child(note("No sessions", l).key(format!("project-no-sessions-{id}")));
         }
     }
     root
@@ -14635,10 +14642,10 @@ fn sidebar_panel(s: &State, l: Look, width: f32, mobile: bool) -> El {
     ));
     sidebar_scroll = sidebar_scroll.child(projects_list(s, l));
     if !s.pending.is_empty() && s.running.is_empty() && s.projects.is_empty() {
-        sidebar_scroll = sidebar_scroll.child(note("Loading…", l));
+        sidebar_scroll = sidebar_scroll.child(note("Loading…", l).key("sidebar-loading"));
     }
     if let Some(error) = &s.error {
-        sidebar_scroll = sidebar_scroll.child(note(error, l));
+        sidebar_scroll = sidebar_scroll.child(note(error, l).key("sidebar-error"));
     }
     let settings_nav = row()
         .key("settings-nav")
