@@ -135,16 +135,6 @@ pub(crate) fn brainstorm_fork_edges(sessions: &[Session]) -> Vec<(String, String
         .collect()
 }
 
-/// Whether `session` is a fork child of another loaded session.
-pub(crate) fn brainstorm_is_child_node(session: &Session, sessions: &[Session]) -> bool {
-    session.fork.as_ref().is_some_and(|fork| {
-        fork.session_id != session.id
-            && sessions
-                .iter()
-                .any(|candidate| candidate.id == fork.session_id)
-    })
-}
-
 /// Sessions in the connected fork component containing `focus`; all sessions when unscoped.
 pub(crate) fn brainstorm_visible_sessions(
     sessions: &[Session],
@@ -501,37 +491,13 @@ fn handle_brainstorm_drag(s: &mut State, source: &str, d: &mut Drag) {
     }
 }
 
-fn open_brainstorm_node_menu(tx: &mut Tx, session_id: String, press: PointerPress) {
-    let menu =
-        PopupMenu::new().item(PopupItem::new("delete-session", "Delete session").destructive(true));
-    tx.popup_menu(menu, press, move |s: &mut State, picked, _tx| {
-        if picked == Some("delete-session") {
-            delete_brainstorm_node(s, &session_id);
-        }
-    });
-}
-
-pub(crate) fn delete_brainstorm_node(s: &mut State, session_id: &str) {
-    let Some(session) = s
-        .brainstorm
-        .sessions
-        .iter()
-        .find(|session| session.id == session_id)
-    else {
-        return;
-    };
-    if !brainstorm_is_child_node(session, &s.brainstorm.sessions) {
-        return;
-    }
-    if s.pending.values().any(
-        |request| matches!(request, Request::DeleteSession { session } if session == session_id),
-    ) {
-        return;
-    }
-    s.notice = Some("Deleting session…".to_owned());
-    s.enqueue(Request::DeleteSession {
-        session: session_id.to_owned(),
-    });
+fn open_brainstorm_node_menu(
+    tx: &mut Tx,
+    session_id: String,
+    title: String,
+    press: PointerPress,
+) {
+    open_session_context_menu(tx, session_id, title, press);
 }
 
 fn ghost_card(key: &str, label: &str, position: [f32; 2], l: Look, accent: bool) -> El {
@@ -761,7 +727,8 @@ pub(crate) fn brainstorm_view(s: &State, l: Look, compact: bool) -> El {
         let accessible = format!("{title}. {status_label}. {context_text}. Worktree {worktree}");
         let press_id = session.id.clone();
         let drag_id = session.id.clone();
-        let is_child = brainstorm_is_child_node(session, &sessions);
+        let menu_id = session.id.clone();
+        let menu_title = session.title.clone().unwrap_or_default();
         let card = col()
             .key(format!("brainstorm-node-{}", session.id))
             .role("button")
@@ -854,15 +821,15 @@ pub(crate) fn brainstorm_view(s: &State, l: Look, compact: bool) -> El {
             })
             .on_drag(move |s: &mut State, d: &mut Drag, _tx: &mut Tx| {
                 handle_brainstorm_drag(s, &drag_id, d)
-            });
-        let card = if is_child {
-            let menu_id = session.id.clone();
-            card.on_secondary_press(move |_s: &mut State, press: PointerPress, tx: &mut Tx| {
-                open_brainstorm_node_menu(tx, menu_id.clone(), press);
             })
-        } else {
-            card
-        };
+            .on_secondary_press(move |_s: &mut State, press: PointerPress, tx: &mut Tx| {
+                open_brainstorm_node_menu(
+                    tx,
+                    menu_id.clone(),
+                    menu_title.clone(),
+                    press,
+                );
+            });
         canvas = canvas.child(card);
     }
 

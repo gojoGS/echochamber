@@ -463,6 +463,8 @@ fn mobile_view(s: &State, cx: &mut Cx<State>) -> El {
         if let Some(overlay) = media_grid_view(s, l, width, height) {
             overlays.push(overlay);
         }
+    }
+    if !s.mobile_settings_open && !s.mobile_server_settings && !s.show_settings {
         if let Some(overlay) = session_dialog_overlay(s, l, width, height) {
             overlays.push(overlay);
         }
@@ -977,5 +979,44 @@ mod tests {
                 "{key} has no filled circle"
             );
         }
+    }
+
+    #[test]
+    fn mobile_drawer_session_context_menu_opens_and_renames() {
+        let _config = ConfigRoot::new();
+        let mut state = mobile_state(false);
+        state.mobile_drawer_open = true;
+        state.projects = vec![test_project("p1", "Alpha")];
+        state.expanded_projects.insert("p1".to_owned());
+        let mut chat = test_session("s1", "Drawer chat");
+        chat.project_id = "p1".to_owned();
+        state.project_sessions.insert(
+            "p1".to_owned(),
+            vec![ProjectSession {
+                session: chat,
+                latest_user: None,
+            }],
+        );
+        let mut rt = mobile_runtime(state, (393.0, 852.0));
+        let (rect, _) = rt
+            .presented("project-session-p1-s1")
+            .expect("drawer session row");
+        let x = (rect[0] + rect[2] * 0.5).min(393.0 - 12.0);
+        let y = rect[1] + rect[3] * 0.5;
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.find("context-menu-item-rename-session").is_some());
+        assert!(rt.find("context-menu-item-move-to-worktree").is_some());
+        assert!(rt.find("context-menu-item-interrupt-session").is_some());
+        assert!(rt.find("context-menu-item-fork-session").is_some());
+        assert!(rt.find("context-menu-item-delete-session").is_some());
+
+        rt.click("context-menu-item-rename-session");
+        rt.frame(0.0);
+        assert!(!rt.state.mobile_drawer_open);
+        assert!(rt.state.rename_open);
+        assert_eq!(rt.state.rename_target.as_deref(), Some("s1"));
+        assert!(rt.find("session-rename-overlay").is_some());
     }
 }

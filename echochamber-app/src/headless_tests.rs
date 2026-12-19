@@ -438,6 +438,7 @@ fn headless_projects_sort_by_activity_and_pin_through_context_menu() {
                 .into_iter()
                 .map(|(id, latest)| (id.to_owned(), latest))
                 .collect(),
+            session_meta: HashMap::new(),
         }),
     );
 
@@ -2020,6 +2021,7 @@ fn headless_sidebar_bottom_settings_context_usage_and_media_grid() {
         Ok(Payload::Projects {
             projects: vec![project("p1", "Alpha"), project("p2", "Beta")],
             latest_finished: HashMap::new(),
+            session_meta: HashMap::new(),
         }),
     );
     let (sidebar, _) = rt.presented("sidebar").expect("sidebar");
@@ -2169,6 +2171,7 @@ fn headless_client_slash_commands_dialogs_and_actions() {
         Ok(Payload::Projects {
             projects: vec![project("p1", "Alpha")],
             latest_finished: HashMap::new(),
+            session_meta: HashMap::new(),
         }),
     );
     alt(&mut rt, 'e');
@@ -2687,6 +2690,7 @@ fn headless_find_timeline_menu_and_sidebar_new_session() {
         Ok(Payload::Projects {
             projects: vec![project("p1", "Alpha")],
             latest_finished: HashMap::new(),
+            session_meta: HashMap::new(),
         }),
     );
     rt.update(|s, _| s.pending.clear());
@@ -2701,6 +2705,198 @@ fn headless_find_timeline_menu_and_sidebar_new_session() {
 }
 
 #[test]
+fn headless_collapsed_project_underlines_unread_sessions() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((900.0, 1000.0));
+    rt.update(|s, _| {
+        s.projects.clear();
+        s.expanded_projects.clear();
+        s.session_meta.clear();
+        s.unread_projects.clear();
+    });
+    let mut session_meta = HashMap::new();
+    session_meta.insert(
+        "s1".to_owned(),
+        SessionMeta {
+            project_id: "p1".to_owned(),
+            idle: Some(2.0),
+            viewed: Some(1.0),
+        },
+    );
+    deliver(
+        &mut rt,
+        Request::Projects,
+        Ok(Payload::Projects {
+            projects: vec![project("p1", "Alpha")],
+            latest_finished: HashMap::new(),
+            session_meta,
+        }),
+    );
+    assert!(!rt.state.expanded_projects.contains("p1"));
+    let underlined = |rt: &mut Runtime<State>| {
+        let frame = rt.frame_snapshot(0.0);
+        frame.snapshot.commands.iter().any(|command| {
+            matches!(
+                command,
+                rune::PaintCommand::Text(run)
+                    if run.key.as_deref() == Some("project-name-p1") && run.underline.is_some()
+            )
+        })
+    };
+    assert!(
+        underlined(&mut rt),
+        "collapsed project with an unread session is underlined"
+    );
+
+    // Viewing the unread session clears the project marker without expanding it.
+    deliver_event(
+        &mut rt,
+        server_event(
+            "evt-viewed",
+            "session.viewed",
+            serde_json::json!({ "sessionID": "s1", "idle": 2.0 }),
+        ),
+    );
+    assert!(!underlined(&mut rt), "viewed session clears project underline");
+
+    // A later idle transition makes the project unread again while still collapsed.
+    let mut idle = server_event(
+        "evt-idle",
+        "session.idle",
+        serde_json::json!({ "sessionID": "s1" }),
+    );
+    idle.created = Some(3.0);
+    deliver_event(&mut rt, idle);
+    assert!(
+        underlined(&mut rt),
+        "idle transition marks the collapsed project unread"
+    );
+}
+
+#[test]
+fn headless_project_session_context_menu_actions() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1100.0, 1000.0));
+    deliver(
+        &mut rt,
+        Request::Projects,
+        Ok(Payload::Projects {
+            projects: vec![project("p1", "Alpha")],
+            latest_finished: HashMap::new(),
+            session_meta: HashMap::new(),
+        }),
+    );
+    rt.update(|s, _| s.pending.clear());
+    rt.click("project-p1");
+    deliver(
+        &mut rt,
+        Request::ProjectSessions {
+            project_id: "p1".to_owned(),
+            directory: "/tmp/p1".to_owned(),
+        },
+        Ok(Payload::ProjectSessions {
+            project_id: "p1".to_owned(),
+            sessions: vec![ProjectSession {
+                session: session("s1", "Feature chat"),
+                latest_user: None,
+            }],
+        }),
+    );
+    deliver(
+        &mut rt,
+        Request::ProjectWorktrees {
+            project_id: "p1".to_owned(),
+        },
+        Ok(Payload::ProjectWorktrees {
+            project_id: "p1".to_owned(),
+            worktrees: Vec::new(),
+        }),
+    );
+    rt.update(|s, _| s.pending.clear());
+
+    right_click(&mut rt, "project-session-p1-s1");
+    assert!(
+        rt.state
+            .popup_menu
+            .as_ref()
+            .is_some_and(|menu| menu.is_open())
+    );
+    for item in [
+        "rename-session",
+        "move-to-worktree",
+        "interrupt-session",
+        "fork-session",
+        "delete-session",
+    ] {
+        assert!(
+            rt.find(&format!("context-menu-item-{item}")).is_some(),
+            "{item} is offered in the projects list"
+        );
+    }
+
+    // Rename edits the right-clicked session, not only the open conversation.
+    rt.click("context-menu-item-rename-session");
+    rt.frame(0.0);
+    assert!(rt.state.rename_open);
+    assert_eq!(rt.state.rename_target.as_deref(), Some("s1"));
+    assert_eq!(rt.state.rename_edit.text, "Feature chat");
+    rt.update(|s, _| {
+        s.rename_edit = TextEdit::new("Renamed chat".to_owned());
+    });
+    rt.click("session-rename-confirm");
+    rt.frame(0.0);
+    assert!(!rt.state.rename_open);
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(
+            request,
+            Request::RenameSession { session, title }
+                if session == "s1" && title == "Renamed chat"
+        )
+    }));
+    rt.update(|s, _| s.pending.clear());
+
+    right_click(&mut rt, "project-session-p1-s1");
+    rt.click("context-menu-item-move-to-worktree");
+    rt.frame(0.0);
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(
+            request,
+            Request::MoveSessionToWorktree { session, project_id, name }
+                if session == "s1" && project_id == "p1" && name == "feature-chat"
+        )
+    }));
+    rt.update(|s, _| s.pending.clear());
+
+    right_click(&mut rt, "project-session-p1-s1");
+    rt.click("context-menu-item-interrupt-session");
+    rt.frame(0.0);
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(request, Request::InterruptSession { session } if session == "s1")
+    }));
+    rt.update(|s, _| s.pending.clear());
+
+    right_click(&mut rt, "project-session-p1-s1");
+    rt.click("context-menu-item-fork-session");
+    rt.frame(0.0);
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(
+            request,
+            Request::ForkSession { session, before } if session == "s1" && before.is_none()
+        )
+    }));
+    rt.update(|s, _| s.pending.clear());
+
+    right_click(&mut rt, "project-session-p1-s1");
+    rt.click("context-menu-item-delete-session");
+    rt.frame(0.0);
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(request, Request::DeleteSession { session } if session == "s1")
+    }));
+}
+
+#[test]
 fn headless_project_worktrees_listing_creation_and_removal() {
     let _lock = lock();
     let _config = TestConfig::new();
@@ -2712,6 +2908,7 @@ fn headless_project_worktrees_listing_creation_and_removal() {
         Ok(Payload::Projects {
             projects: vec![project("p1", "Alpha")],
             latest_finished: HashMap::new(),
+            session_meta: HashMap::new(),
         }),
     );
     rt.update(|s, _| s.pending.clear());
@@ -2907,6 +3104,7 @@ fn headless_sidebar_nests_subagent_sessions_under_parent() {
         Ok(Payload::Projects {
             projects: vec![project("p1", "Alpha")],
             latest_finished: HashMap::new(),
+            session_meta: HashMap::new(),
         }),
     );
     rt.update(|s, _| s.pending.clear());
@@ -3019,6 +3217,7 @@ fn headless_session_header_shows_worktree_badge() {
         Ok(Payload::Projects {
             projects: vec![project("p1", "Alpha")],
             latest_finished: HashMap::new(),
+            session_meta: HashMap::new(),
         }),
     );
 
@@ -3433,6 +3632,7 @@ fn headless_brainstorm_graph_navigates_and_forks_by_ctrl_drag() {
         Ok(Payload::Projects {
             projects: vec![project("p1", "Alpha")],
             latest_finished: HashMap::new(),
+            session_meta: HashMap::new(),
         }),
     );
     seed_conversation(&mut rt);
@@ -3630,7 +3830,7 @@ fn headless_brainstorm_graph_navigates_and_forks_by_ctrl_drag() {
 }
 
 #[test]
-fn headless_brainstorm_scopes_component_and_deletes_child_nodes_only() {
+fn headless_brainstorm_scopes_component_and_offers_node_actions() {
     let _lock = lock();
     let _config = TestConfig::new();
     let mut rt = runtime((1100.0, 900.0));
@@ -3640,6 +3840,7 @@ fn headless_brainstorm_scopes_component_and_deletes_child_nodes_only() {
         Ok(Payload::Projects {
             projects: vec![project("p1", "Alpha")],
             latest_finished: HashMap::new(),
+            session_meta: HashMap::new(),
         }),
     );
     seed_conversation(&mut rt);
@@ -3708,10 +3909,6 @@ fn headless_brainstorm_scopes_component_and_deletes_child_nodes_only() {
         }));
     }
 
-    // Root nodes have no delete action.
-    right_click(&mut rt, "brainstorm-node-s1");
-    assert!(!rt.state.popup_menu.as_ref().is_some_and(|menu| menu.is_open()));
-
     // Right-clicking a child opens the delete action.
     right_click(&mut rt, "brainstorm-node-s2");
     assert!(
@@ -3749,6 +3946,28 @@ fn headless_brainstorm_scopes_component_and_deletes_child_nodes_only() {
     assert!(rt.state.pending.values().any(|request| {
         matches!(request, Request::BrainstormSessions)
     }));
+
+    // Every graph node offers the session actions on right-click.
+    rt.update(|s, _| s.pending.clear());
+    right_click(&mut rt, "brainstorm-node-s1");
+    assert!(
+        rt.state
+            .popup_menu
+            .as_ref()
+            .is_some_and(|menu| menu.is_open())
+    );
+    for item in [
+        "rename-session",
+        "move-to-worktree",
+        "interrupt-session",
+        "fork-session",
+        "delete-session",
+    ] {
+        assert!(
+            rt.find(&format!("context-menu-item-{item}")).is_some(),
+            "{item} is offered on root nodes"
+        );
+    }
 }
 
 #[test]

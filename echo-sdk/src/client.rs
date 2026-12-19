@@ -118,6 +118,14 @@ impl EchochamberClient {
         self.oc_client.session_view(session_id, idle)
     }
 
+    pub fn interrupt_session(&self, session_id: &str) -> Result<bool, Error> {
+        self.oc_client.session_interrupt(session_id)
+    }
+
+    pub fn move_session(&self, session_id: &str, directory: &str) -> Result<(), Error> {
+        self.oc_client.session_move(session_id, directory)
+    }
+
     pub fn create_session(&self, directory: Option<&str>) -> Result<Session, Error> {
         self.oc_client.session_create(&CreateSessionInput {
             directory: directory.map(str::to_owned),

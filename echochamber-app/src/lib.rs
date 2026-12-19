@@ -508,6 +508,14 @@ enum Request {
         session: String,
         title: String,
     },
+    MoveSessionToWorktree {
+        session: String,
+        project_id: String,
+        name: String,
+    },
+    InterruptSession {
+        session: String,
+    },
     StageRevert {
         session: String,
         message: String,
@@ -1745,6 +1753,7 @@ enum Payload {
     Projects {
         projects: Vec<Project>,
         latest_finished: HashMap<String, f64>,
+        session_meta: HashMap<String, SessionMeta>,
     },
     ProjectSessions {
         project_id: String,
@@ -1820,6 +1829,14 @@ enum Payload {
         session_id: String,
     },
     SessionRenamed(Box<Session>),
+    SessionMovedToWorktree {
+        worktree: Worktree,
+        session: Option<Box<Session>>,
+    },
+    SessionInterrupted {
+        session_id: String,
+        interrupted: bool,
+    },
     RevertStaged {
         session_id: String,
         revert: RevertInfo,
@@ -1936,6 +1953,20 @@ struct MarkdownImageLookup {
     overlay_keys: Rc<HashMap<String, String>>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct SessionMeta {
+    project_id: String,
+    idle: Option<f64>,
+    viewed: Option<f64>,
+}
+
+impl SessionMeta {
+    fn is_unread(&self) -> bool {
+        self.idle
+            .is_some_and(|idle| self.viewed.is_none_or(|viewed| viewed < idle))
+    }
+}
+
 struct ImageOverlay {
     keys: Vec<String>,
     index: usize,
@@ -1957,6 +1988,8 @@ struct State {
     running: Vec<Session>,
     projects: Vec<Project>,
     project_latest_finished: HashMap<String, f64>,
+    session_meta: HashMap<String, SessionMeta>,
+    unread_projects: HashSet<String>,
     expanded_projects: HashSet<String>,
     collapsed_session_children: HashSet<String>,
     collapsed_worktree_sessions: HashSet<String>,
@@ -2000,6 +2033,7 @@ struct State {
     fork_dialog_open: bool,
     timeline_open: bool,
     rename_open: bool,
+    rename_target: Option<String>,
     rename_edit: TextEdit,
     find_open: bool,
     find_edit: TextEdit,
@@ -2081,6 +2115,8 @@ impl State {
             running: Vec::new(),
             projects: Vec::new(),
             project_latest_finished: HashMap::new(),
+            session_meta: HashMap::new(),
+            unread_projects: HashSet::new(),
             expanded_projects: HashSet::new(),
             collapsed_session_children: HashSet::new(),
             collapsed_worktree_sessions: HashSet::new(),
@@ -2124,6 +2160,7 @@ impl State {
             fork_dialog_open: false,
             timeline_open: false,
             rename_open: false,
+            rename_target: None,
             rename_edit: TextEdit::default(),
             find_open: false,
             find_edit: TextEdit::default(),
@@ -3528,9 +3565,35 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
                     latest_finished.insert(project.id.clone(), idle);
                 }
             }
+            let mut session_meta = HashMap::with_capacity(sessions.len());
+            for session in &sessions {
+                let project_id = projects
+                    .iter()
+                    .find(|project| project.id == session.project_id)
+                    .or_else(|| {
+                        projects.iter().find(|project| {
+                            project.canonical == session.location.directory
+                                || project
+                                    .sandboxes
+                                    .iter()
+                                    .any(|directory| directory == &session.location.directory)
+                        })
+                    })
+                    .map(|project| project.id.clone())
+                    .unwrap_or_else(|| session.project_id.clone());
+                session_meta.insert(
+                    session.id.clone(),
+                    SessionMeta {
+                        project_id,
+                        idle: session.time.idle,
+                        viewed: session.time.viewed,
+                    },
+                );
+            }
             Ok(Payload::Projects {
                 projects,
                 latest_finished,
+                session_meta,
             })
         }
         Request::ProjectSessions {
@@ -3726,6 +3789,37 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
         Request::RenameSession { session, title } => client
             .rename_session(session, title)
             .map(|session| Payload::SessionRenamed(Box::new(session)))
+            .map_err(|error| error.to_string()),
+        Request::MoveSessionToWorktree {
+            session,
+            project_id,
+            name,
+        } => {
+            let worktree = client
+                .create_worktree(&CreateWorktreeInput {
+                    project_id: project_id.clone(),
+                    name: Some(name.clone()),
+                    ..Default::default()
+                })
+                .map_err(|error| error.to_string())?;
+            client.move_session(session, &worktree.directory).map_err(|error| {
+                format!(
+                    "Worktree created at {} but moving session failed: {error}",
+                    worktree.directory
+                )
+            })?;
+            let moved = client.get_session(session).ok().map(Box::new);
+            Ok(Payload::SessionMovedToWorktree {
+                worktree,
+                session: moved,
+            })
+        }
+        Request::InterruptSession { session } => client
+            .interrupt_session(session)
+            .map(|interrupted| Payload::SessionInterrupted {
+                session_id: session.clone(),
+                interrupted,
+            })
             .map_err(|error| error.to_string()),
         Request::StageRevert { session, message } => client
             .stage_revert(session, message, Some(false))
@@ -4059,6 +4153,7 @@ fn apply_revert_boundary(s: &mut State) {
 }
 
 fn update_session_cache(s: &mut State, updated: &Session) {
+    remember_session_meta(s, updated);
     if let Some(session) = s.session.as_mut()
         && session.id == updated.id
     {
@@ -4330,6 +4425,12 @@ fn remove_session(s: &mut State, session_id: &str) -> bool {
         }
     }
     s.durable_seq.remove(session_id);
+    if s.session_meta.remove(session_id).is_some() {
+        changed = true;
+    }
+    if rebuild_unread_projects(s) {
+        changed = true;
+    }
     changed
 }
 
@@ -4640,6 +4741,31 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
             if s.open_session.as_deref() == Some(session_id) && invalidate_catalogs(s) {
                 changed = true;
             }
+            let mut meta_changed = false;
+            if let Some(meta) = s.session_meta.get_mut(session_id) {
+                if let Some(project_id) = &project_id
+                    && meta.project_id != *project_id
+                {
+                    meta.project_id = project_id.clone();
+                    meta_changed = true;
+                }
+            } else if let Some(session) = cached_session(s, session_id) {
+                s.session_meta.insert(
+                    session_id.to_owned(),
+                    SessionMeta {
+                        project_id: session.project_id,
+                        idle: session.time.idle,
+                        viewed: session.time.viewed,
+                    },
+                );
+                meta_changed = true;
+            }
+            if meta_changed {
+                changed = true;
+            }
+            if rebuild_unread_projects(s) {
+                changed = true;
+            }
             if let Some(project_id) = project_id
                 && s.expanded_projects.contains(&project_id)
             {
@@ -4686,13 +4812,20 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
             let Some(idle) = event.data.get("idle").and_then(Value::as_f64) else {
                 return false;
             };
-            patch_session(s, session_id, |session| {
+            let mut changed = patch_session(s, session_id, |session| {
                 if session.time.viewed == Some(idle) {
                     return false;
                 }
                 session.time.viewed = Some(idle);
                 true
-            })
+            });
+            if update_session_meta_viewed(s, session_id, idle) {
+                changed = true;
+            }
+            if rebuild_unread_projects(s) {
+                changed = true;
+            }
+            changed
         }
         "session.archived" => {
             let Some(session_id) = event_session_id(event) else {
@@ -4785,6 +4918,27 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                 }
                 updated
             }) {
+                changed = true;
+            }
+            if let Some(meta) = s.session_meta.get_mut(&session_id) {
+                if meta.idle != Some(idle) {
+                    meta.idle = Some(idle);
+                    changed = true;
+                }
+            } else if let Some(session) = cached_session(s, &session_id) {
+                s.session_meta.insert(
+                    session_id.clone(),
+                    SessionMeta {
+                        project_id: session.project_id,
+                        idle: session.time.idle,
+                        viewed: session.time.viewed,
+                    },
+                );
+                changed = true;
+            } else {
+                s.request(Request::Projects);
+            }
+            if rebuild_unread_projects(s) {
                 changed = true;
             }
             let unread_idle = s
@@ -5002,6 +5156,7 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             Ok(Payload::Projects {
                 projects,
                 latest_finished,
+                session_meta,
             }) => {
                 set_if_changed(&mut s.projects, projects, &mut changed);
                 set_if_changed(
@@ -5009,6 +5164,10 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                     latest_finished,
                     &mut changed,
                 );
+                set_if_changed(&mut s.session_meta, session_meta, &mut changed);
+                if rebuild_unread_projects(s) {
+                    changed = true;
+                }
                 let valid: HashSet<String> = s
                     .projects
                     .iter()
@@ -5058,6 +5217,7 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 }
             }
             Ok(Payload::Session(session)) => {
+                remember_session_meta(s, &session);
                 if s.open_session.as_deref() == Some(session.id.as_str()) {
                     let session_id = session.id.clone();
                     let unread_idle = session_is_unread(&session)
@@ -5241,6 +5401,7 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             }
             Ok(Payload::SessionCreated(session)) => {
                 let session_id = session.id.clone();
+                remember_session_meta(s, &session);
                 open_session(s, session_id);
                 s.notice = Some("New session created".to_owned());
                 refresh_after_session_change(s);
@@ -5295,6 +5456,7 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             Ok(Payload::SessionForked(session)) => {
                 let session = *session;
                 let session_id = session.id.clone();
+                remember_session_meta(s, &session);
                 if let Some(pending) = s.brainstorm.pending_fork.take() {
                     s.brainstorm
                         .positions
@@ -5327,6 +5489,29 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 update_session_cache(s, &session);
                 s.notice = Some("Session renamed".to_owned());
                 refresh_after_session_change(s);
+                changed = true;
+            }
+            Ok(Payload::SessionMovedToWorktree { worktree, session }) => {
+                if let Some(session) = session {
+                    update_session_cache(s, &session);
+                }
+                s.notice = Some(format!(
+                    "Moved session to worktree {}",
+                    worktree_label(&worktree)
+                ));
+                refresh_after_session_change(s);
+                changed = true;
+            }
+            Ok(Payload::SessionInterrupted {
+                session_id,
+                interrupted,
+            }) => {
+                if interrupted {
+                    remove_running(s, &session_id);
+                    s.notice = Some("Session interrupted".to_owned());
+                } else {
+                    s.notice = Some("Session was not running".to_owned());
+                }
                 changed = true;
             }
             Ok(Payload::RevertStaged { session_id, revert }) => {
@@ -5512,6 +5697,14 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 }
                 Request::DeleteSession { .. } => {
                     s.notice = Some(format!("Delete failed: {error}"));
+                    changed = true;
+                }
+                Request::MoveSessionToWorktree { .. } => {
+                    s.notice = Some(format!("Move to worktree failed: {error}"));
+                    changed = true;
+                }
+                Request::InterruptSession { .. } => {
+                    s.notice = Some(format!("Interrupt failed: {error}"));
                     changed = true;
                 }
                 Request::CreateSession { .. }
@@ -5724,6 +5917,7 @@ fn close_session_dialogs(s: &mut State) {
     s.fork_dialog_open = false;
     s.timeline_open = false;
     s.rename_open = false;
+    s.rename_target = None;
     s.find_open = false;
     s.show_stats = false;
     s.show_mcps = false;
@@ -5917,18 +6111,27 @@ fn rename_current_session(s: &mut State, title: &str) {
     s.enqueue(Request::RenameSession { session, title });
 }
 
-fn open_rename_dialog(s: &mut State, tx: &mut Tx) {
+fn open_rename_dialog_for(s: &mut State, tx: &mut Tx, session_id: String, title: String) {
     close_session_dialogs(s);
+    s.mobile_drawer_open = false;
+    let end = title.len();
+    s.rename_edit = TextEdit::new(title);
+    s.rename_edit.set_caret(end);
+    s.rename_target = Some(session_id);
+    s.rename_open = true;
+    tx.focus_when_shown("session-rename-input", false);
+}
+
+fn open_rename_dialog(s: &mut State, tx: &mut Tx) {
+    let Some(session_id) = s.open_session.clone() else {
+        return;
+    };
     let title = s
         .session
         .as_ref()
         .and_then(|session| session.title.clone())
         .unwrap_or_default();
-    let end = title.len();
-    s.rename_edit = TextEdit::new(title);
-    s.rename_edit.set_caret(end);
-    s.rename_open = true;
-    tx.focus_when_shown("session-rename-input", false);
+    open_rename_dialog_for(s, tx, session_id, title);
 }
 
 fn confirm_rename(s: &mut State, _tx: &mut Tx) {
@@ -5937,8 +6140,13 @@ fn confirm_rename(s: &mut State, _tx: &mut Tx) {
         s.notice = Some("Session title is required".to_owned());
         return;
     }
+    let Some(session) = s.rename_target.clone().or_else(|| s.open_session.clone()) else {
+        return;
+    };
     s.rename_open = false;
-    rename_current_session(s, &title);
+    s.rename_target = None;
+    s.notice = Some("Renaming session…".to_owned());
+    s.enqueue(Request::RenameSession { session, title });
 }
 
 fn export_current(s: &mut State, path: Option<&str>) {
@@ -6322,6 +6530,61 @@ fn session_is_unread(session: &Session) -> bool {
         .is_some_and(|idle| session.time.viewed.is_none_or(|viewed| viewed < idle))
 }
 
+fn rebuild_unread_projects(s: &mut State) -> bool {
+    let unread: HashSet<String> = s
+        .session_meta
+        .values()
+        .filter(|meta| meta.is_unread())
+        .map(|meta| meta.project_id.clone())
+        .collect();
+    if s.unread_projects == unread {
+        return false;
+    }
+    s.unread_projects = unread;
+    true
+}
+
+fn remember_session_meta(s: &mut State, session: &Session) -> bool {
+    let meta = SessionMeta {
+        project_id: session.project_id.clone(),
+        idle: session.time.idle,
+        viewed: session.time.viewed,
+    };
+    let mut changed = if s.session_meta.get(&session.id) == Some(&meta) {
+        false
+    } else {
+        s.session_meta.insert(session.id.clone(), meta);
+        true
+    };
+    if rebuild_unread_projects(s) {
+        changed = true;
+    }
+    changed
+}
+
+fn update_session_meta_viewed(s: &mut State, session_id: &str, idle: f64) -> bool {
+    if let Some(meta) = s.session_meta.get_mut(session_id) {
+        if meta.viewed.is_some_and(|viewed| viewed >= idle) {
+            return false;
+        }
+        meta.viewed = Some(idle);
+        return true;
+    }
+    let Some(session) = cached_session(s, session_id) else {
+        return false;
+    };
+    let viewed = session.time.viewed.map_or(idle, |current| current.max(idle));
+    s.session_meta.insert(
+        session_id.to_owned(),
+        SessionMeta {
+            project_id: session.project_id,
+            idle: session.time.idle,
+            viewed: Some(viewed),
+        },
+    );
+    true
+}
+
 /// Marks `idle` as viewed on matching cached sessions after the server accepts the view.
 fn set_session_viewed(s: &mut State, session_id: &str, idle: f64) -> bool {
     let mut changed = false;
@@ -6351,6 +6614,12 @@ fn set_session_viewed(s: &mut State, session_id: &str, idle: f64) -> bool {
                 update(&mut item.session, &mut changed);
             }
         }
+    }
+    if update_session_meta_viewed(s, session_id, idle) {
+        changed = true;
+    }
+    if rebuild_unread_projects(s) {
+        changed = true;
     }
     changed
 }
@@ -6407,6 +6676,7 @@ fn project_has_unread(s: &State, project_id: &str) -> bool {
         })
     });
     loaded_unread
+        || s.unread_projects.contains(project_id)
         || s.running
             .iter()
             .any(|session| session.project_id == project_id && session_is_unread(session))
@@ -6645,6 +6915,91 @@ fn open_project_menu(s: &mut State, tx: &mut Tx, project_id: String, press: Poin
     });
 }
 
+fn delete_session_by_id(s: &mut State, session_id: &str) {
+    if s.pending.values().any(
+        |request| matches!(request, Request::DeleteSession { session } if session == session_id),
+    ) {
+        return;
+    }
+    s.notice = Some("Deleting session…".to_owned());
+    s.enqueue(Request::DeleteSession {
+        session: session_id.to_owned(),
+    });
+}
+
+fn fork_session_by_id(s: &mut State, session_id: &str) {
+    if s.pending.values().any(
+        |request| matches!(request, Request::ForkSession { session, .. } if session == session_id),
+    ) {
+        return;
+    }
+    s.notice = Some("Forking session…".to_owned());
+    s.enqueue(Request::ForkSession {
+        session: session_id.to_owned(),
+        before: None,
+    });
+}
+
+fn interrupt_session_by_id(s: &mut State, session_id: &str) {
+    if s.pending.values().any(
+        |request| matches!(request, Request::InterruptSession { session } if session == session_id),
+    ) {
+        return;
+    }
+    s.notice = Some("Interrupting session…".to_owned());
+    s.enqueue(Request::InterruptSession {
+        session: session_id.to_owned(),
+    });
+}
+
+fn move_session_to_new_worktree(s: &mut State, session_id: &str) {
+    if s.pending.values().any(
+        |request| matches!(request, Request::MoveSessionToWorktree { session, .. } if session == session_id),
+    ) {
+        return;
+    }
+    let Some(session) = cached_session(s, session_id) else {
+        s.notice = Some("Session is not loaded".to_owned());
+        return;
+    };
+    let name = slugify_worktree_name(session.title.as_deref().unwrap_or(""));
+    let name = if name.is_empty() {
+        generate_worktree_name()
+    } else {
+        name
+    };
+    s.notice = Some("Moving session to worktree…".to_owned());
+    s.enqueue(Request::MoveSessionToWorktree {
+        session: session_id.to_owned(),
+        project_id: session.project_id,
+        name,
+    });
+}
+
+pub(crate) fn open_session_context_menu(
+    tx: &mut Tx,
+    session_id: String,
+    title: String,
+    press: PointerPress,
+) {
+    let menu = PopupMenu::new()
+        .item(PopupItem::new("rename-session", "Rename session"))
+        .item(PopupItem::new("move-to-worktree", "Move to worktree"))
+        .item(PopupItem::new("interrupt-session", "Interrupt"))
+        .item(PopupItem::new("fork-session", "Fork session"))
+        .item(PopupItem::new("delete-session", "Delete session").destructive(true));
+    tx.popup_menu(menu, press, move |s: &mut State, picked, tx| match picked {
+        Some("rename-session") => {
+            open_rename_dialog_for(s, tx, session_id.clone(), title.clone());
+        }
+        Some("move-to-worktree") => move_session_to_new_worktree(s, &session_id),
+        Some("interrupt-session") => interrupt_session_by_id(s, &session_id),
+        Some("fork-session") => fork_session_by_id(s, &session_id),
+        Some("delete-session") => delete_session_by_id(s, &session_id),
+        _ => {}
+    });
+}
+
 fn on_popup_menu(s: &mut State, request: PopupMenuRequest, _tx: &mut Tx) {
     s.popup_menu = Some(request);
 }
@@ -6660,6 +7015,8 @@ fn project_session_row(
     let t = l.theme.t;
     let session_id = session.id.clone();
     let toggle_id = session.id.clone();
+    let menu_id = session.id.clone();
+    let menu_title = session.title.clone().unwrap_or_default();
     let label = session.title.clone().unwrap_or_else(|| session.id.clone());
     let mut row_el = row()
         .key(key.clone())
@@ -6696,6 +7053,9 @@ fn project_session_row(
         .child(session_dot(running, l).key(format!("{key}-dot")))
         .child(label_el)
         .on_press(move |s: &mut State| open_session(s, session_id.clone()))
+        .on_secondary_press(move |_s: &mut State, press: PointerPress, tx: &mut Tx| {
+            open_session_context_menu(tx, menu_id.clone(), menu_title.clone(), press);
+        })
 }
 
 fn projects_list(s: &State, l: Look) -> El {
