@@ -5,7 +5,10 @@ mod android;
 
 pub fn start() {
     #[cfg(target_os = "android")]
-    echochamber_app::set_file_open_handler(android::open_file);
+    {
+        echochamber_app::set_file_open_handler(android::open_file);
+        echochamber_app::set_pair_scan_handler(android::scan_pair);
+    }
     echochamber_app::run_mobile();
 }
 

@@ -361,6 +361,39 @@ fn headless_conversation_focus_copy_inspect_quote_and_send() {
 }
 
 #[test]
+fn headless_pair_overlay_shows_qr_and_closes() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1000.0, 900.0));
+    let credentials =
+        ServerCredentials::new("192.168.1.20", PORT, "secret/password").expect("credentials");
+    rt.update(|s, _| s.set_server_credentials(credentials.clone()));
+    rt.frame(0.0);
+
+    assert!(rt.find("pair-button").is_some());
+    rt.click("pair-button");
+    assert!(rt.state.show_pair);
+    assert!(rt.find("pair-overlay").is_some());
+    assert!(rt.find("pair-qr").is_some());
+    assert!(rt.find("pair-credentials").is_some());
+    assert!(rt.find("pair-close").is_some());
+
+    key(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.show_pair);
+    assert!(rt.find("pair-overlay").is_none());
+
+    rt.click("pair-button");
+    assert!(rt.state.show_pair);
+    rt.click("pair-close");
+    assert!(!rt.state.show_pair);
+    assert!(rt.find("pair-overlay").is_none());
+
+    rt.click("pair-button");
+    rt.click("pair-done");
+    assert!(!rt.state.show_pair);
+}
+
+#[test]
 fn headless_settings_toggle_shortcut_rebind_and_use() {
     let _lock = lock();
     let config = TestConfig::new();

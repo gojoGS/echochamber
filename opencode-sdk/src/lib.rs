@@ -32,16 +32,26 @@ pub use types::{
 
 #[derive(Deserialize)]
 struct ServiceFile {
+    #[serde(default)]
+    hostname: Option<String>,
     password: String,
+}
+
+fn local_service_file() -> Option<ServiceFile> {
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    let bytes = std::fs::read(config_dir.join("opencode/service.json")).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Password of the OpenCode service on this machine, read from
 /// `$XDG_CONFIG_HOME/opencode/service.json` (default `~/.config/opencode/service.json`).
 pub fn local_service_password() -> Option<String> {
-    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    let bytes = std::fs::read(config_dir.join("opencode/service.json")).ok()?;
-    let service: ServiceFile = serde_json::from_slice(&bytes).ok()?;
-    Some(service.password)
+    local_service_file().map(|service| service.password)
+}
+
+/// Configured bind hostname of the local OpenCode service, when `service.json` sets one.
+pub fn local_service_hostname() -> Option<String> {
+    local_service_file()?.hostname
 }

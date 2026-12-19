@@ -19,8 +19,8 @@ use opencode_sdk::{
 use rune::tok::{self, Theme};
 use rune::{
     Align, AppSpec, Color, ColorScheme, Cx, Cycle, Easing, El, Family, FileDialogOptions, FileHandle,
-    GrowthSpec, Icon, Image, ImageCache, ImageLimits, Key, KeyEvent, Keybind, Live, LoopSpec, Mods,
-    PointerPress,
+    GrowthSpec, Icon, Image, ImageCache, ImageFilter, ImageLimits, Key, KeyEvent, Keybind, Live,
+    LoopSpec, Mods, Pixels, PointerPress,
     PopupItem, PopupMenu, PopupMenuRequest, ScrollSpec, Side, Span, SurfaceFit, TextDecoration,
     TextEdit, TextStyle, Transition, Tx, Waker, auto_grow, col, el, icon, row, text, text_input,
 };
@@ -29,17 +29,69 @@ use serde_json::Value;
 
 mod brainstorm;
 mod mobile;
+mod pair;
 pub use mobile::run_mobile;
+pub use pair::{PAIR_URI_PREFIX, ServerCredentials, decode_pair_qr_luma};
 
 pub type FileOpenHandler = fn(&str, &str) -> Result<(), String>;
+pub type PairScanHandler = fn() -> Result<(), String>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairScanOutcome {
+    Payload(String),
+    Error(String),
+    Cancelled,
+}
 
 static FILE_OPEN_HANDLER: OnceLock<FileOpenHandler> = OnceLock::new();
+static PAIR_SCAN_HANDLER: OnceLock<PairScanHandler> = OnceLock::new();
+static PAIR_SCAN_OUTCOME: Mutex<Option<PairScanOutcome>> = Mutex::new(None);
+static PAIR_SCAN_WAKER: Mutex<Option<Waker>> = Mutex::new(None);
 
 /// Registers the platform host's opener for local files fetched from the OpenCode server.
 /// Android uses this to hand a cached copy to the system file handler; desktop opens via
 /// Rune's `Tx::open_path` when no handler is registered.
 pub fn set_file_open_handler(handler: FileOpenHandler) {
     let _ = FILE_OPEN_HANDLER.set(handler);
+}
+
+/// Registers the platform host's camera QR scanner for pairing credentials.
+pub fn set_pair_scan_handler(handler: PairScanHandler) {
+    let _ = PAIR_SCAN_HANDLER.set(handler);
+}
+
+/// Delivers a scanner outcome from the platform host and wakes the UI to consume it.
+pub fn deliver_pair_scan_outcome(outcome: PairScanOutcome) {
+    if let Ok(mut slot) = PAIR_SCAN_OUTCOME.lock() {
+        *slot = Some(outcome);
+    }
+    let waker = PAIR_SCAN_WAKER
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(waker) = waker {
+        waker();
+    }
+}
+
+fn set_pair_scan_waker(waker: Waker) {
+    if let Ok(mut slot) = PAIR_SCAN_WAKER.lock() {
+        *slot = Some(waker);
+    }
+}
+
+fn take_pair_scan_outcome() -> Option<PairScanOutcome> {
+    PAIR_SCAN_OUTCOME
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
+
+fn request_pair_scan() -> Result<(), String> {
+    let Some(handler) = PAIR_SCAN_HANDLER.get().copied() else {
+        return Err("Camera scanning is not available on this device".to_owned());
+    };
+    handler()
 }
 
 const HOST: &str = "127.0.0.1";
@@ -298,6 +350,12 @@ static ICON_REFRESH: Icon = Icon {
     name: "echochamber-refresh",
     view: 24.0,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></g>"#,
+};
+
+static ICON_QR: Icon = Icon {
+    name: "echochamber-qr",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M20 14v3"/><path d="M14 20h7"/><path d="M20 20h.01"/></g>"#,
 };
 
 static ICON_PLUS: Icon = Icon {
@@ -2071,6 +2129,11 @@ struct State {
     mobile_started: bool,
     mobile_prev_open_session: Option<String>,
     mobile_prev_show_settings: bool,
+    mobile_scan_in_flight: bool,
+    server_credentials: Option<ServerCredentials>,
+    pair_qr: Option<Pixels>,
+    pair_qr_error: Option<String>,
+    show_pair: bool,
     brainstorm: brainstorm::BrainstormState,
 }
 
@@ -2198,6 +2261,11 @@ impl State {
             mobile_started: false,
             mobile_prev_open_session: None,
             mobile_prev_show_settings: false,
+            mobile_scan_in_flight: false,
+            server_credentials: None,
+            pair_qr: None,
+            pair_qr_error: None,
+            show_pair: false,
             brainstorm: brainstorm::BrainstormState::default(),
         }
     }
@@ -2207,6 +2275,21 @@ impl State {
             theme: self.app_theme,
             styles: self.styles,
         }
+    }
+
+    fn set_server_credentials(&mut self, credentials: ServerCredentials) {
+        let uri = credentials.pairing_uri();
+        match pair::pair_qr_pixels(&uri) {
+            Ok(pixels) => {
+                self.pair_qr = Some(pixels);
+                self.pair_qr_error = None;
+            }
+            Err(error) => {
+                self.pair_qr = None;
+                self.pair_qr_error = Some(error);
+            }
+        }
+        self.server_credentials = Some(credentials);
     }
 
     fn sync_read_images(&mut self) {
@@ -5916,6 +5999,7 @@ fn close_session_dialogs(s: &mut State) {
     s.find_open = false;
     s.show_stats = false;
     s.show_mcps = false;
+    s.show_pair = false;
     s.worktree_create_open = false;
     s.worktree_create_error = None;
     s.worktree_remove_open = false;
@@ -5933,6 +6017,7 @@ fn session_modal_open(s: &State) -> bool {
         || s.find_open
         || s.show_stats
         || s.show_mcps
+        || s.show_pair
 }
 
 fn project_dialog_open(s: &State) -> bool {
@@ -14624,6 +14709,109 @@ fn session_dialog_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
     session_menu_overlay(s, l, ww, wh)
 }
 
+fn pair_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
+    if !s.show_pair {
+        return None;
+    }
+    let t = l.theme.t;
+    let mut root = modal_root("pair-overlay", "Pair device", l, ww, wh);
+    let panel = modal_panel(
+        "pair-dialog",
+        l,
+        ww,
+        wh,
+        (ww - 120.0).max(320.0).min(420.0),
+        (wh - 80.0).max(360.0).min(560.0),
+    );
+    let header = modal_header("pair", "Pair device", l, "pair-close", |s| {
+        s.show_pair = false;
+    });
+    let mut panel = panel.child(header).child(
+        text("Scan this code with EchoChamber on Android to fill in the server connection.")
+            .font(l.styles.ui_body)
+            .color(t.text_secondary)
+            .wrap_anywhere()
+            .w_full()
+            .min_w(0.0),
+    );
+    match (&s.pair_qr, &s.server_credentials) {
+        (Some(pixels), Some(credentials)) => {
+            panel = panel
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .justify_center()
+                        .child(
+                            col()
+                                .key("pair-qr-card")
+                                .padding(10.0)
+                                .radius(10.0)
+                                .fill(Color::WHITE)
+                                .border(1.0, t.card_border)
+                                .child(
+                                    el()
+                                        .key("pair-qr")
+                                        .size(250.0, 250.0)
+                                        .pixels(pixels)
+                                        .image_filter(ImageFilter::Nearest),
+                                ),
+                        ),
+                )
+                .child(
+                    col()
+                        .key("pair-credentials")
+                        .w_full()
+                        .min_w(0.0)
+                        .padding(10.0)
+                        .gap(4.0)
+                        .radius(8.0)
+                        .fill(t.bg)
+                        .border(1.0, t.card_border)
+                        .child(
+                            text(format!("{}:{}", credentials.host, credentials.port))
+                                .font(l.styles.ui_label)
+                                .color(t.text)
+                                .wrap_anywhere()
+                                .w_full()
+                                .min_w(0.0),
+                        )
+                        .child(
+                            text(
+                                if credentials.password.is_empty() {
+                                    "Password: (none)".to_owned()
+                                } else {
+                                    format!("Password: {}", credentials.password)
+                                }
+                            )
+                            .font(l.styles.ui_label)
+                            .color(t.text_secondary)
+                            .wrap_anywhere()
+                            .w_full()
+                            .min_w(0.0),
+                        ),
+                );
+        }
+        _ => {
+            let message = s
+                .pair_qr_error
+                .clone()
+                .unwrap_or_else(|| "Server credentials are unavailable.".to_owned());
+            panel = panel.child(note(&message, l).key("pair-error"));
+        }
+    }
+    let buttons = row()
+        .w_full()
+        .min_w(0.0)
+        .justify_end()
+        .child(dialog_button("pair-done", "Close", false, l, |s, _tx| {
+            s.show_pair = false;
+        }));
+    panel = panel.child(buttons);
+    root = root.child(panel);
+    Some(root)
+}
+
 fn sidebar_panel(s: &State, l: Look, width: f32, mobile: bool) -> El {
     let t = l.theme.t;
     let mut sidebar_scroll = col()
@@ -14706,7 +14894,43 @@ fn sidebar_panel(s: &State, l: Look, width: f32, mobile: bool) -> El {
                 .on_press(|s: &mut State| s.mobile_drawer_open = false),
         );
     }
-    sidebar = sidebar.child(sidebar_scroll).child(settings_nav);
+    sidebar = sidebar.child(sidebar_scroll);
+    if !mobile {
+        let pair_button = row()
+            .key("pair-button")
+            .w_full()
+            .min_h(32.0)
+            .px(10.0)
+            .center_y()
+            .radius(6.0)
+            .fill(Color::TRANSPARENT)
+            .hover(t.hover)
+            .press(t.press)
+            .focusable(true)
+            .role("button")
+            .label("Pair device")
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(icon(&ICON_QR, 15.0).color(t.text_secondary))
+                    .child(
+                        text("Pair device")
+                            .font(l.styles.ui_body)
+                            .color(t.text)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    ),
+            )
+            .on_press(|s: &mut State| {
+                close_session_dialogs(s);
+                s.show_pair = true;
+            });
+        sidebar = sidebar.child(pair_button);
+    }
+    sidebar = sidebar.child(settings_nav);
     if mobile {
         sidebar = sidebar.child(
             row()
@@ -14786,6 +15010,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(overlay) = session_dialog_overlay(s, l, window_width, window_height) {
         overlays.push(overlay);
     }
+    if let Some(overlay) = pair_overlay(s, l, window_width, window_height) {
+        overlays.push(overlay);
+    }
     if let Some(overlay) = worktree_dialog_overlay(s, l, window_width, window_height) {
         overlays.push(overlay);
     }
@@ -14828,13 +15055,20 @@ pub fn run_desktop() {
         .ok()
         .or_else(opencode_sdk::local_service_password)
         .expect("OPENCODE_SERVER_PASSWORD is not set and opencode/service.json has no password");
+    let pair_host = pair::advertised_pair_host(opencode_sdk::local_service_hostname().as_deref());
+    let credentials = ServerCredentials::new(pair_host, PORT, password.clone())
+        .expect("pairing credentials must be valid");
     let client = OpencodeClient::new_with_password(HOST, PORT, &password);
     AppSpec {
         setup: Some(setup),
         poll: Some(poll),
         ..AppSpec::without_init("EchoChamber", (960.0, 640.0), view)
     }
-    .with_init(move || State::new(EchochamberClient::new(client)))
+    .with_init(move || {
+        let mut state = State::new(EchochamberClient::new(client));
+        state.set_server_credentials(credentials);
+        state
+    })
     .on_key_capture(on_key_capture)
     .on_popup_menu(on_popup_menu)
     .run();

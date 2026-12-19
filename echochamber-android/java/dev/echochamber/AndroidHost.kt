@@ -1,10 +1,13 @@
 package dev.echochamber
 
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Looper
 import android.webkit.MimeTypeMap
 import java.io.File
 
@@ -15,13 +18,129 @@ import java.io.File
  * can hand cached server files to Android's system file handlers.
  */
 object AndroidHost {
+    private const val CAMERA_PERMISSION_REQUEST = 0xEC01
+
     @Volatile
     private var appContext: Context? = null
+
+    @Volatile
+    private var activity: Activity? = null
+
+    private var scanner: PairScanner? = null
+    private var cameraPermissionPending = false
 
     @JvmStatic
     fun install(context: Context) {
         appContext = context.applicationContext
     }
+
+    @JvmStatic
+    fun attachActivity(activity: Activity) {
+        this.activity = activity
+    }
+
+    @JvmStatic
+    fun detachActivity(activity: Activity) {
+        if (this.activity === activity) {
+            scanner?.cancel()
+            scanner = null
+            cameraPermissionPending = false
+            this.activity = null
+        }
+    }
+
+    @JvmStatic
+    fun onPause() {
+        scanner?.onHostPause()
+    }
+
+    @JvmStatic
+    fun onResume() {
+        scanner?.onHostResume()
+    }
+
+    @JvmStatic
+    fun onRequestPermissionsResult(requestCode: Int, grantResults: IntArray): Boolean {
+        if (requestCode != CAMERA_PERMISSION_REQUEST) return false
+        val pending = cameraPermissionPending
+        cameraPermissionPending = false
+        if (!pending) return true
+        val granted = grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            val error = startPairScannerOnMain()
+            if (error != null) {
+                nativePairScanFinished(null, error)
+            }
+        } else {
+            nativePairScanFinished(
+                null,
+                "Camera permission is required to scan pairing codes",
+            )
+        }
+        return true
+    }
+
+    /**
+     * Opens the camera QR scanner. Returns `null` on success (or while the camera permission
+     * prompt is shown), or an error message for the Rust side to show.
+     */
+    @JvmStatic
+    fun startPairScanner(): String? {
+        val current = activity ?: return "Android activity is not ready"
+        if (current.isFinishing || current.isDestroyed) return "Android activity is not ready"
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            current.runOnUiThread {
+                val error = startPairScannerOnMain()
+                if (error != null) {
+                    nativePairScanFinished(null, error)
+                }
+            }
+            return null
+        }
+        return startPairScannerOnMain()
+    }
+
+    private fun startPairScannerOnMain(): String? {
+        val current = activity ?: return "Android activity is not ready"
+        if (current.isFinishing || current.isDestroyed) return "Android activity is not ready"
+        if (scanner != null || cameraPermissionPending) return null
+        if (current.checkSelfPermission(android.Manifest.permission.CAMERA) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            cameraPermissionPending = true
+            return try {
+                current.requestPermissions(
+                    arrayOf(android.Manifest.permission.CAMERA),
+                    CAMERA_PERMISSION_REQUEST,
+                )
+                null
+            } catch (error: RuntimeException) {
+                cameraPermissionPending = false
+                error.message ?: "Could not request camera permission"
+            }
+        }
+        val pairScanner = PairScanner(current) { payload, error ->
+            scanner = null
+            nativePairScanFinished(payload, error)
+        }
+        scanner = pairScanner
+        val error = pairScanner.start()
+        if (error != null) {
+            scanner = null
+            pairScanner.close()
+            return error
+        }
+        return null
+    }
+
+    /** Decodes a pairing QR code from an NV21 frame's luma bytes in Rust. */
+    @JvmStatic
+    external fun decodeQrFrame(data: ByteArray, width: Int, height: Int): String?
+
+    /** Delivers the scanner result to Rust: payload, error, or both null for cancellation. */
+    @JvmStatic
+    external fun nativePairScanFinished(payload: String?, error: String?)
 
     internal fun openFilesRoot(context: Context): File =
         File(File(context.cacheDir, "dev.echochamber"), "open-files")

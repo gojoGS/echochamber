@@ -139,14 +139,44 @@ fn connect_mobile(s: &mut State) {
 
 fn setup_mobile(s: &mut State, waker: Waker) {
     s.mobile_waker = Some(waker.clone());
+    set_pair_scan_waker(waker.clone());
     if !s.mobile_settings_open && !s.mobile_started {
         setup(s, waker);
         s.mobile_started = true;
     }
 }
 
+fn apply_pair_scan_outcome(s: &mut State, outcome: PairScanOutcome) -> bool {
+    match outcome {
+        PairScanOutcome::Payload(payload) => match ServerCredentials::parse_pairing_uri(&payload) {
+            Ok(credentials) => {
+                s.mobile_host = TextEdit::new(credentials.host);
+                s.mobile_port = TextEdit::new(credentials.port.to_string());
+                s.mobile_password = TextEdit::new(credentials.password);
+                s.mobile_connect_error = None;
+            }
+            Err(error) => {
+                s.mobile_connect_error = Some(error);
+            }
+        },
+        PairScanOutcome::Error(error) => {
+            s.mobile_connect_error = Some(error);
+        }
+        PairScanOutcome::Cancelled => {}
+    }
+    true
+}
+
 fn mobile_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = poll(s, now, tx);
+    if s.mobile_scan_in_flight
+        && let Some(outcome) = take_pair_scan_outcome()
+    {
+        s.mobile_scan_in_flight = false;
+        if apply_pair_scan_outcome(s, outcome) {
+            changed = true;
+        }
+    }
     let open_changed = s.open_session != s.mobile_prev_open_session;
     let settings_changed = s.show_settings != s.mobile_prev_show_settings;
     if s.mobile_drawer_open && (open_changed || settings_changed || s.mobile_server_settings) {
@@ -284,6 +314,47 @@ fn mobile_connect_view(s: &State, l: Look, can_cancel: bool) -> El {
             text("Connect to an OpenCode server")
                 .font(l.styles.ui_body)
                 .color(t.text_secondary),
+        )
+        .child(
+            el().key("mobile-scan-button")
+                .role("button")
+                .label("Scan credentials")
+                .w_full()
+                .min_w(0.0)
+                .min_h(44.0)
+                .center()
+                .radius(8.0)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .hover(t.hover)
+                .press(t.press)
+                .focusable(true)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(icon(&ICON_QR, 16.0).color(t.text))
+                        .child(
+                            text("Scan credentials")
+                                .font(l.styles.ui_label)
+                                .color(t.text),
+                        ),
+                )
+                .on_press(|s: &mut State, _tx: &mut Tx| {
+                    if s.mobile_scan_in_flight {
+                        return;
+                    }
+                    let _ = take_pair_scan_outcome();
+                    match request_pair_scan() {
+                        Ok(()) => {
+                            s.mobile_scan_in_flight = true;
+                            s.mobile_connect_error = None;
+                        }
+                        Err(error) => {
+                            s.mobile_connect_error = Some(error);
+                        }
+                    }
+                }),
         )
         .child(host)
         .child(port)
@@ -579,6 +650,7 @@ mod tests {
         let _config = ConfigRoot::new();
         let mut rt = mobile_runtime(mobile_state(true), (393.0, 852.0));
         assert!(rt.find("mobile-connect").is_some());
+        assert!(rt.find("mobile-scan-button").is_some());
         assert!(rt.find("mobile-server-host").is_some());
         assert!(rt.find("mobile-server-port").is_some());
         assert!(rt.find("mobile-server-password").is_some());
@@ -587,6 +659,66 @@ mod tests {
         connect_mobile(&mut rt.state);
         assert!(rt.state.mobile_settings_open);
         assert!(rt.state.mobile_connect_error.is_some());
+    }
+
+    #[test]
+    fn mobile_scan_button_starts_scanning() {
+        fn handler() -> Result<(), String> {
+            Ok(())
+        }
+        let _config = ConfigRoot::new();
+        crate::set_pair_scan_handler(handler);
+        let mut rt = mobile_runtime(mobile_state(true), (393.0, 852.0));
+        rt.click("mobile-scan-button");
+        assert!(rt.state.mobile_scan_in_flight);
+        assert!(rt.state.mobile_connect_error.is_none());
+    }
+
+    #[test]
+    fn mobile_scan_outcomes_fill_credentials_and_surface_errors() {
+        let _config = ConfigRoot::new();
+        let credentials =
+            ServerCredentials::new("192.168.50.7", 4097, "p@ss word/x").expect("credentials");
+        let mut rt = mobile_runtime(mobile_state(true), (393.0, 852.0));
+
+        rt.update(|s, _| s.mobile_scan_in_flight = true);
+        deliver_pair_scan_outcome(PairScanOutcome::Payload(credentials.pairing_uri()));
+        rt.frame(0.0);
+        assert!(!rt.state.mobile_scan_in_flight);
+        assert_eq!(rt.state.mobile_host.text, credentials.host);
+        assert_eq!(rt.state.mobile_port.text, "4097");
+        assert_eq!(rt.state.mobile_password.text, credentials.password);
+        assert!(rt.state.mobile_connect_error.is_none());
+        assert!(rt.state.mobile_settings_open, "scanning fills the form without connecting");
+
+        rt.update(|s, _| s.mobile_scan_in_flight = true);
+        deliver_pair_scan_outcome(PairScanOutcome::Payload(
+            "https://example.com/not-pairing".to_owned(),
+        ));
+        rt.frame(0.0);
+        assert!(!rt.state.mobile_scan_in_flight);
+        assert!(rt.state.mobile_connect_error.is_some());
+
+        rt.update(|s, _| {
+            s.mobile_connect_error = None;
+            s.mobile_scan_in_flight = true;
+        });
+        deliver_pair_scan_outcome(PairScanOutcome::Error("Camera permission denied".to_owned()));
+        rt.frame(0.0);
+        assert!(!rt.state.mobile_scan_in_flight);
+        assert_eq!(
+            rt.state.mobile_connect_error.as_deref(),
+            Some("Camera permission denied")
+        );
+
+        rt.update(|s, _| {
+            s.mobile_connect_error = None;
+            s.mobile_scan_in_flight = true;
+        });
+        deliver_pair_scan_outcome(PairScanOutcome::Cancelled);
+        rt.frame(0.0);
+        assert!(!rt.state.mobile_scan_in_flight);
+        assert!(rt.state.mobile_connect_error.is_none());
     }
 
     fn test_session(id: &str, title: &str) -> Session {
