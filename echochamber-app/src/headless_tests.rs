@@ -2160,6 +2160,79 @@ fn headless_sidebar_bottom_settings_context_usage_and_media_grid() {
 }
 
 #[test]
+fn headless_image_overlay_keeps_full_image_layer_and_placeholder_while_pending() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1000.0, 900.0));
+    rt.update(|s, _| {
+        s.image_cache = Some(ImageCache::new(Arc::new(|| {})));
+        s.open_session = Some("s1".to_owned());
+        s.session = None;
+        s.messages.clear();
+        s.pending.clear();
+    });
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    let mut user = user_message("u1", "look at this");
+    user.extra.insert(
+        "files".to_owned(),
+        serde_json::json!([{
+            "data": png,
+            "mime": "image/png",
+            "source": {"type": "inline"},
+            "name": "photo.png",
+        }]),
+    );
+    deliver(
+        &mut rt,
+        Request::Messages("s1".to_owned()),
+        Ok(Payload::Messages {
+            session_id: "s1".to_owned(),
+            messages: vec![user],
+        }),
+    );
+    let key = "user:u1:file:0";
+    {
+        let asset = rt.state.read_images.get(key).expect("user image");
+        assert!(asset.full.is_none(), "full image loads lazily on overlay open");
+        let cache = rt.state.image_cache.as_ref().expect("image cache");
+        let pending = cache.load_resized(
+            asset.bytes.clone(),
+            [IMAGE_FULL_BOX[0], IMAGE_FULL_BOX[1]],
+            IMAGE_SCALE,
+            SurfaceFit::Fit,
+        );
+        // The overlay must keep the full image handle even before it finishes decoding; the
+        // thumbnail is only a placeholder layer beneath it.
+        let (placeholder, picture) = image_overlay_layers(&asset.thumb, Some((&pending, false)));
+        assert!(placeholder.is_some());
+        assert!(std::ptr::eq(picture, &pending));
+        let (placeholder, picture) = image_overlay_layers(&asset.thumb, Some((&pending, true)));
+        assert!(placeholder.is_none());
+        assert!(std::ptr::eq(picture, &pending));
+        let (placeholder, picture) = image_overlay_layers(&asset.thumb, None);
+        assert!(placeholder.is_none());
+        assert!(std::ptr::eq(picture, &asset.thumb));
+    }
+
+    rt.update(|s, _| open_image_overlay(s, vec![key.to_owned()], 0));
+    rt.frame(0.0);
+    assert!(rt.find("image-overlay").is_some());
+    let asset = rt.state.read_images.get(key).expect("user image");
+    let full = asset.full.as_ref().expect("overlay open requests full image");
+    let ready_before = full.is_ready();
+    let (placeholder, picture) =
+        image_overlay_layers(&asset.thumb, Some((full, ready_before)));
+    assert!(std::ptr::eq(picture, full));
+    assert_eq!(placeholder.is_some(), !ready_before);
+    full.wait().expect("full image decodes");
+    asset.thumb.wait().expect("thumbnail decodes");
+    let (placeholder, picture) = image_overlay_layers(&asset.thumb, Some((full, full.is_ready())));
+    assert!(placeholder.is_none());
+    assert!(std::ptr::eq(picture, full));
+    assert_eq!(rt.state.image_overlay.as_ref().expect("overlay").index, 0);
+}
+
+#[test]
 fn headless_client_slash_commands_dialogs_and_actions() {
     let _lock = lock();
     let _config = TestConfig::new();

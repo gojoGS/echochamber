@@ -9409,6 +9409,17 @@ fn overlay_icon_button(key: &str, label: &str, glyph: &'static Icon, l: Look) ->
         .child(icon(glyph, 20.0).color(t.text))
 }
 
+fn image_overlay_layers<'a>(
+    thumb: &'a Image,
+    full: Option<(&'a Image, bool)>,
+) -> (Option<&'a Image>, &'a Image) {
+    match full {
+        Some((full, false)) => (Some(thumb), full),
+        Some((full, true)) => (None, full),
+        None => (None, thumb),
+    }
+}
+
 fn image_overlay_view(s: &State, l: Look, window_width: f32, window_height: f32) -> Option<El> {
     let overlay = s.image_overlay.as_ref()?;
     let count = overlay.keys.len();
@@ -9419,15 +9430,25 @@ fn image_overlay_view(s: &State, l: Look, window_width: f32, window_height: f32)
     let key = overlay.keys.get(index)?;
     let asset = s.read_images.get(key)?;
     let t = l.theme.t;
-    let picture = asset
-        .full
-        .as_ref()
-        .filter(|image| image.is_ready())
-        .unwrap_or(&asset.thumb);
-    let size = picture
+    // Keep the full-resolution handle in the element even while it is still decoding: Rune
+    // repaints the element's latest pixels when the decode finishes without re-running the view.
+    // The thumbnail is only a temporary layer underneath it.
+    let (placeholder, picture) = image_overlay_layers(
+        &asset.thumb,
+        asset
+            .full
+            .as_ref()
+            .map(|full| (full, full.is_ready())),
+    );
+    let sizing = if picture.is_ready() {
+        picture
+    } else {
+        &asset.thumb
+    };
+    let size = sizing
         .intrinsic_size()
         .or_else(|| {
-            picture
+            sizing
                 .size()
                 .map(|[width, height]| [width as f32, height as f32])
         })
@@ -9476,12 +9497,28 @@ fn image_overlay_view(s: &State, l: Look, window_width: f32, window_height: f32)
             .on_background_press(close_image_overlay)
             .transition(Transition::none()),
     );
+    if let Some(placeholder) = placeholder {
+        root = root.child(
+            el().key("image-overlay-placeholder")
+                .absolute(image_x, image_y)
+                .size(image_w, image_h)
+                .radius(8.0)
+                .fill(t.bg)
+                .pixels_fit(placeholder.pixels(), SurfaceFit::Fit)
+                .no_window_drag()
+                .transition(Transition::none()),
+        );
+    }
     root = root.child(
         el().key("image-overlay-picture")
             .absolute(image_x, image_y)
             .size(image_w, image_h)
             .radius(8.0)
-            .fill(t.bg)
+            .fill(if placeholder.is_some() {
+                Color::TRANSPARENT
+            } else {
+                t.bg
+            })
             .pixels_fit(picture.pixels(), SurfaceFit::Fit)
             .no_window_drag()
             .transition(Transition::none()),
