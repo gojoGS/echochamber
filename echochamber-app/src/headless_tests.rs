@@ -4591,3 +4591,109 @@ fn headless_markdown_images_render_inline_and_open_overlay() {
         "server markdown image renders inline"
     );
 }
+
+#[test]
+fn headless_markdown_tables_scroll_horizontally_in_both_modes() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let table = concat!(
+        "| Column one | Column two | Column three | Column four | Column five | Column six | Column seven | Column eight |\n",
+        "|---|---|---|---|---|---|---|---|\n",
+        "| alpha value | beta value | gamma value | delta value | epsilon value | zeta value | eta value | theta value |\n",
+    );
+    for mode in [MarkdownMode::Highlight, MarkdownMode::Render] {
+        let mut rt = runtime((520.0, 900.0));
+        rt.update(|s, _| {
+            s.open_session = Some("s1".to_owned());
+            s.session = None;
+            s.messages.clear();
+            s.pending.clear();
+            s.settings.markdown = mode;
+        });
+        deliver(
+            &mut rt,
+            Request::Session("s1".to_owned()),
+            Ok(Payload::Session(Box::new(session("s1", "Tables")))),
+        );
+        deliver(
+            &mut rt,
+            Request::Messages("s1".to_owned()),
+            Ok(Payload::Messages {
+                session_id: "s1".to_owned(),
+                messages: vec![user_message("u1", table)],
+            }),
+        );
+        rt.update(|s, _| s.notice = None);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let find_table = |rt: &Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|element| match mode {
+                    MarkdownMode::Highlight => element.key.as_deref() == Some("user-u1:0"),
+                    MarkdownMode::Render => element.role == "table",
+                })
+                .unwrap_or_else(|| panic!("{mode:?}: table element is mounted"))
+        };
+        let table_el = find_table(&rt);
+        let scroll = rt
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.scroll_axes == [true, false]
+                    && (table_el.path.starts_with(&format!("{}/", element.path))
+                        || element.path.starts_with(&format!("{}/", table_el.path)))
+            })
+            .unwrap_or_else(|| panic!("{mode:?}: table sits in a horizontal scroll viewport"));
+        let content = match mode {
+            MarkdownMode::Highlight => table_el.clone(),
+            MarkdownMode::Render => rt
+                .elements()
+                .into_iter()
+                .find(|element| {
+                    element.role == "row"
+                        && element.path.starts_with(&format!("{}/", table_el.path))
+                })
+                .expect("render: table row is mounted"),
+        };
+        assert!(
+            content.rect[2] > scroll.rect[2] + 1.0,
+            "{mode:?}: table keeps its natural width instead of squeezing into the bubble: content={:?} viewport={:?}",
+            content.rect,
+            scroll.rect
+        );
+        if mode == MarkdownMode::Highlight {
+            assert!(!table_el.wrap, "highlighted table must not wrap its rows");
+            assert_eq!(
+                scroll.key.as_deref(),
+                Some("user-u1:0:scroll"),
+                "highlighted table scroll viewport is keyed"
+            );
+        }
+
+        let content_path = content.path.clone();
+        let x = scroll.rect[0] + scroll.rect[2] * 0.5;
+        let y = scroll.rect[1] + scroll.rect[3] * 0.5;
+        let before_x = content.rect[0];
+        rt.wheel_xy(x, y, -120.0, 0.0);
+        rt.frame(1.0 / 60.0);
+        let after = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.path == content_path)
+            .expect("table content remains mounted after scrolling");
+        assert!(
+            after.rect[0] < before_x - 10.0,
+            "{mode:?}: horizontal wheel scrolls the table left: before_x={before_x} after={:?}",
+            after.rect
+        );
+        if mode == MarkdownMode::Highlight {
+            let (offset_x, _) = rt
+                .scroll_offset_f64("user-u1:0:scroll")
+                .expect("highlighted table scroll offset");
+            assert!(offset_x > 0.0, "highlighted table scrolls horizontally: {offset_x}");
+        }
+    }
+}
