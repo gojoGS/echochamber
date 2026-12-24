@@ -1,6 +1,6 @@
+#[cfg(test)]
 use std::fs;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc;
 use std::thread;
@@ -13,8 +13,6 @@ use rune::{
 
 use crate::*;
 
-const MOBILE_CONFIG_FILE: &str = "mobile-server.json";
-const MOBILE_CREDENTIAL_SERVICE: &str = "dev.echochamber.server";
 const MOBILE_DEFAULT_HOST: &str = "10.0.2.2";
 const MOBILE_DEFAULT_PORT: &str = "4096";
 const RESOLVE_CONNECT_TIMEOUT: Duration = Duration::from_millis(900);
@@ -95,73 +93,6 @@ fn start_mobile_resolve(origins: Vec<ServerOrigin>) {
     });
 }
 
-fn mobile_server_path() -> PathBuf {
-    app_config_dir().join(MOBILE_CONFIG_FILE)
-}
-
-struct SavedServer {
-    host: String,
-    port: u16,
-    password: String,
-    exists: bool,
-}
-
-fn load_mobile_server() -> SavedServer {
-    let path = mobile_server_path();
-    let value = fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    let exists = value.is_some();
-    let host = value
-        .as_ref()
-        .and_then(|v| v.get("host"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|host| !host.is_empty())
-        .unwrap_or(MOBILE_DEFAULT_HOST)
-        .to_owned();
-    let port = value
-        .as_ref()
-        .and_then(|v| v.get("port"))
-        .and_then(Value::as_u64)
-        .and_then(|port| u16::try_from(port).ok())
-        .filter(|port| *port != 0)
-        .unwrap_or_else(|| MOBILE_DEFAULT_PORT.parse().unwrap_or(4096));
-    let password = rune::credentials::Credentials::system()
-        .read(MOBILE_CREDENTIAL_SERVICE)
-        .ok()
-        .flatten()
-        .map(|credential| String::from_utf8_lossy(credential.secret()).into_owned())
-        .unwrap_or_default();
-    SavedServer {
-        host,
-        port,
-        password,
-        exists,
-    }
-}
-
-fn save_mobile_server(host: &str, port: u16, password: &str) -> Result<(), String> {
-    let path = mobile_server_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("Could not create config directory: {error}"))?;
-    }
-    let body = serde_json::json!({ "host": host, "port": port });
-    let text = serde_json::to_string_pretty(&body)
-        .map_err(|error| format!("Could not serialize server config: {error}"))?;
-    fs::write(&path, text).map_err(|error| format!("Could not save server config: {error}"))?;
-    let credentials = rune::credentials::Credentials::system();
-    if password.is_empty() {
-        let _ = credentials.delete(MOBILE_CREDENTIAL_SERVICE);
-        Ok(())
-    } else {
-        credentials
-            .write(MOBILE_CREDENTIAL_SERVICE, "opencode", password.as_bytes())
-            .map_err(|error| format!("Could not save server password: {error}"))
-    }
-}
-
 fn build_client(host: &str, port: u16, password: &str) -> OpencodeClient {
     if password.is_empty() {
         OpencodeClient::new(host, port)
@@ -171,13 +102,40 @@ fn build_client(host: &str, port: u16, password: &str) -> OpencodeClient {
 }
 
 fn new_mobile() -> State {
-    let saved = load_mobile_server();
-    let client = build_client(&saved.host, saved.port, &saved.password);
+    let mut store = servers::load_store();
+    if store.profiles.is_empty() {
+        if let Some(profile) = servers::load_legacy_mobile() {
+            store.active = Some(profile.id.clone());
+            store.profiles.push(profile);
+            let _ = servers::save_store(&store.profiles, store.active.as_deref());
+        }
+    }
+    if store.profiles.is_empty() {
+        let client = build_client(MOBILE_DEFAULT_HOST, 4096, "");
     let mut state = State::new(EchochamberClient::new(client));
-    state.mobile_host = TextEdit::new(saved.host);
-    state.mobile_port = TextEdit::new(saved.port.to_string());
-    state.mobile_password = TextEdit::new(saved.password);
-    state.mobile_settings_open = !saved.exists;
+        state.mobile_host = TextEdit::new(MOBILE_DEFAULT_HOST);
+        state.mobile_port = TextEdit::new(MOBILE_DEFAULT_PORT);
+        state.mobile_password = TextEdit::default();
+        state.mobile_settings_open = true;
+        state.mobile_server_form = true;
+        state.server_draft = true;
+        state.mobile_prev_show_settings = state.show_settings;
+        state.mobile_prev_open_session = state.open_session.clone();
+        return state;
+    }
+    let active = store
+        .active
+        .as_deref()
+        .and_then(|id| store.profiles.iter().position(|profile| profile.id == id))
+        .unwrap_or(0);
+    let mut state = State::from_profiles(store.profiles, active, None);
+    let profile = state.active_profile().clone();
+    let origin = profile.primary_origin();
+    state.mobile_host = TextEdit::new(origin.host.clone());
+    state.mobile_port = TextEdit::new(origin.port.to_string());
+    state.mobile_password = TextEdit::new(profile.password);
+    state.mobile_settings_open = false;
+    state.mobile_server_form = false;
     state
 }
 
@@ -185,45 +143,12 @@ fn connect_mobile(s: &mut State) {
     if s.mobile_resolve_in_flight {
         return;
     }
-    let host = s.mobile_host.text.trim().to_owned();
-    if host.is_empty() {
-        s.mobile_connect_error = Some("Server host is required".to_owned());
-        return;
-    }
-    if host.contains("://") || host.contains('/') {
-        s.mobile_connect_error = Some("Enter a host name or IP address, not a URL".to_owned());
-        return;
-    }
-    let Ok(port) = s.mobile_port.text.trim().parse::<u16>() else {
-        s.mobile_connect_error = Some("Enter a port between 1 and 65535".to_owned());
-        return;
-    };
-    if port == 0 {
-        s.mobile_connect_error = Some("Enter a port between 1 and 65535".to_owned());
-        return;
-    }
-    let password = s.mobile_password.text.clone();
-    if let Err(error) = save_mobile_server(&host, port, &password) {
-        s.mobile_connect_error = Some(error);
-        return;
-    }
-    let client = build_client(&host, port, &password);
-    let mut next = State::new(EchochamberClient::new(client));
-    next.mobile_host = TextEdit::new(host);
-    next.mobile_port = TextEdit::new(port.to_string());
-    next.mobile_password = TextEdit::new(password);
-    next.mobile_settings_open = false;
-    next.mobile_waker = s.mobile_waker.clone();
-    next.mobile_started = s.mobile_started;
-    if let Some(waker) = next.mobile_waker.clone() {
-        setup(&mut next, waker);
-        next.mobile_started = true;
-    }
-    *s = next;
+    s.connect_server_form();
 }
 
 fn setup_mobile(s: &mut State, waker: Waker) {
     s.mobile_waker = Some(waker.clone());
+    s.runtime_waker = Some(waker.clone());
     set_pair_scan_waker(waker.clone());
     set_mobile_resolve_waker(waker.clone());
     if !s.mobile_settings_open && !s.mobile_started {
@@ -306,8 +231,12 @@ fn mobile_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if s.mobile_server_settings {
-            s.mobile_server_settings = false;
             s.mobile_connect_error = None;
+            if s.mobile_server_form && !s.mobile_settings_open {
+                s.mobile_server_form = false;
+            } else {
+                s.mobile_server_settings = false;
+            }
             return true;
         }
         if s.show_settings {
@@ -383,7 +312,12 @@ fn mobile_connect_view(s: &State, l: Look, can_cancel: bool) -> El {
         .fill(t.bg);
     if can_cancel {
         root = root.child(mobile_top_bar("Server connection", l, |inner| {
+            inner.mobile_connect_error = None;
+            if inner.mobile_server_form && !inner.mobile_settings_open {
+                inner.mobile_server_form = false;
+            } else {
             inner.mobile_server_settings = false;
+            }
         }));
     }
     let field = |key: &str, label: &str, placeholder: &str, edit: &TextEdit| {
@@ -507,7 +441,11 @@ fn mobile_connect_view(s: &State, l: Look, can_cancel: bool) -> El {
                 .child(text("Cancel").font(l.styles.ui_label).color(t.text))
                 .on_press(|s: &mut State, _tx: &mut Tx| {
                     s.mobile_connect_error = None;
+                    if s.mobile_server_form && !s.mobile_settings_open {
+                        s.mobile_server_form = false;
+                    } else {
                     s.mobile_server_settings = false;
+                    }
                 }),
         );
     }
@@ -526,6 +464,173 @@ fn mobile_connect_view(s: &State, l: Look, can_cancel: bool) -> El {
             .on_press(|s: &mut State, _tx: &mut Tx| connect_mobile(s)),
     );
     root.child(buttons)
+}
+
+fn mobile_servers_view(s: &State, l: Look) -> El {
+    let t = l.theme.t;
+    let can_delete = s.server_entries.len() > 1;
+    let mut list = col()
+        .key("mobile-servers-list")
+        .w_full()
+        .min_w(0.0)
+        .padding(16.0)
+        .gap(8.0);
+    for (index, entry) in s.server_entries.iter().enumerate() {
+        let profile = &entry.profile;
+        let active = index == s.active_server;
+        let id = profile.id.clone();
+        let edit_id = profile.id.clone();
+        let delete_id = profile.id.clone();
+        let mut row_el = row()
+            .key(format!("server-item-{}", profile.id))
+            .role("button")
+            .label(profile.display_name())
+            .w_full()
+            .min_w(0.0)
+            .min_h(56.0)
+            .padding(12.0)
+            .gap(8.0)
+            .center_y()
+            .radius(8.0)
+            .fill(if active { t.hover } else { t.card })
+            .border(
+                1.0,
+                if active {
+                    l.theme.accent
+                } else {
+                    t.card_border
+                },
+            )
+            .hover(t.hover)
+            .press(t.press)
+            .focusable(true);
+        let mut info = col().grow(1.0).min_w(0.0).gap(2.0).child(
+            text(profile.display_name())
+                .font(l.styles.ui_body)
+                .color(t.text)
+                .max_lines(1),
+        );
+        let detail = if active {
+            format!("{} · Active", profile.endpoint_label())
+        } else {
+            profile.endpoint_label()
+        };
+        info = info.child(
+            text(detail)
+                .font(l.styles.ui_label)
+                .color(t.text_secondary)
+                .max_lines(1),
+        );
+        row_el = row_el.child(info).child(
+            el().key(format!("server-edit-{}", profile.id))
+                .role("button")
+                .label(format!("Edit {}", profile.display_name()))
+                .min_h(32.0)
+                .px(10.0)
+                .center()
+                .radius(6.0)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(text("Edit").font(l.styles.ui_label).color(t.text))
+                .on_press(move |s: &mut State, _tx: &mut Tx| {
+                    s.open_edit_server_form(&edit_id);
+                }),
+        );
+        if can_delete {
+            row_el = row_el.child(
+                el().key(format!("server-delete-{}", profile.id))
+                    .role("button")
+                    .label(format!("Delete {}", profile.display_name()))
+                    .min_h(32.0)
+                    .px(10.0)
+                    .center()
+                    .radius(6.0)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .child(text("Delete").font(l.styles.ui_label).color(t.text))
+                    .on_press(move |s: &mut State, _tx: &mut Tx| {
+                        s.remove_server_profile(&delete_id);
+                    }),
+            );
+        }
+        list = list.child(row_el.on_press(move |s: &mut State, _tx: &mut Tx| {
+            if let Some(index) = s
+                .server_entries
+                .iter()
+                .position(|entry| entry.profile.id == id)
+            {
+                if index != s.active_server {
+                    s.switch_server(index);
+                }
+                if s.runtime_waker.is_some() && !s.workers_started {
+                    s.workers_started = true;
+                    s.mobile_started = true;
+                }
+                if s.workers_started {
+                    s.start_active_workers();
+                }
+            }
+            s.mobile_server_settings = false;
+            s.mobile_server_form = false;
+            s.mobile_drawer_open = false;
+        }));
+    }
+    list = list.child(
+        el().key("server-add")
+            .role("button")
+            .label("Add server")
+            .w_full()
+            .min_w(0.0)
+            .min_h(44.0)
+            .center()
+            .radius(8.0)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .hover(t.hover)
+            .press(t.press)
+            .focusable(true)
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon(&ICON_PLUS, 16.0).color(t.text))
+                    .child(text("Add server").font(l.styles.ui_label).color(t.text)),
+            )
+            .on_press(|s: &mut State, _tx: &mut Tx| {
+                s.open_add_server_form();
+            }),
+    );
+    if let Some(error) = &s.server_save_error {
+        list = list.child(
+            text(error.clone())
+                .key("server-error")
+                .font(l.styles.ui_label)
+                .color(error_color(l.theme.dark))
+                .wrap_anywhere()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+    col()
+        .key("mobile-servers")
+        .w_full()
+        .h_full()
+        .fill(t.bg)
+        .child(mobile_top_bar("Servers", l, |inner| {
+            inner.mobile_server_settings = false;
+            inner.mobile_server_form = false;
+            inner.mobile_drawer_open = true;
+        }))
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .shrink()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(list),
+        )
 }
 
 const MOBILE_SWIPE_THRESHOLD: f32 = 32.0;
@@ -631,8 +736,14 @@ fn mobile_view(s: &State, cx: &mut Cx<State>) -> El {
     let height = (window_height - top - bottom).max(0.0);
     let mut overlays = Vec::new();
 
-    let content = if s.mobile_settings_open || s.mobile_server_settings {
-        mobile_connect_view(s, l, !s.mobile_settings_open)
+    let content = if s.mobile_settings_open {
+        mobile_connect_view(s, l, false)
+    } else if s.mobile_server_settings {
+        if s.mobile_server_form {
+            mobile_connect_view(s, l, true)
+        } else {
+            mobile_servers_view(s, l)
+        }
     } else if s.mobile_drawer_open {
         sidebar_panel(s, l, width, true)
     } else if s.show_settings {
@@ -863,10 +974,7 @@ mod tests {
         rt.frame(0.0);
         assert!(!rt.state.mobile_scan_in_flight);
         assert!(!rt.state.mobile_resolve_in_flight);
-        assert_eq!(
-            rt.state.mobile_host.text,
-            credentials.primary_origin().host
-        );
+        assert_eq!(rt.state.mobile_host.text, credentials.primary_origin().host);
         assert_eq!(rt.state.mobile_port.text, "4097");
         assert_eq!(rt.state.mobile_password.text, credentials.password);
         assert!(rt.state.mobile_connect_error.is_none());
@@ -887,7 +995,9 @@ mod tests {
             s.mobile_connect_error = None;
             s.mobile_scan_in_flight = true;
         });
-        deliver_pair_scan_outcome(PairScanOutcome::Error("Camera permission denied".to_owned()));
+        deliver_pair_scan_outcome(PairScanOutcome::Error(
+            "Camera permission denied".to_owned(),
+        ));
         rt.frame(0.0);
         assert!(!rt.state.mobile_scan_in_flight);
         assert_eq!(
@@ -934,7 +1044,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
             rt.frame(0.0);
         }
-        assert!(!rt.state.mobile_resolve_in_flight, "resolution should finish");
+        assert!(
+            !rt.state.mobile_resolve_in_flight,
+            "resolution should finish"
+        );
         assert!(rt.state.mobile_connect_error.is_none());
         assert_eq!(rt.state.mobile_host.text, "127.0.0.1");
         assert_eq!(rt.state.mobile_port.text, reachable_port.to_string());
@@ -964,12 +1077,14 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
             rt.frame(0.0);
         }
-        assert!(!rt.state.mobile_resolve_in_flight, "resolution should finish");
         assert!(
-            rt.state
-                .mobile_connect_error
-                .as_deref()
-                .is_some_and(|error| error.contains("Could not reach any advertised server address"))
+            !rt.state.mobile_resolve_in_flight,
+            "resolution should finish"
+        );
+        assert!(
+            rt.state.mobile_connect_error.as_deref().is_some_and(
+                |error| error.contains("Could not reach any advertised server address")
+            )
         );
     }
 
@@ -1027,7 +1142,10 @@ mod tests {
             .into_iter()
             .filter(|element| element.text.as_deref() == Some("Settings"))
             .count();
-        assert_eq!(settings_titles, 1, "mobile top bar owns the only Settings title");
+        assert_eq!(
+            settings_titles, 1,
+            "mobile top bar owns the only Settings title"
+        );
 
         let (theme, _) = rt.presented("theme-picker-trigger").expect("theme picker");
         assert!(
@@ -1121,7 +1239,9 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("sync-conveyor").is_some());
         let (conveyor, _) = rt.presented("sync-conveyor").expect("mobile sync conveyor");
-        let (shell, _) = rt.presented("composer-shell").expect("mobile composer shell");
+        let (shell, _) = rt
+            .presented("composer-shell")
+            .expect("mobile composer shell");
         assert!(conveyor[1] + conveyor[3] <= shell[1] + 0.5);
         rt.update(|s, _| s.pending.clear());
         rt.frame(0.0);
@@ -1163,14 +1283,18 @@ mod tests {
         assert!(rt.find("brainstorm-node-session-2").is_some());
         assert!(rt.find("brainstorm-node-session-3").is_none());
         assert!(rt.find("brainstorm-node-session-4").is_none());
-        let (header, _) = rt.presented("brainstorm-header").expect("mobile brainstorm header");
+        let (header, _) = rt
+            .presented("brainstorm-header")
+            .expect("mobile brainstorm header");
         assert!(
             header[0] >= 0.0 && header[0] + header[2] <= 393.0 + 0.5,
             "brainstorm header fits the phone width: {header:?}"
         );
 
         // Right-clicking (or long-pressing) a child opens the delete action.
-        let (rect, _) = rt.presented("brainstorm-node-session-2").expect("child node");
+        let (rect, _) = rt
+            .presented("brainstorm-node-session-2")
+            .expect("child node");
         let x = (rect[0] + 12.0).min(393.0 - 12.0);
         let y = rect[1] + rect[3] * 0.5;
         rt.secondary_down(x, y);
@@ -1380,7 +1504,10 @@ mod tests {
             "project with a working session gets a blinking dot"
         );
         assert!(rt.find("project-name-p1").is_some());
-        assert!(underlined("project-name-p1"), "unread project name is underlined");
+        assert!(
+            underlined("project-name-p1"),
+            "unread project name is underlined"
+        );
         assert!(
             underlined("project-session-p1-unread-label"),
             "unread session name is underlined"
@@ -1397,9 +1524,7 @@ mod tests {
         let running_dot = rt
             .elements()
             .into_iter()
-            .find(|element| {
-                element.key.as_deref() == Some("project-session-p1-running-dot")
-            })
+            .find(|element| element.key.as_deref() == Some("project-session-p1-running-dot"))
             .expect("running session dot");
         assert!(running_dot.loop_phase.is_some());
 
@@ -1413,10 +1538,7 @@ mod tests {
                 .find(|element| element.key.as_deref() == Some(key))
                 .expect("mobile non-running dot slot");
             assert!(dot.loop_phase.is_none(), "{key} is not blinking");
-            assert!(
-                dot.border_color.is_none(),
-                "{key} has no outline circle"
-            );
+            assert!(dot.border_color.is_none(), "{key} has no outline circle");
             assert!(
                 dot.effective_fill.is_none_or(|fill| fill.a == 0.0),
                 "{key} has no filled circle"
@@ -1461,5 +1583,157 @@ mod tests {
         assert!(rt.state.rename_open);
         assert_eq!(rt.state.rename_target.as_deref(), Some("s1"));
         assert!(rt.find("session-rename-overlay").is_some());
+    }
+
+    #[test]
+    fn mobile_saved_servers_switch_keep_separate_views_and_add_connections() {
+        let _config = ConfigRoot::new();
+        let alpha = ServerProfile::new(
+            "one",
+            "Alpha",
+            [ServerOrigin::new("10.0.0.1", 4096).unwrap()],
+            "",
+        )
+        .unwrap();
+        let beta = ServerProfile::new(
+            "two",
+            "Beta",
+            [ServerOrigin::new("10.0.0.2", 4096).unwrap()],
+            "",
+        )
+        .unwrap();
+        crate::servers::save_store(&[alpha, beta], Some("one")).unwrap();
+
+        let mut rt = mobile_runtime(new_mobile(), (393.0, 852.0));
+        assert_eq!(rt.state.server_entries.len(), 2);
+        assert_eq!(rt.state.active_profile().id, "one");
+        assert!(!rt.state.mobile_settings_open);
+
+        rt.update(|s, _| {
+            s.open_session = Some("s-one".to_owned());
+            s.mobile_prev_open_session = s.open_session.clone();
+            s.composer = TextEdit::new("draft one");
+            s.mobile_drawer_open = true;
+        });
+        rt.frame(0.0);
+        rt.click("mobile-server-nav");
+        assert!(rt.state.mobile_server_settings);
+        assert!(rt.find("mobile-servers").is_some());
+        assert!(rt.find("server-item-one").is_some());
+        assert!(rt.find("server-item-two").is_some());
+        assert!(rt.find("mobile-server-nav").is_none());
+
+        rt.click("server-edit-one");
+        assert!(rt.state.mobile_server_settings);
+        assert!(rt.state.mobile_server_form);
+        assert_eq!(rt.state.mobile_host.text, "10.0.0.1");
+        assert!(rt.find("mobile-server-host").is_some());
+        rt.click("mobile-connect-cancel");
+        assert!(rt.state.mobile_server_settings);
+        assert!(!rt.state.mobile_server_form);
+        assert!(rt.find("mobile-servers").is_some());
+
+        rt.click("server-item-two");
+        assert!(!rt.state.mobile_server_settings);
+        assert_eq!(rt.state.active_profile().id, "two");
+        assert!(rt.state.open_session.is_none());
+        assert!(rt.state.composer.text.is_empty());
+
+        rt.update(|s, _| {
+            s.open_session = Some("s-two".to_owned());
+            s.mobile_prev_open_session = s.open_session.clone();
+            s.composer = TextEdit::new("draft two");
+            s.mobile_drawer_open = true;
+        });
+        rt.frame(0.0);
+        rt.click("mobile-server-nav");
+        rt.click("server-add");
+        assert!(rt.state.mobile_server_form);
+        assert!(rt.find("mobile-server-host").is_some());
+        rt.update(|s, _| {
+            s.mobile_host = TextEdit::new("10.0.0.3");
+            s.mobile_port = TextEdit::new("4096");
+            s.mobile_password = TextEdit::new("");
+        });
+        rt.click("mobile-connect-button");
+        assert_eq!(rt.state.server_entries.len(), 3);
+        assert_eq!(rt.state.active_profile().primary_origin().host, "10.0.0.3");
+        assert!(!rt.state.mobile_settings_open);
+        assert!(!rt.state.mobile_server_settings);
+
+        rt.update(|s, _| {
+            s.mobile_drawer_open = true;
+            s.mobile_prev_open_session = s.open_session.clone();
+        });
+        rt.frame(0.0);
+        rt.click("mobile-server-nav");
+        rt.click("server-item-one");
+        assert_eq!(rt.state.active_profile().id, "one");
+        assert_eq!(rt.state.open_session.as_deref(), Some("s-one"));
+        assert_eq!(rt.state.composer.text, "draft one");
+
+        rt.update(|s, _| {
+            s.mobile_drawer_open = true;
+            s.mobile_prev_open_session = s.open_session.clone();
+        });
+        rt.frame(0.0);
+        rt.click("mobile-server-nav");
+        rt.click("server-item-two");
+        assert_eq!(rt.state.open_session.as_deref(), Some("s-two"));
+        assert_eq!(rt.state.composer.text, "draft two");
+
+        let reloaded = new_mobile();
+        assert_eq!(reloaded.server_entries.len(), 3);
+        assert_eq!(reloaded.active_profile().id, "two");
+        let store = crate::servers::load_store();
+        assert_eq!(store.profiles.len(), 3);
+        assert_eq!(store.active.as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn mobile_first_connect_saves_draft_server_as_active_profile() {
+        let _config = ConfigRoot::new();
+        let state = new_mobile();
+        assert!(state.mobile_settings_open);
+        assert!(state.server_draft);
+        assert_eq!(state.server_entries.len(), 1);
+        let mut rt = mobile_runtime(state, (393.0, 852.0));
+        rt.update(|s, _| {
+            s.mobile_host = TextEdit::new("192.168.1.30");
+            s.mobile_port = TextEdit::new("4096");
+            s.mobile_password = TextEdit::new("");
+        });
+        rt.click("mobile-connect-button");
+        assert!(!rt.state.mobile_settings_open);
+        assert!(!rt.state.server_draft);
+        assert_eq!(rt.state.server_entries.len(), 1);
+        assert_eq!(
+            rt.state.active_profile().endpoint_label(),
+            "192.168.1.30:4096"
+        );
+        let store = crate::servers::load_store();
+        assert_eq!(store.profiles.len(), 1);
+        assert_eq!(store.profiles[0].primary_origin().host, "192.168.1.30");
+        assert_eq!(store.active.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn mobile_legacy_single_server_migrates_to_saved_profile() {
+        let _config = ConfigRoot::new();
+        let dir = crate::app_config_dir();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("mobile-server.json"),
+            r#"{"host":"192.168.50.7","port":4097}"#,
+        )
+        .unwrap();
+        let state = new_mobile();
+        assert_eq!(state.server_entries.len(), 1);
+        assert_eq!(state.active_profile().primary_origin().host, "192.168.50.7");
+        assert_eq!(state.active_profile().primary_origin().port, 4097);
+        assert!(!state.mobile_settings_open);
+        let store = crate::servers::load_store();
+        assert_eq!(store.profiles.len(), 1);
+        assert_eq!(store.profiles[0].primary_origin().host, "192.168.50.7");
     }
 }

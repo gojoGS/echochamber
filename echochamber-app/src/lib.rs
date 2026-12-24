@@ -18,11 +18,11 @@ use opencode_sdk::{
 };
 use rune::tok::{self, Theme};
 use rune::{
-    Align, AppSpec, Color, ColorScheme, Cx, Cycle, Easing, El, Family, FileDialogOptions, FileHandle,
-    GrowthSpec, Icon, Image, ImageCache, ImageFilter, ImageLimits, Key, KeyEvent, Keybind, Live,
-    LoopSpec, Mods, Pixels, PointerPress,
-    PopupItem, PopupMenu, PopupMenuRequest, ScrollSpec, Side, Span, SurfaceFit, TextDecoration,
-    TextEdit, TextStyle, Transition, Tx, Waker, auto_grow, col, el, icon, row, text, text_input,
+    Align, AppSpec, Color, ColorScheme, Cx, Cycle, Easing, El, Family, FileDialogOptions,
+    FileHandle, GrowthSpec, Icon, Image, ImageCache, ImageFilter, ImageLimits, Key, KeyEvent,
+    Keybind, Live, LoopSpec, Mods, Pixels, PointerPress, PopupItem, PopupMenu, PopupMenuRequest,
+    ScrollSpec, Side, Span, SurfaceFit, TextDecoration, TextEdit, TextStyle, Transition, Tx, Waker,
+    auto_grow, col, el, icon, row, text, text_input,
 };
 use rune_kit::syntax::{Highlighter, Syntax, SyntaxTheme, lang_for_path};
 use serde_json::Value;
@@ -30,8 +30,11 @@ use serde_json::Value;
 mod brainstorm;
 mod mobile;
 mod pair;
+mod servers;
 pub use mobile::run_mobile;
 pub use pair::{PAIR_URI_PREFIX, ServerCredentials, ServerOrigin, decode_pair_qr_luma};
+pub use servers::ServerProfile;
+pub type ServerConnection = ServerProfile;
 
 pub type FileOpenHandler = fn(&str, &str) -> Result<(), String>;
 pub type PairScanHandler = fn() -> Result<(), String>;
@@ -50,9 +53,7 @@ static NOTIFICATION_HANDLER: Mutex<Option<NotificationHandler>> = Mutex::new(Non
 
 /// Registers the platform notification sink. Desktop and Android install their own; headless
 /// tests can install a recorder.
-pub fn set_notification_handler(
-    handler: impl Fn(&str, &str) + Send + Sync + 'static,
-) {
+pub fn set_notification_handler(handler: impl Fn(&str, &str) + Send + Sync + 'static) {
     if let Ok(mut slot) = NOTIFICATION_HANDLER.lock() {
         *slot = Some(Arc::new(handler));
     }
@@ -131,10 +132,7 @@ pub fn deliver_pair_scan_outcome(outcome: PairScanOutcome) {
     if let Ok(mut slot) = PAIR_SCAN_OUTCOME.lock() {
         *slot = Some(outcome);
     }
-    let waker = PAIR_SCAN_WAKER
-        .lock()
-        .ok()
-        .and_then(|slot| slot.clone());
+    let waker = PAIR_SCAN_WAKER.lock().ok().and_then(|slot| slot.clone());
     if let Some(waker) = waker {
         waker();
     }
@@ -2017,8 +2015,7 @@ enum EventMsg {
 }
 
 fn is_syncing(s: &State) -> bool {
-    !s.pending.is_empty()
-        || (s.event_status == EventStatus::Disconnected && s.event_connected_once)
+    !s.pending.is_empty() || (s.event_status == EventStatus::Disconnected && s.event_connected_once)
 }
 
 /// The I/O half of the app: moved to the worker pool at startup.
@@ -2095,6 +2092,177 @@ impl SessionMeta {
 struct ImageOverlay {
     keys: Vec<String>,
     index: usize,
+}
+
+/// All per-server data and runtime channels that move with the active connection when the user
+/// switches servers. Shared UI chrome (settings, theme, mobile shell) stays on `State`.
+struct SavedServerView {
+    services: Option<Services>,
+    cmd_tx: mpsc::Sender<Cmd>,
+    res_rx: mpsc::Receiver<Res>,
+    event_rx: mpsc::Receiver<EventMsg>,
+    next_id: u64,
+    event_status: EventStatus,
+    event_connected_once: bool,
+    event_stream_id: Option<String>,
+    event_seen_ids: HashSet<String>,
+    event_seen_order: VecDeque<String>,
+    durable_seq: HashMap<String, u64>,
+    pending: HashMap<u64, Request>,
+    running: Vec<Session>,
+    projects: Vec<Project>,
+    project_latest_finished: HashMap<String, f64>,
+    session_meta: HashMap<String, SessionMeta>,
+    unread_projects: HashSet<String>,
+    expanded_projects: HashSet<String>,
+    collapsed_session_children: HashSet<String>,
+    collapsed_worktree_sessions: HashSet<String>,
+    project_sessions: HashMap<String, Vec<ProjectSession>>,
+    project_worktrees: HashMap<String, Vec<ProjectWorktree>>,
+    open_session: Option<String>,
+    session: Option<Session>,
+    messages: Vec<SessionMessage>,
+    context_usage: Option<SessionContextUsage>,
+    read_images: HashMap<String, ReadImage>,
+    markdown_image_keys: HashMap<String, String>,
+    markdown_image_requested: HashSet<String>,
+    image_cache: Option<ImageCache>,
+    image_overlay: Option<ImageOverlay>,
+    media_grid_open: bool,
+    open_blocks: HashSet<String>,
+    focused_target: Option<String>,
+    inspect_target: Option<String>,
+    inspect_edit: TextEdit,
+    scroll_live: Live<[f32; 2]>,
+    composer: TextEdit,
+    autocomplete: AutocompleteState,
+    session_options: SessionOptionsState,
+    composer_mentions: Vec<ComposerMention>,
+    composer_files: Vec<ComposerAttachment>,
+    attachment_loading: usize,
+    attachment_menu_open: bool,
+    error: Option<String>,
+    notice: Option<String>,
+    session_menu_open: bool,
+    fork_dialog_open: bool,
+    timeline_open: bool,
+    rename_open: bool,
+    rename_target: Option<String>,
+    rename_edit: TextEdit,
+    find_open: bool,
+    find_edit: TextEdit,
+    show_stats: bool,
+    stats: Option<SessionStats>,
+    stats_error: Option<String>,
+    stats_loading: bool,
+    stats_scope: Option<String>,
+    show_mcps: bool,
+    mcp_servers: Option<Vec<McpServer>>,
+    mcps_error: Option<String>,
+    mcps_loading: bool,
+    worktree_create_open: bool,
+    worktree_create_project: Option<String>,
+    worktree_create_name: TextEdit,
+    worktree_create_error: Option<String>,
+    worktree_remove_open: bool,
+    worktree_remove_project: Option<String>,
+    worktree_remove_directory: Option<String>,
+    worktree_remove_force: bool,
+    worktree_remove_error: Option<String>,
+    brainstorm: brainstorm::BrainstormState,
+}
+
+struct ServerEntry {
+    profile: ServerProfile,
+    saved: Option<SavedServerView>,
+}
+
+impl SavedServerView {
+    fn new(client: EchochamberClient) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (res_tx, res_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        Self {
+            services: Some(Services {
+                client,
+                cmd_rx,
+                res_tx,
+                event_tx,
+            }),
+            cmd_tx,
+            res_rx,
+            event_rx,
+            next_id: 0,
+            event_status: EventStatus::Disconnected,
+            event_connected_once: false,
+            event_stream_id: None,
+            event_seen_ids: HashSet::new(),
+            event_seen_order: VecDeque::new(),
+            durable_seq: HashMap::new(),
+            pending: HashMap::new(),
+            running: Vec::new(),
+            projects: Vec::new(),
+            project_latest_finished: HashMap::new(),
+            session_meta: HashMap::new(),
+            unread_projects: HashSet::new(),
+            expanded_projects: HashSet::new(),
+            collapsed_session_children: HashSet::new(),
+            collapsed_worktree_sessions: HashSet::new(),
+            project_sessions: HashMap::new(),
+            project_worktrees: HashMap::new(),
+            open_session: None,
+            session: None,
+            messages: Vec::new(),
+            context_usage: None,
+            read_images: HashMap::new(),
+            markdown_image_keys: HashMap::new(),
+            markdown_image_requested: HashSet::new(),
+            image_cache: None,
+            image_overlay: None,
+            media_grid_open: false,
+            open_blocks: HashSet::new(),
+            focused_target: None,
+            inspect_target: None,
+            inspect_edit: TextEdit::default(),
+            scroll_live: Live::new([0.0, 0.0]),
+            composer: TextEdit::default(),
+            autocomplete: AutocompleteState::default(),
+            session_options: SessionOptionsState::default(),
+            composer_mentions: Vec::new(),
+            composer_files: Vec::new(),
+            attachment_loading: 0,
+            attachment_menu_open: false,
+            error: None,
+            notice: None,
+            session_menu_open: false,
+            fork_dialog_open: false,
+            timeline_open: false,
+            rename_open: false,
+            rename_target: None,
+            rename_edit: TextEdit::default(),
+            find_open: false,
+            find_edit: TextEdit::default(),
+            show_stats: false,
+            stats: None,
+            stats_error: None,
+            stats_loading: false,
+            stats_scope: None,
+            show_mcps: false,
+            mcp_servers: None,
+            mcps_error: None,
+            mcps_loading: false,
+            worktree_create_open: false,
+            worktree_create_project: None,
+            worktree_create_name: TextEdit::default(),
+            worktree_create_error: None,
+            worktree_remove_open: false,
+            worktree_remove_project: None,
+            worktree_remove_directory: None,
+            worktree_remove_force: false,
+            worktree_remove_error: None,
+            brainstorm: brainstorm::BrainstormState::default(),
+        }
+    }
 }
 
 struct State {
@@ -2187,6 +2355,7 @@ struct State {
     runtime_style_applied: bool,
     mobile_drawer_open: bool,
     mobile_server_settings: bool,
+    mobile_server_form: bool,
     mobile_settings_open: bool,
     mobile_host: TextEdit,
     mobile_port: TextEdit,
@@ -2202,6 +2371,15 @@ struct State {
     pair_qr: Option<Pixels>,
     pair_qr_error: Option<String>,
     show_pair: bool,
+    server_entries: Vec<ServerEntry>,
+    active_server: usize,
+    server_draft: bool,
+    show_servers: bool,
+    server_form_open: bool,
+    server_form_editing: Option<String>,
+    server_save_error: Option<String>,
+    runtime_waker: Option<Waker>,
+    workers_started: bool,
     brainstorm: brainstorm::BrainstormState,
 }
 
@@ -2320,6 +2498,7 @@ impl State {
             runtime_style_applied: false,
             mobile_drawer_open: false,
             mobile_server_settings: false,
+            mobile_server_form: false,
             mobile_settings_open: false,
             mobile_host: TextEdit::new("10.0.2.2"),
             mobile_port: TextEdit::new("4096"),
@@ -2335,8 +2514,530 @@ impl State {
             pair_qr: None,
             pair_qr_error: None,
             show_pair: false,
+            server_entries: vec![ServerEntry {
+                profile: ServerProfile::placeholder(),
+                saved: None,
+            }],
+            active_server: 0,
+            server_draft: false,
+            show_servers: false,
+            server_form_open: false,
+            server_form_editing: None,
+            server_save_error: None,
+            runtime_waker: None,
+            workers_started: false,
             brainstorm: brainstorm::BrainstormState::default(),
         }
+    }
+
+    fn capture_view(&mut self) -> SavedServerView {
+        let (dummy_cmd_tx, _) = mpsc::channel();
+        let (_dummy_res_tx, dummy_res_rx) = mpsc::channel();
+        let (_dummy_event_tx, dummy_event_rx) = mpsc::channel();
+        SavedServerView {
+            services: self.services.take(),
+            cmd_tx: std::mem::replace(&mut self.cmd_tx, dummy_cmd_tx),
+            res_rx: std::mem::replace(&mut self.res_rx, dummy_res_rx),
+            event_rx: std::mem::replace(&mut self.event_rx, dummy_event_rx),
+            next_id: std::mem::take(&mut self.next_id),
+            event_status: std::mem::replace(&mut self.event_status, EventStatus::Disconnected),
+            event_connected_once: std::mem::take(&mut self.event_connected_once),
+            event_stream_id: self.event_stream_id.take(),
+            event_seen_ids: std::mem::take(&mut self.event_seen_ids),
+            event_seen_order: std::mem::take(&mut self.event_seen_order),
+            durable_seq: std::mem::take(&mut self.durable_seq),
+            pending: std::mem::take(&mut self.pending),
+            running: std::mem::take(&mut self.running),
+            projects: std::mem::take(&mut self.projects),
+            project_latest_finished: std::mem::take(&mut self.project_latest_finished),
+            session_meta: std::mem::take(&mut self.session_meta),
+            unread_projects: std::mem::take(&mut self.unread_projects),
+            expanded_projects: std::mem::take(&mut self.expanded_projects),
+            collapsed_session_children: std::mem::take(&mut self.collapsed_session_children),
+            collapsed_worktree_sessions: std::mem::take(&mut self.collapsed_worktree_sessions),
+            project_sessions: std::mem::take(&mut self.project_sessions),
+            project_worktrees: std::mem::take(&mut self.project_worktrees),
+            open_session: self.open_session.take(),
+            session: self.session.take(),
+            messages: std::mem::take(&mut self.messages),
+            context_usage: self.context_usage.take(),
+            read_images: std::mem::take(&mut self.read_images),
+            markdown_image_keys: std::mem::take(&mut self.markdown_image_keys),
+            markdown_image_requested: std::mem::take(&mut self.markdown_image_requested),
+            image_cache: self.image_cache.take(),
+            image_overlay: self.image_overlay.take(),
+            media_grid_open: std::mem::take(&mut self.media_grid_open),
+            open_blocks: std::mem::take(&mut self.open_blocks),
+            focused_target: self.focused_target.take(),
+            inspect_target: self.inspect_target.take(),
+            inspect_edit: std::mem::take(&mut self.inspect_edit),
+            scroll_live: std::mem::replace(&mut self.scroll_live, Live::new([0.0, 0.0])),
+            composer: std::mem::take(&mut self.composer),
+            autocomplete: std::mem::take(&mut self.autocomplete),
+            session_options: std::mem::take(&mut self.session_options),
+            composer_mentions: std::mem::take(&mut self.composer_mentions),
+            composer_files: std::mem::take(&mut self.composer_files),
+            attachment_loading: std::mem::take(&mut self.attachment_loading),
+            attachment_menu_open: std::mem::take(&mut self.attachment_menu_open),
+            error: self.error.take(),
+            notice: self.notice.take(),
+            session_menu_open: std::mem::take(&mut self.session_menu_open),
+            fork_dialog_open: std::mem::take(&mut self.fork_dialog_open),
+            timeline_open: std::mem::take(&mut self.timeline_open),
+            rename_open: std::mem::take(&mut self.rename_open),
+            rename_target: self.rename_target.take(),
+            rename_edit: std::mem::take(&mut self.rename_edit),
+            find_open: std::mem::take(&mut self.find_open),
+            find_edit: std::mem::take(&mut self.find_edit),
+            show_stats: std::mem::take(&mut self.show_stats),
+            stats: self.stats.take(),
+            stats_error: self.stats_error.take(),
+            stats_loading: std::mem::take(&mut self.stats_loading),
+            stats_scope: self.stats_scope.take(),
+            show_mcps: std::mem::take(&mut self.show_mcps),
+            mcp_servers: self.mcp_servers.take(),
+            mcps_error: self.mcps_error.take(),
+            mcps_loading: std::mem::take(&mut self.mcps_loading),
+            worktree_create_open: std::mem::take(&mut self.worktree_create_open),
+            worktree_create_project: self.worktree_create_project.take(),
+            worktree_create_name: std::mem::take(&mut self.worktree_create_name),
+            worktree_create_error: self.worktree_create_error.take(),
+            worktree_remove_open: std::mem::take(&mut self.worktree_remove_open),
+            worktree_remove_project: self.worktree_remove_project.take(),
+            worktree_remove_directory: self.worktree_remove_directory.take(),
+            worktree_remove_force: std::mem::take(&mut self.worktree_remove_force),
+            worktree_remove_error: self.worktree_remove_error.take(),
+            brainstorm: std::mem::take(&mut self.brainstorm),
+        }
+    }
+
+    fn restore_view(&mut self, view: SavedServerView) {
+        let SavedServerView {
+            services,
+            cmd_tx,
+            res_rx,
+            event_rx,
+            next_id,
+            event_status,
+            event_connected_once,
+            event_stream_id,
+            event_seen_ids,
+            event_seen_order,
+            durable_seq,
+            pending,
+            running,
+            projects,
+            project_latest_finished,
+            session_meta,
+            unread_projects,
+            expanded_projects,
+            collapsed_session_children,
+            collapsed_worktree_sessions,
+            project_sessions,
+            project_worktrees,
+            open_session,
+            session,
+            messages,
+            context_usage,
+            read_images,
+            markdown_image_keys,
+            markdown_image_requested,
+            image_cache,
+            image_overlay,
+            media_grid_open,
+            open_blocks,
+            focused_target,
+            inspect_target,
+            inspect_edit,
+            scroll_live,
+            composer,
+            autocomplete,
+            session_options,
+            composer_mentions,
+            composer_files,
+            attachment_loading,
+            attachment_menu_open,
+            error,
+            notice,
+            session_menu_open,
+            fork_dialog_open,
+            timeline_open,
+            rename_open,
+            rename_target,
+            rename_edit,
+            find_open,
+            find_edit,
+            show_stats,
+            stats,
+            stats_error,
+            stats_loading,
+            stats_scope,
+            show_mcps,
+            mcp_servers,
+            mcps_error,
+            mcps_loading,
+            worktree_create_open,
+            worktree_create_project,
+            worktree_create_name,
+            worktree_create_error,
+            worktree_remove_open,
+            worktree_remove_project,
+            worktree_remove_directory,
+            worktree_remove_force,
+            worktree_remove_error,
+            brainstorm,
+        } = view;
+        self.services = services;
+        self.cmd_tx = cmd_tx;
+        self.res_rx = res_rx;
+        self.event_rx = event_rx;
+        self.next_id = next_id;
+        self.event_status = event_status;
+        self.event_connected_once = event_connected_once;
+        self.event_stream_id = event_stream_id;
+        self.event_seen_ids = event_seen_ids;
+        self.event_seen_order = event_seen_order;
+        self.durable_seq = durable_seq;
+        self.pending = pending;
+        self.running = running;
+        self.projects = projects;
+        self.project_latest_finished = project_latest_finished;
+        self.session_meta = session_meta;
+        self.unread_projects = unread_projects;
+        self.expanded_projects = expanded_projects;
+        self.collapsed_session_children = collapsed_session_children;
+        self.collapsed_worktree_sessions = collapsed_worktree_sessions;
+        self.project_sessions = project_sessions;
+        self.project_worktrees = project_worktrees;
+        self.open_session = open_session;
+        self.session = session;
+        self.messages = messages;
+        self.context_usage = context_usage;
+        self.read_images = read_images;
+        self.markdown_image_keys = markdown_image_keys;
+        self.markdown_image_requested = markdown_image_requested;
+        self.image_cache = image_cache;
+        self.image_overlay = image_overlay;
+        self.media_grid_open = media_grid_open;
+        self.open_blocks = open_blocks;
+        self.focused_target = focused_target;
+        self.inspect_target = inspect_target;
+        self.inspect_edit = inspect_edit;
+        self.scroll_live = scroll_live;
+        self.composer = composer;
+        self.autocomplete = autocomplete;
+        self.session_options = session_options;
+        self.composer_mentions = composer_mentions;
+        self.composer_files = composer_files;
+        self.attachment_loading = attachment_loading;
+        self.attachment_menu_open = attachment_menu_open;
+        self.error = error;
+        self.notice = notice;
+        self.session_menu_open = session_menu_open;
+        self.fork_dialog_open = fork_dialog_open;
+        self.timeline_open = timeline_open;
+        self.rename_open = rename_open;
+        self.rename_target = rename_target;
+        self.rename_edit = rename_edit;
+        self.find_open = find_open;
+        self.find_edit = find_edit;
+        self.show_stats = show_stats;
+        self.stats = stats;
+        self.stats_error = stats_error;
+        self.stats_loading = stats_loading;
+        self.stats_scope = stats_scope;
+        self.show_mcps = show_mcps;
+        self.mcp_servers = mcp_servers;
+        self.mcps_error = mcps_error;
+        self.mcps_loading = mcps_loading;
+        self.worktree_create_open = worktree_create_open;
+        self.worktree_create_project = worktree_create_project;
+        self.worktree_create_name = worktree_create_name;
+        self.worktree_create_error = worktree_create_error;
+        self.worktree_remove_open = worktree_remove_open;
+        self.worktree_remove_project = worktree_remove_project;
+        self.worktree_remove_directory = worktree_remove_directory;
+        self.worktree_remove_force = worktree_remove_force;
+        self.worktree_remove_error = worktree_remove_error;
+        self.brainstorm = brainstorm;
+    }
+
+    fn swap_active_view_to(&mut self, index: usize) {
+        if index == self.active_server || index >= self.server_entries.len() {
+            return;
+        }
+        let current = self.capture_view();
+        let previous = self.active_server;
+        self.server_entries[previous].saved = Some(current);
+        let target = self.server_entries[index]
+            .saved
+            .take()
+            .expect("inactive server entry must hold a saved view");
+        self.restore_view(target);
+        self.active_server = index;
+    }
+
+    fn active_profile(&self) -> &ServerProfile {
+        &self.server_entries[self.active_server].profile
+            }
+
+    fn profiles(&self) -> Vec<ServerProfile> {
+        self.server_entries
+            .iter()
+            .map(|entry| entry.profile.clone())
+            .collect()
+    }
+
+    fn next_server_id(&self) -> String {
+        let mut next = self.server_entries.len() + 1;
+        loop {
+            let id = format!("server-{next}");
+            if !self
+                .server_entries
+                .iter()
+                .any(|entry| entry.profile.id == id)
+            {
+                return id;
+            }
+            next += 1;
+        }
+    }
+
+    fn save_server_store(&mut self) {
+        let profiles = self.profiles();
+        let active = self.active_profile().id.clone();
+        match servers::save_store(&profiles, Some(&active)) {
+            Ok(()) => self.server_save_error = None,
+            Err(error) => self.server_save_error = Some(error),
+        }
+    }
+
+    fn switch_server(&mut self, index: usize) -> bool {
+        if index >= self.server_entries.len() {
+            return false;
+        }
+        if index != self.active_server {
+            self.swap_active_view_to(index);
+            self.popup_menu = None;
+            self.mobile_prev_open_session = self.open_session.clone();
+            self.mobile_prev_show_settings = self.show_settings;
+        }
+        self.save_server_store();
+        true
+    }
+
+    fn start_active_workers(&mut self) {
+        let Some(waker) = self.runtime_waker.clone() else {
+            return;
+        };
+        start_server_workers(self, waker);
+                            }
+
+    fn from_profiles(
+        profiles: Vec<ServerProfile>,
+        active: usize,
+        active_client: Option<EchochamberClient>,
+    ) -> Self {
+        assert!(
+            !profiles.is_empty(),
+            "at least one server profile is required"
+                            );
+        let active = active.min(profiles.len() - 1);
+        let client = active_client
+            .unwrap_or_else(|| EchochamberClient::new(profiles[active].build_client()));
+        let mut state = State::new(client);
+        let entries = profiles
+            .into_iter()
+            .enumerate()
+            .map(|(index, profile)| ServerEntry {
+                saved: (index != active)
+                    .then(|| SavedServerView::new(EchochamberClient::new(profile.build_client()))),
+                profile,
+            })
+            .collect();
+        state.server_entries = entries;
+        state.active_server = active;
+        state.mobile_prev_open_session = state.open_session.clone();
+        state.mobile_prev_show_settings = state.show_settings;
+        state
+                        }
+
+    fn open_add_server_form(&mut self) {
+        self.server_form_editing = None;
+        self.mobile_host = TextEdit::new("");
+        self.mobile_port = TextEdit::new("4096");
+        self.mobile_password = TextEdit::default();
+        self.mobile_connect_error = None;
+        self.server_save_error = None;
+        self.server_form_open = true;
+        self.mobile_server_form = true;
+                    }
+
+    fn open_edit_server_form(&mut self, id: &str) {
+        let Some(profile) = self
+            .server_entries
+            .iter()
+            .find(|entry| entry.profile.id == id)
+            .map(|entry| entry.profile.clone())
+        else {
+            return;
+                    };
+        let origin = profile.primary_origin();
+        self.server_form_editing = Some(id.to_owned());
+        self.mobile_host = TextEdit::new(origin.host.clone());
+        self.mobile_port = TextEdit::new(origin.port.to_string());
+        self.mobile_password = TextEdit::new(profile.password.clone());
+        self.mobile_connect_error = None;
+        self.server_save_error = None;
+        self.server_form_open = true;
+        self.mobile_server_form = true;
+    }
+
+    fn connect_server_form(&mut self) -> bool {
+        let host = self.mobile_host.text.trim().to_owned();
+        if host.is_empty() {
+            self.mobile_connect_error = Some("Server host is required".to_owned());
+            return false;
+                        }
+        if host.contains("://") || host.contains('/') {
+            self.mobile_connect_error =
+                Some("Enter a host name or IP address, not a URL".to_owned());
+            return false;
+        }
+        let Ok(port) = self.mobile_port.text.trim().parse::<u16>() else {
+            self.mobile_connect_error = Some("Enter a port between 1 and 65535".to_owned());
+            return false;
+        };
+        if port == 0 {
+            self.mobile_connect_error = Some("Enter a port between 1 and 65535".to_owned());
+            return false;
+        }
+        let Ok(origin) = ServerOrigin::new(host.clone(), port) else {
+            self.mobile_connect_error = Some("Enter a valid host name or IP address".to_owned());
+            return false;
+        };
+        let password = self.mobile_password.text.clone();
+        let editing = self.server_form_editing.clone();
+        let existing = editing
+            .as_deref()
+            .and_then(|id| {
+                self.server_entries
+                    .iter()
+                    .position(|entry| entry.profile.id == id)
+            })
+            .or_else(|| {
+                self.server_entries
+                    .iter()
+                    .position(|entry| entry.profile.matches_endpoint(&origin))
+            })
+            .or_else(|| {
+                (self.server_draft
+                    && self.server_entries.len() == 1
+                    && self.server_entries[0].profile.id == "default"
+                    && self.server_entries[0].profile.name.is_empty())
+                .then_some(0)
+            });
+        let (id, name) = match existing {
+            Some(index) => {
+                let profile = &self.server_entries[index].profile;
+                (profile.id.clone(), profile.name.clone())
+            }
+            None => (self.next_server_id(), String::new()),
+        };
+        let profile = match ServerProfile::new(id, name, [origin], password) {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.mobile_connect_error = Some(error);
+                return false;
+            }
+        };
+        let changed = existing.is_none_or(|index| {
+            let old = &self.server_entries[index].profile;
+            old.origins != profile.origins || old.password != profile.password
+        });
+        let target = match existing {
+            Some(index) => {
+                self.server_entries[index].profile = profile.clone();
+                if changed {
+                    let fresh =
+                        SavedServerView::new(EchochamberClient::new(profile.build_client()));
+                    if index == self.active_server {
+                        self.restore_view(fresh);
+                    } else {
+                        self.server_entries[index].saved = Some(fresh);
+                    }
+                }
+                index
+            }
+            None => {
+                let saved = SavedServerView::new(EchochamberClient::new(profile.build_client()));
+                let index = self.server_entries.len();
+                self.server_entries.push(ServerEntry {
+                    profile,
+                    saved: Some(saved),
+                });
+                index
+            }
+        };
+        if target != self.active_server {
+            self.switch_server(target);
+        }
+        if self.runtime_waker.is_some() {
+            if !self.workers_started {
+                self.workers_started = true;
+                self.mobile_started = true;
+            }
+            self.start_active_workers();
+        }
+        self.save_server_store();
+        self.mobile_connect_error = None;
+        self.server_save_error = None;
+        self.server_draft = false;
+        self.mobile_server_form = false;
+        self.mobile_settings_open = false;
+        self.server_form_open = false;
+        self.server_form_editing = None;
+        self.mobile_server_settings = false;
+        self.show_servers = false;
+        self.mobile_drawer_open = false;
+        self.mobile_prev_open_session = self.open_session.clone();
+        true
+    }
+
+    fn remove_server_profile(&mut self, id: &str) -> bool {
+        if self.server_entries.len() <= 1 {
+            self.server_save_error = Some("At least one server connection is required".to_owned());
+            return false;
+        }
+        let Some(index) = self
+            .server_entries
+            .iter()
+            .position(|entry| entry.profile.id == id)
+        else {
+            return false;
+        };
+        if index == self.active_server {
+            let next = if index + 1 < self.server_entries.len() {
+                index + 1
+            } else {
+                index - 1
+            };
+            self.switch_server(next);
+        }
+        self.server_entries.remove(index);
+        if index < self.active_server {
+            self.active_server -= 1;
+        }
+        if self.server_form_editing.as_deref() == Some(id) {
+            self.server_form_editing = None;
+            self.mobile_server_form = false;
+            self.server_form_open = false;
+        }
+        servers::delete_profile_credentials(id);
+        self.server_save_error = None;
+        self.save_server_store();
+        self.mobile_prev_open_session = self.open_session.clone();
+        true
     }
 
     fn look(&self) -> Look {
@@ -3954,7 +4655,9 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
                     ..Default::default()
                 })
                 .map_err(|error| error.to_string())?;
-            client.move_session(session, &worktree.directory).map_err(|error| {
+            client
+                .move_session(session, &worktree.directory)
+                .map_err(|error| {
                 format!(
                     "Worktree created at {} but moving session failed: {error}",
                     worktree.directory
@@ -4083,17 +4786,11 @@ fn attachment_mime(handle: &FileHandle) -> String {
 }
 
 fn attachment_is_image(handle: &FileHandle) -> bool {
-    if handle
-        .mime()
-        .is_some_and(|mime| mime.starts_with("image/"))
-    {
+    if handle.mime().is_some_and(|mime| mime.starts_with("image/")) {
         return true;
     }
     matches!(
-        handle
-            .extension()
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
+        handle.extension().map(str::to_ascii_lowercase).as_deref(),
         Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "heic" | "heif")
     )
 }
@@ -4254,7 +4951,7 @@ fn event_worker(client: EchochamberClient, event_tx: mpsc::Sender<EventMsg>, wak
     }
 }
 
-fn setup(s: &mut State, waker: Waker) {
+fn start_server_workers(s: &mut State, waker: Waker) {
     let Some(services) = s.services.take() else {
         return;
     };
@@ -4273,6 +4970,21 @@ fn setup(s: &mut State, waker: Waker) {
     s.image_cache = Some(ImageCache::new(waker));
     s.request(Request::Running);
     s.request(Request::Projects);
+}
+
+fn setup(s: &mut State, waker: Waker) {
+    s.runtime_waker = Some(waker.clone());
+    s.workers_started = true;
+    let original = s.active_server;
+    for index in 0..s.server_entries.len() {
+        if s.active_server != index {
+            s.swap_active_view_to(index);
+        }
+        start_server_workers(s, waker.clone());
+    }
+    if s.active_server != original {
+        s.swap_active_view_to(original);
+    }
 }
 
 /// Assigns only when the value would render differently, so `poll` can report a change.
@@ -4569,7 +5281,9 @@ fn remove_session(s: &mut State, session_id: &str) -> bool {
     for worktrees in s.project_worktrees.values_mut() {
         for worktree in worktrees {
             let before = worktree.sessions.len();
-            worktree.sessions.retain(|item| item.session.id != session_id);
+            worktree
+                .sessions
+                .retain(|item| item.session.id != session_id);
             if before != worktree.sessions.len() {
                 changed = true;
             }
@@ -4622,10 +5336,7 @@ fn event_session_id(event: &ServerEvent) -> Option<&str> {
 }
 
 fn event_assistant_message_id(event: &ServerEvent) -> Option<&str> {
-    event
-        .data
-        .get("assistantMessageID")
-        .and_then(Value::as_str)
+    event.data.get("assistantMessageID").and_then(Value::as_str)
 }
 
 fn assistant_message_mut<'a>(
@@ -4637,7 +5348,11 @@ fn assistant_message_mut<'a>(
     if s.open_session.as_deref() != Some(session_id) {
         return None;
     }
-    if let Some(index) = s.messages.iter().position(|message| message.id == message_id) {
+    if let Some(index) = s
+        .messages
+        .iter()
+        .position(|message| message.id == message_id)
+    {
         return s.messages.get_mut(index);
     }
     let mut time = MessageTime::default();
@@ -4657,18 +5372,10 @@ fn part_index(message: &SessionMessage, kind: ContentKind, ordinal: usize) -> Op
     if ordinal < message.content.len() && message.content[ordinal].kind == kind {
         return Some(ordinal);
     }
-    message
-        .content
-        .iter()
-        .rposition(|part| part.kind == kind)
+    message.content.iter().rposition(|part| part.kind == kind)
 }
 
-fn apply_part_delta(
-    s: &mut State,
-    event: &ServerEvent,
-    kind: ContentKind,
-    field: &str,
-) -> bool {
+fn apply_part_delta(s: &mut State, event: &ServerEvent, kind: ContentKind, field: &str) -> bool {
     let Some(message_id) = event_assistant_message_id(event) else {
         return false;
     };
@@ -4698,12 +5405,7 @@ fn apply_part_delta(
     true
 }
 
-fn apply_part_text(
-    s: &mut State,
-    event: &ServerEvent,
-    kind: ContentKind,
-    field: &str,
-) -> bool {
+fn apply_part_text(s: &mut State, event: &ServerEvent, kind: ContentKind, field: &str) -> bool {
     let Some(message_id) = event_assistant_message_id(event) else {
         return false;
     };
@@ -4933,7 +5635,9 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                 if session.extra.get("metadata") == Some(&metadata) {
                     return false;
                 }
-                session.extra.insert("metadata".to_owned(), metadata.clone());
+                session
+                    .extra
+                    .insert("metadata".to_owned(), metadata.clone());
                 true
             })
         }
@@ -5139,9 +5843,7 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                 }
                 SessionOutcome::Failed => {
                     let mut body = session_label;
-                    if let Some(error) =
-                        notification_error_text(event.data.get("error"))
-                    {
+                    if let Some(error) = notification_error_text(event.data.get("error")) {
                         body = format!("{body}: {error}");
                     }
                     notify_user("Turn failed", &body);
@@ -5167,10 +5869,9 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                 .and_then(Value::as_str)
                 .or_else(|| event.data.get("sessionID").and_then(Value::as_str));
             let body = match session_id {
-                Some(session_id) => format!(
-                    "{}: {question}",
-                    session_notification_label(s, session_id)
-                ),
+                Some(session_id) => {
+                    format!("{}: {question}", session_notification_label(s, session_id))
+                }
                 None => question.to_owned(),
             };
             notify_user("Agent question", &body);
@@ -5195,7 +5896,11 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                 return false;
             }
             let mut changed = false;
-            if let Some(message) = s.messages.iter_mut().find(|message| message.id == message_id) {
+            if let Some(message) = s
+                .messages
+                .iter_mut()
+                .find(|message| message.id == message_id)
+            {
                 if message.content != content {
                     message.content = content;
                     changed = true;
@@ -5220,13 +5925,9 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
             changed
         }
         "session.text.delta" => apply_part_delta(s, event, ContentKind::Text, "delta"),
-        "session.reasoning.delta" => {
-            apply_part_delta(s, event, ContentKind::Reasoning, "delta")
-        }
+        "session.reasoning.delta" => apply_part_delta(s, event, ContentKind::Reasoning, "delta"),
         "session.text.ended" => apply_part_text(s, event, ContentKind::Text, "text"),
-        "session.reasoning.ended" => {
-            apply_part_text(s, event, ContentKind::Reasoning, "text")
-        }
+        "session.reasoning.ended" => apply_part_text(s, event, ContentKind::Reasoning, "text"),
         "session.tool.called"
         | "session.tool.success"
         | "session.tool.failed"
@@ -5250,9 +5951,7 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
         | "session.compaction.failed"
         | "session.revert.staged"
         | "session.revert.cleared"
-        | "session.revert.committed" => {
-            request_open_session_refresh(s, event, true)
-        }
+        | "session.revert.committed" => request_open_session_refresh(s, event, true),
         "project.updated" => {
             if let Ok(project) = serde_json::from_value::<Project>(event.data.clone()) {
                 if let Some(existing) = s.projects.iter_mut().find(|item| item.id == project.id) {
@@ -5284,13 +5983,8 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
             }
             false
         }
-        "config.updated"
-        | "agent.updated"
-        | "model.updated"
-        | "provider.updated"
-        | "command.updated"
-        | "skill.updated"
-        | "reference.updated" => invalidate_catalogs(s),
+        "config.updated" | "agent.updated" | "model.updated" | "provider.updated"
+        | "command.updated" | "skill.updated" | "reference.updated" => invalidate_catalogs(s),
         _ => false,
     }
 }
@@ -5326,8 +6020,6 @@ fn process_event_messages(s: &mut State) -> bool {
 }
 
 fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
-    let mut changed = false;
-    let was_syncing = is_syncing(s);
     if !s.runtime_style_applied {
         s.runtime_style_applied = true;
         apply_font_families(&s.settings, tx);
@@ -5337,6 +6029,36 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             ColorScheme::Light
         });
     }
+    let original = s.active_server;
+    let drawer_open = s.mobile_drawer_open;
+    let show_settings = s.show_settings;
+    let show_pair = s.show_pair;
+    let show_servers = s.show_servers;
+    let server_form_open = s.server_form_open;
+    for index in 0..s.server_entries.len() {
+        if index == original {
+            continue;
+        }
+        s.swap_active_view_to(index);
+        // Keep inactive connections fed so their views and notifications stay current. Only the
+        // active connection's changes drive a repaint, and background work must not yank shared
+        // shell overlays away from the user.
+        let _ = poll_connection(s, _now, tx);
+    }
+    if s.active_server != original {
+        s.swap_active_view_to(original);
+    }
+    s.mobile_drawer_open = drawer_open;
+    s.show_settings = show_settings;
+    s.show_pair = show_pair;
+    s.show_servers = show_servers;
+    s.server_form_open = server_form_open;
+    poll_connection(s, _now, tx)
+}
+
+fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    let was_syncing = is_syncing(s);
     while let Ok(Res { cmd, result }) = s.res_rx.try_recv() {
         s.pending.remove(&cmd.id);
         let ok = result.is_ok();
@@ -5441,7 +6163,10 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                     changed = true;
                 }
             }
-            Ok(Payload::Message { session_id, message }) => {
+            Ok(Payload::Message {
+                session_id,
+                message,
+            }) => {
                 if s.open_session.as_deref() == Some(session_id.as_str()) {
                     let message = *message;
                     let mut updated = false;
@@ -5829,10 +6554,7 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 | Request::Message { .. }
                 | Request::ReadMarkdownImage { .. } => {}
                 Request::OpenReference { target } => {
-                    s.notice = Some(format!(
-                        "Could not open {}: {error}",
-                        target.display_name()
-                    ));
+                    s.notice = Some(format!("Could not open {}: {error}", target.display_name()));
                     changed = true;
                 }
                 Request::SessionStats { .. } => {
@@ -6114,6 +6836,10 @@ fn close_session_dialogs(s: &mut State) {
     s.worktree_remove_directory = None;
     s.worktree_remove_force = false;
     s.worktree_remove_error = None;
+    s.show_servers = false;
+    s.server_form_open = false;
+    s.server_form_editing = None;
+    s.mobile_connect_error = None;
 }
 
 fn session_modal_open(s: &State) -> bool {
@@ -6125,6 +6851,7 @@ fn session_modal_open(s: &State) -> bool {
         || s.show_stats
         || s.show_mcps
         || s.show_pair
+        || s.show_servers
 }
 
 fn project_dialog_open(s: &State) -> bool {
@@ -6760,7 +7487,10 @@ fn update_session_meta_viewed(s: &mut State, session_id: &str, idle: f64) -> boo
     let Some(session) = cached_session(s, session_id) else {
         return false;
     };
-    let viewed = session.time.viewed.map_or(idle, |current| current.max(idle));
+    let viewed = session
+        .time
+        .viewed
+        .map_or(idle, |current| current.max(idle));
     s.session_meta.insert(
         session_id.to_owned(),
         SessionMeta {
@@ -6838,10 +7568,15 @@ fn project_has_running(s: &State, project_id: &str) -> bool {
         s.project_sessions
             .get(project_id)
             .is_some_and(|items| items.iter().any(|item| item.session.id == session_id))
-            || s.project_worktrees.get(project_id).is_some_and(|worktrees| {
-                worktrees
+            || s.project_worktrees
+                .get(project_id)
+                .is_some_and(|worktrees| {
+                    worktrees.iter().any(|worktree| {
+                        worktree
+                            .sessions
                     .iter()
-                    .any(|worktree| worktree.sessions.iter().any(|item| item.session.id == session_id))
+                            .any(|item| item.session.id == session_id)
+                    })
             })
     };
     s.running
@@ -6850,11 +7585,13 @@ fn project_has_running(s: &State, project_id: &str) -> bool {
 }
 
 fn project_has_unread(s: &State, project_id: &str) -> bool {
-    let loaded_unread = s.project_sessions.get(project_id).is_some_and(|items| {
-        items
-            .iter()
-            .any(|item| session_is_unread(&item.session))
-    }) || s.project_worktrees.get(project_id).is_some_and(|worktrees| {
+    let loaded_unread = s
+        .project_sessions
+        .get(project_id)
+        .is_some_and(|items| items.iter().any(|item| session_is_unread(&item.session)))
+        || s.project_worktrees
+            .get(project_id)
+            .is_some_and(|worktrees| {
         worktrees.iter().any(|worktree| {
             worktree
                 .sessions
@@ -7510,8 +8247,9 @@ fn projects_list(s: &State, l: Look) -> El {
                 }
             }
         } else {
-            nested = nested
-                .child(note("Loading worktrees…", l).key(format!("project-worktrees-loading-{id}")));
+            nested = nested.child(
+                note("Loading worktrees…", l).key(format!("project-worktrees-loading-{id}")),
+            );
             has_content = true;
         }
         if has_content {
@@ -8202,10 +8940,7 @@ fn bubble(
     };
     let l = if role == BubbleRole::Assistant {
         Look {
-            theme: AppTheme {
-                accent,
-                ..l.theme
-            },
+            theme: AppTheme { accent, ..l.theme },
             styles: l.styles,
         }
     } else {
@@ -9003,10 +9738,7 @@ fn windows_drive_parent(path: &str) -> Option<String> {
 
 fn unc_parent(path: &str) -> Option<String> {
     let bytes = path.as_bytes();
-    if bytes.len() < 3
-        || !matches!(bytes[0], b'/' | b'\\')
-        || !matches!(bytes[1], b'/' | b'\\')
-    {
+    if bytes.len() < 3 || !matches!(bytes[0], b'/' | b'\\') || !matches!(bytes[1], b'/' | b'\\') {
         return None;
     }
     let mut index = 2;
@@ -9280,9 +10012,9 @@ fn mime_for_extension(extension: &str) -> &'static str {
         "css" => "text/css",
         "js" | "mjs" | "cjs" => "text/javascript",
         "xml" => "application/xml",
-        "md" | "markdown" | "txt" | "log" | "rs" | "ts" | "tsx" | "jsx" | "py" | "go"
-        | "c" | "h" | "cc" | "cpp" | "hpp" | "java" | "kt" | "swift" | "sh" | "bash"
-        | "zsh" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "sql" => "text/plain",
+        "md" | "markdown" | "txt" | "log" | "rs" | "ts" | "tsx" | "jsx" | "py" | "go" | "c"
+        | "h" | "cc" | "cpp" | "hpp" | "java" | "kt" | "swift" | "sh" | "bash" | "zsh" | "toml"
+        | "yaml" | "yml" | "ini" | "cfg" | "conf" | "sql" => "text/plain",
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
         "ogg" => "audio/ogg",
@@ -9514,10 +10246,7 @@ fn image_overlay_view(s: &State, l: Look, window_width: f32, window_height: f32)
     // The thumbnail is only a temporary layer underneath it.
     let (placeholder, picture) = image_overlay_layers(
         &asset.thumb,
-        asset
-            .full
-            .as_ref()
-            .map(|full| (full, full.is_ready())),
+        asset.full.as_ref().map(|full| (full, full.is_ready())),
     );
     let sizing = if picture.is_ready() {
         picture
@@ -11980,9 +12709,7 @@ fn composer_options_bar(s: &State, l: Look, compact: bool) -> El {
         popup == Some(ComposerOptionPicker::Agent),
         l,
         compact,
-        |s: &mut State, _tx: &mut Tx| {
-            toggle_composer_option_popup(s, ComposerOptionPicker::Agent)
-        },
+        |s: &mut State, _tx: &mut Tx| toggle_composer_option_popup(s, ComposerOptionPicker::Agent),
     )
     .max_w(if compact { 160.0 } else { 200.0 });
     let model = composer_option_chip(
@@ -12301,13 +13028,11 @@ fn composer(s: &State, l: Look, compact: bool) -> El {
         .preserve_focus_on_press(true)
         .focusable(true)
         .hit()
-        .child(
-            icon(&ICON_PLUS, 18.0).color(if s.attachment_menu_open {
+        .child(icon(&ICON_PLUS, 18.0).color(if s.attachment_menu_open {
                 l.theme.accent
             } else {
                 t.text_secondary
-            }),
-        )
+        }))
         .on_press(|s: &mut State, _tx: &mut Tx| toggle_attachment_menu(s));
     let send = el()
         .key("send")
@@ -12322,11 +13047,7 @@ fn composer(s: &State, l: Look, compact: bool) -> El {
         .preserve_focus_on_press(true)
         .focusable(true)
         .hit()
-        .child(
-            icon(&ICON_SEND, 18.0)
-                .key("send-icon")
-                .color(t.bg),
-        )
+        .child(icon(&ICON_SEND, 18.0).key("send-icon").color(t.bg))
         .on_press(|s: &mut State, tx: &mut Tx| send_prompt(s, tx));
     let composer_row = row()
         .key("composer-row")
@@ -12609,7 +13330,8 @@ fn session_view(s: &State, session_id: &str, l: Look, width: f32, compact: bool)
                 .child(close),
         );
     }
-    root.child(messages_view(s, l, width)).child(composer(s, l, compact))
+    root.child(messages_view(s, l, width))
+        .child(composer(s, l, compact))
 }
 
 fn settings_kit(l: Look) -> rune_kit::Kit {
@@ -12877,13 +13599,7 @@ fn font_picker(
         .build(kit, overlays)
 }
 
-fn settings_view(
-    s: &State,
-    l: Look,
-    width: f32,
-    compact: bool,
-    overlays: &mut Vec<El>,
-) -> El {
+fn settings_view(s: &State, l: Look, width: f32, compact: bool, overlays: &mut Vec<El>) -> El {
     let t = l.theme.t;
     let kit = settings_kit(l);
     let control_width = if compact {
@@ -13161,7 +13877,13 @@ fn settings_view(
     );
     let font_rows = vec![
         settings_row("ui-font-row", "UI font", ui_font, l, compact),
-        settings_row("composer-font-row", "Composer font", composer_font, l, compact),
+        settings_row(
+            "composer-font-row",
+            "Composer font",
+            composer_font,
+            l,
+            compact,
+        ),
         settings_row(
             "conversation-font-row",
             "Conversation font",
@@ -13247,13 +13969,9 @@ fn settings_view(
     }
     }
 
-    let reset = settings_button(
-        "settings-reset",
-        "Reset to defaults",
-        false,
-        l,
-        |s, tx| reset_settings(s, tx),
-    );
+    let reset = settings_button("settings-reset", "Reset to defaults", false, l, |s, tx| {
+        reset_settings(s, tx)
+    });
     let saved_path = text(format!("Saved to {}", settings_path().display()))
         .font(l.styles.ui_label)
         .color(t.text_secondary)
@@ -14696,6 +15414,258 @@ fn session_dialog_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
     session_menu_overlay(s, l, ww, wh)
 }
 
+fn servers_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
+    if !s.show_servers {
+        return None;
+    }
+    let t = l.theme.t;
+    let mut root = modal_root("servers-overlay", "Servers", l, ww, wh);
+    let panel = modal_panel(
+        "servers-dialog",
+        l,
+        ww,
+        wh,
+        (ww - 120.0).max(320.0).min(460.0),
+        (wh - 80.0).max(320.0).min(560.0),
+    );
+    let header = modal_header("servers", "Servers", l, "servers-close", |s| {
+        s.show_servers = false;
+        s.server_form_open = false;
+        s.server_form_editing = None;
+        s.mobile_connect_error = None;
+    });
+    let mut panel = panel.child(header);
+    if s.server_form_open {
+        let field = |key: &str, label: &str, placeholder: &str, edit: &TextEdit| {
+            text_input(edit, l.styles.ui_body)
+                .key(key.to_owned())
+                .label(label.to_owned())
+                .placeholder(placeholder.to_owned(), t.text_secondary)
+                .color(t.text)
+                .single_line()
+                .w_full()
+                .min_w(0.0)
+                .min_h(36.0)
+                .padding(8.0)
+                .radius(6.0)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+        };
+        let host = field("server-host", "Server host", "Host or IP", &s.mobile_host)
+            .on_edit(|s: &mut State| &mut s.mobile_host);
+        let port = field("server-port", "Port", "4096", &s.mobile_port)
+            .on_edit(|s: &mut State| &mut s.mobile_port);
+        let password = field(
+            "server-password",
+            "Password",
+            "Server password",
+            &s.mobile_password,
+        )
+        .secure()
+        .on_edit(|s: &mut State| &mut s.mobile_password)
+        .on_submit(|s: &mut State, _tx: &mut Tx| {
+            s.connect_server_form();
+        });
+        panel = panel.child(host).child(port).child(password);
+        if let Some(error) = &s.mobile_connect_error {
+            panel = panel.child(
+                text(error.clone())
+                    .key("server-form-error")
+                    .font(l.styles.ui_label)
+                    .color(error_color(l.theme.dark))
+                    .wrap_anywhere()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+        let title = if s.server_form_editing.is_some() {
+            "Edit server"
+        } else {
+            "Add server"
+        };
+        panel = panel.child(text(title).font(l.styles.ui_label).color(t.text_secondary));
+        let buttons = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .justify_end()
+            .child(dialog_button(
+                "server-form-cancel",
+                "Cancel",
+                false,
+                l,
+                |s, _tx| {
+                    s.server_form_open = false;
+                    s.server_form_editing = None;
+                    s.mobile_connect_error = None;
+                },
+            ))
+            .child(dialog_button("server-save", "Save", true, l, |s, _tx| {
+                s.connect_server_form();
+            }));
+        panel = panel.child(buttons);
+    } else {
+        let can_delete = s.server_entries.len() > 1;
+        let mut list = col().key("servers-list").w_full().min_w(0.0).gap(4.0);
+        for (index, entry) in s.server_entries.iter().enumerate() {
+            let profile = &entry.profile;
+            let active = index == s.active_server;
+            let id = profile.id.clone();
+            let edit_id = profile.id.clone();
+            let delete_id = profile.id.clone();
+            let mut row_el = row()
+                .key(format!("server-item-{}", profile.id))
+                .role("button")
+                .label(format!("Switch to {}", profile.display_name()))
+                .w_full()
+                .min_w(0.0)
+                .min_h(40.0)
+                .px(10.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if active { t.hover } else { t.bg })
+                .border(
+                    1.0,
+                    if active {
+                        l.theme.accent
+                    } else {
+                        t.card_border
+                    },
+                )
+                .hover(t.hover)
+                .press(t.press)
+                .focusable(true)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(profile.display_name())
+                                .font(l.styles.ui_body)
+                                .color(t.text)
+                                .max_lines(1),
+                        )
+                        .child(
+                            text(if active {
+                                format!("{} · Active", profile.endpoint_label())
+                            } else {
+                                profile.endpoint_label()
+                            })
+                            .font(l.styles.ui_label)
+                            .color(t.text_secondary)
+                            .max_lines(1),
+                        ),
+                )
+                .child(
+                    el().key(format!("server-edit-{}", profile.id))
+                        .role("button")
+                        .label(format!("Edit {}", profile.display_name()))
+                        .min_h(28.0)
+                        .px(8.0)
+                        .center()
+                        .radius(5.0)
+                        .fill(t.card)
+                        .border(1.0, t.card_border)
+                        .child(text("Edit").font(l.styles.ui_label).color(t.text))
+                        .on_press(move |s: &mut State, _tx: &mut Tx| {
+                            s.show_servers = true;
+                            s.open_edit_server_form(&edit_id);
+                        }),
+                );
+            if can_delete {
+                row_el = row_el.child(
+                    el().key(format!("server-delete-{}", profile.id))
+                        .role("button")
+                        .label(format!("Delete {}", profile.display_name()))
+                        .min_h(28.0)
+                        .px(8.0)
+                        .center()
+                        .radius(5.0)
+                        .fill(t.card)
+                        .border(1.0, t.card_border)
+                        .child(text("Delete").font(l.styles.ui_label).color(t.text))
+                        .on_press(move |s: &mut State, _tx: &mut Tx| {
+                            s.remove_server_profile(&delete_id);
+                        }),
+                );
+            }
+            list = list.child(row_el.on_press(move |s: &mut State, _tx: &mut Tx| {
+                if let Some(index) = s
+                    .server_entries
+                    .iter()
+                    .position(|entry| entry.profile.id == id)
+                {
+                    if index != s.active_server {
+                        s.switch_server(index);
+                    }
+                    if s.runtime_waker.is_some() && !s.workers_started {
+                        s.workers_started = true;
+                    }
+                    if s.workers_started {
+                        s.start_active_workers();
+                    }
+                }
+                s.show_servers = false;
+                s.server_form_open = false;
+                s.server_form_editing = None;
+            }));
+        }
+        list = list.child(
+            el().key("server-add")
+                .role("button")
+                .label("Add server")
+                .w_full()
+                .min_w(0.0)
+                .min_h(36.0)
+                .center()
+                .radius(6.0)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .hover(t.hover)
+                .press(t.press)
+                .focusable(true)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(icon(&ICON_PLUS, 15.0).color(t.text))
+                        .child(text("Add server").font(l.styles.ui_label).color(t.text)),
+                )
+                .on_press(|s: &mut State, _tx: &mut Tx| {
+                    s.show_servers = true;
+                    s.open_add_server_form();
+                }),
+        );
+        if let Some(error) = &s.server_save_error {
+            list = list.child(
+                text(error.clone())
+                    .key("server-error")
+                    .font(l.styles.ui_label)
+                    .color(error_color(l.theme.dark))
+                    .wrap_anywhere()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+        panel = panel.child(
+            col()
+                .key("servers-scroll")
+                .w_full()
+                .min_w(0.0)
+                .shrink()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(list),
+        );
+    }
+    root = root.child(panel);
+    Some(root)
+}
+
 fn pair_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
     if !s.show_pair {
         return None;
@@ -14725,11 +15695,7 @@ fn pair_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
         (Some(pixels), Some(credentials)) => {
             panel = panel
                 .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .justify_center()
-                        .child(
+                    row().w_full().min_w(0.0).justify_center().child(
                             col()
                                 .key("pair-qr-card")
                                 .padding(10.0)
@@ -14737,8 +15703,7 @@ fn pair_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
                                 .fill(Color::WHITE)
                                 .border(1.0, t.card_border)
                                 .child(
-                                    el()
-                                        .key("pair-qr")
+                                el().key("pair-qr")
                                         .size(250.0, 250.0)
                                         .pixels(pixels)
                                         .image_filter(ImageFilter::Nearest),
@@ -14771,13 +15736,11 @@ fn pair_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
                             .min_w(0.0),
                         )
                         .child(
-                            text(
-                                if credentials.password.is_empty() {
+                            text(if credentials.password.is_empty() {
                                     "Password: (none)".to_owned()
                                 } else {
                                     format!("Password: {}", credentials.password)
-                                }
-                            )
+                            })
                             .font(l.styles.ui_label)
                             .color(t.text_secondary)
                             .wrap_anywhere()
@@ -14794,13 +15757,15 @@ fn pair_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
             panel = panel.child(note(&message, l).key("pair-error"));
         }
     }
-    let buttons = row()
-        .w_full()
-        .min_w(0.0)
-        .justify_end()
-        .child(dialog_button("pair-done", "Close", false, l, |s, _tx| {
+    let buttons = row().w_full().min_w(0.0).justify_end().child(dialog_button(
+        "pair-done",
+        "Close",
+        false,
+        l,
+        |s, _tx| {
             s.show_pair = false;
-        }));
+        },
+    ));
     panel = panel.child(buttons);
     root = root.child(panel);
     Some(root)
@@ -14868,7 +15833,13 @@ fn sidebar_panel(s: &State, l: Look, width: f32, mobile: bool) -> El {
                 open_settings(s);
             }
         });
-    let mut sidebar = col().key("sidebar").w(width).h_full().padding(8.0).gap(2.0).fill(t.card);
+    let mut sidebar = col()
+        .key("sidebar")
+        .w(width)
+        .h_full()
+        .padding(8.0)
+        .gap(2.0)
+        .fill(t.card);
     if mobile {
         sidebar = sidebar.child(
             row()
@@ -14886,6 +15857,58 @@ fn sidebar_panel(s: &State, l: Look, width: f32, mobile: bool) -> El {
                         .min_w(0.0),
                 )
                 .on_press(|s: &mut State| s.mobile_drawer_open = false),
+        );
+    }
+    if !mobile {
+        let profile = s.active_profile();
+        let title = profile.display_name();
+        let detail = if profile.name.trim().is_empty() {
+            "Active server".to_owned()
+        } else {
+            profile.endpoint_label()
+        };
+        sidebar = sidebar.child(
+            row()
+                .key("server-switcher")
+                .w_full()
+                .min_h(44.0)
+                .px(10.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(Color::TRANSPARENT)
+                .hover(t.hover)
+                .press(t.press)
+                .focusable(true)
+                .role("button")
+                .label("Switch server")
+                .child(icon(&ICON_CPU, 15.0).color(t.text_secondary))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(title)
+                                .font(l.styles.ui_body)
+                                .color(t.text)
+                                .max_lines(1),
+                        )
+                        .child(
+                            text(detail)
+                                .font(l.styles.ui_label)
+                                .color(t.text_secondary)
+                                .max_lines(1),
+                        ),
+                )
+                .child(icon(&ICON_CHEVRON_RIGHT, 12.0).color(t.text_secondary))
+                .on_press(|s: &mut State| {
+                    s.show_servers = true;
+                    s.server_form_open = false;
+                    s.server_form_editing = None;
+                    s.mobile_connect_error = None;
+                }),
         );
     }
     sidebar = sidebar.child(sidebar_scroll);
@@ -14943,7 +15966,10 @@ fn sidebar_panel(s: &State, l: Look, width: f32, mobile: bool) -> El {
                 )
                 .on_press(|s: &mut State| {
                     s.mobile_drawer_open = false;
+                    s.mobile_server_form = false;
                     s.mobile_server_settings = true;
+                    s.mobile_connect_error = None;
+                    s.server_save_error = None;
                 }),
         );
     }
@@ -15004,6 +16030,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(overlay) = session_dialog_overlay(s, l, window_width, window_height) {
         overlays.push(overlay);
     }
+    if let Some(overlay) = servers_overlay(s, l, window_width, window_height) {
+        overlays.push(overlay);
+    }
     if let Some(overlay) = pair_overlay(s, l, window_width, window_height) {
         overlays.push(overlay);
     }
@@ -15041,6 +16070,44 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     rune_kit::root(base, overlays)
 }
 
+fn new_desktop_state(local_credentials: ServerCredentials) -> State {
+    let mut store = servers::load_store();
+    let local_origin = ServerOrigin::new(HOST, PORT).expect("desktop loopback origin");
+    let local_password = local_credentials.password.clone();
+    if let Some(index) = store
+        .profiles
+        .iter()
+        .position(|profile| profile.id == "local")
+    {
+        let name = store.profiles[index].name.clone();
+        store.profiles[index] = ServerProfile::new(
+            "local",
+            if name.is_empty() {
+                "Local".to_owned()
+            } else {
+                name
+            },
+            [local_origin],
+            local_password,
+        )
+        .expect("desktop local profile is valid");
+    } else {
+        store.profiles.insert(
+            0,
+            ServerProfile::new("local", "Local", [local_origin], local_password)
+                .expect("desktop local profile is valid"),
+        );
+    }
+    let active = store
+        .active
+        .as_deref()
+        .and_then(|id| store.profiles.iter().position(|profile| profile.id == id))
+        .unwrap_or(0);
+    let mut state = State::from_profiles(store.profiles, active, None);
+    state.set_server_credentials(local_credentials);
+    state
+}
+
 /// Launches the desktop client using the local OpenCode server on `127.0.0.1:4096`.
 pub fn run_desktop() {
     start_desktop_notifications();
@@ -15056,19 +16123,14 @@ pub fn run_desktop() {
         .map(|host| ServerOrigin::new(host, PORT))
         .collect::<Result<Vec<_>, _>>()
         .expect("advertised pairing hosts must be valid");
-    let credentials =
-        ServerCredentials::new(origins, password.clone()).expect("pairing credentials must be valid");
-    let client = OpencodeClient::new_with_password(HOST, PORT, &password);
+    let credentials = ServerCredentials::new(origins, password.clone())
+        .expect("pairing credentials must be valid");
     AppSpec {
         setup: Some(setup),
         poll: Some(poll),
         ..AppSpec::without_init("EchoChamber", (960.0, 640.0), view)
     }
-    .with_init(move || {
-        let mut state = State::new(EchochamberClient::new(client));
-        state.set_server_credentials(credentials);
-        state
-    })
+    .with_init(move || new_desktop_state(credentials))
     .on_key_capture(on_key_capture)
     .on_popup_menu(on_popup_menu)
     .run();

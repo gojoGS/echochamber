@@ -4769,3 +4769,136 @@ fn headless_markdown_tables_scroll_horizontally_in_both_modes() {
         }
     }
 }
+
+#[test]
+fn headless_switcher_adds_switches_and_deletes_servers_with_separate_views() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1100.0, 800.0));
+    rt.update(|s, _| {
+        s.projects = vec![project("pa", "Alpha")];
+        s.expanded_projects.insert("pa".to_owned());
+        s.open_session = Some("a-session".to_owned());
+        s.messages = vec![user_message("m-a", "from alpha")];
+        s.composer = TextEdit::new("draft alpha");
+    });
+
+    assert!(rt.find("server-switcher").is_some());
+    rt.click("server-switcher");
+    assert!(rt.state.show_servers);
+    assert!(rt.find("servers-overlay").is_some());
+    assert!(rt.find("servers-list").is_some());
+
+    rt.click("server-add");
+    assert!(rt.state.server_form_open);
+    assert!(rt.find("server-host").is_some());
+    rt.update(|s, _| {
+        s.mobile_host = TextEdit::new("10.0.0.5");
+        s.mobile_port = TextEdit::new("4096");
+        s.mobile_password = TextEdit::new("");
+    });
+    rt.click("server-save");
+    assert!(!rt.state.show_servers);
+    assert_eq!(rt.state.server_entries.len(), 2);
+    assert_eq!(rt.state.active_server, 1);
+    assert_eq!(rt.state.active_profile().endpoint_label(), "10.0.0.5:4096");
+    assert!(rt.state.open_session.is_none());
+    assert!(rt.state.messages.is_empty());
+    assert!(rt.state.projects.is_empty());
+    assert!(rt.state.composer.text.is_empty());
+
+    rt.update(|s, _| {
+        s.projects = vec![project("pb", "Beta")];
+        s.open_session = Some("b-session".to_owned());
+        s.messages = vec![user_message("m-b", "from beta")];
+        s.composer = TextEdit::new("draft beta");
+    });
+    let first_id = rt.state.server_entries[0].profile.id.clone();
+    let second_id = rt.state.server_entries[1].profile.id.clone();
+
+    rt.click("server-switcher");
+    rt.click(&format!("server-item-{first_id}"));
+    assert_eq!(rt.state.active_server, 0);
+    assert_eq!(rt.state.open_session.as_deref(), Some("a-session"));
+    assert_eq!(rt.state.messages[0].text.as_deref(), Some("from alpha"));
+    assert_eq!(rt.state.projects[0].id, "pa");
+    assert_eq!(rt.state.composer.text, "draft alpha");
+
+    rt.click("server-switcher");
+    rt.click(&format!("server-item-{second_id}"));
+    assert_eq!(rt.state.active_server, 1);
+    assert_eq!(rt.state.open_session.as_deref(), Some("b-session"));
+    assert_eq!(rt.state.messages[0].text.as_deref(), Some("from beta"));
+    assert_eq!(rt.state.projects[0].id, "pb");
+    assert_eq!(rt.state.composer.text, "draft beta");
+
+    rt.click("server-switcher");
+    rt.click(&format!("server-delete-{second_id}"));
+    assert_eq!(rt.state.server_entries.len(), 1);
+    assert_eq!(rt.state.active_server, 0);
+    assert_eq!(rt.state.open_session.as_deref(), Some("a-session"));
+    let store = crate::servers::load_store();
+    assert_eq!(store.profiles.len(), 1);
+    assert_eq!(store.profiles[0].id, first_id);
+    assert_eq!(store.active.as_deref(), Some(first_id.as_str()));
+
+    let reloaded = new_desktop_state(
+        ServerCredentials::new([ServerOrigin::new(HOST, PORT).expect("origin")], "secret")
+            .expect("credentials"),
+    );
+    assert_eq!(reloaded.server_entries.len(), 2);
+    assert_eq!(reloaded.active_profile().id, first_id);
+    assert_eq!(reloaded.active_profile().endpoint_label(), "127.0.0.1:4096");
+    assert_eq!(reloaded.server_entries[0].profile.id, "local");
+}
+
+#[test]
+fn headless_inactive_server_results_update_their_saved_view() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1000.0, 700.0));
+    rt.update(|s, _| {
+        s.mobile_host = TextEdit::new("10.0.0.9");
+        s.mobile_port = TextEdit::new("4096");
+        s.mobile_password = TextEdit::new("");
+        assert!(s.connect_server_form());
+    });
+    assert_eq!(rt.state.server_entries.len(), 2);
+    assert_eq!(rt.state.active_server, 1);
+    rt.update(|s, _| assert!(s.switch_server(0)));
+    assert_eq!(rt.state.active_server, 0);
+
+    let res_tx = {
+        let saved = rt.state.server_entries[1]
+            .saved
+            .as_ref()
+            .expect("inactive server view is saved");
+        saved
+            .services
+            .as_ref()
+            .expect("inactive view keeps its channels")
+            .res_tx
+            .clone()
+    };
+    res_tx
+        .send(Res {
+            cmd: Cmd {
+                id: 0,
+                request: Request::Running,
+            },
+            result: Ok(Payload::Projects {
+                projects: vec![project("remote", "Remote")],
+                latest_finished: HashMap::new(),
+                session_meta: HashMap::new(),
+            }),
+        })
+        .expect("send background result");
+    rt.frame(0.0);
+    assert!(
+        rt.state.projects.is_empty(),
+        "active server view is untouched"
+    );
+    rt.update(|s, _| assert!(s.switch_server(1)));
+    assert_eq!(rt.state.projects.len(), 1);
+    assert_eq!(rt.state.projects[0].id, "remote");
+}
