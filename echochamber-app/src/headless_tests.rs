@@ -1308,7 +1308,7 @@ fn headless_composer_agent_model_and_thinking_pickers() {
 #[test]
 fn headless_composer_attachments_send_icon_and_sync_conveyor() {
     let _lock = lock();
-    let _config = TestConfig::new();
+    let config = TestConfig::new();
     let mut rt = runtime((1000.0, 1200.0));
     seed_conversation(&mut rt);
 
@@ -1462,15 +1462,17 @@ fn headless_composer_attachments_send_icon_and_sync_conveyor() {
     assert_eq!(prompt.files.len(), 1);
     assert_eq!(prompt.files[0].name.as_deref(), Some("only.txt"));
 
-    // Desktop path-backed files stay as server-readable file URLs.
-    match prepare_attachment(&FileHandle::from_path("/tmp/p1/foo.txt")).expect("path attachment") {
+    // Path-backed files are inlined so remote servers do not need the client's filesystem.
+    let path = config.root.join("foo.txt");
+    fs::write(&path, b"hello").expect("write attachment fixture");
+    match prepare_attachment(&FileHandle::from_path(&path)).expect("path attachment") {
         Payload::AttachmentReady {
             name,
             uri,
             is_image,
         } => {
             assert_eq!(name, "foo.txt");
-            assert_eq!(uri, "file:///tmp/p1/foo.txt");
+            assert_eq!(uri, "data:text/plain;base64,aGVsbG8=");
             assert!(!is_image);
         }
         _ => panic!("expected attachment payload"),
@@ -5008,7 +5010,7 @@ fn headless_messages_load_in_batches_and_reuse_cache() {
     assert_eq!(rt.state.messages[49].id, "m100");
     assert!(rt.state.pending.values().any(|request| matches!(
         request,
-        Request::OlderMessages { session, cursor } if session == "s1" && cursor == "batch-2"
+        Request::OlderMessages { session, cursor, .. } if session == "s1" && cursor == "batch-2"
     )));
 
     let older: Vec<SessionMessage> = (1..=50)
@@ -5020,6 +5022,24 @@ fn headless_messages_load_in_batches_and_reuse_cache() {
         Request::OlderMessages {
             session: "s1".to_owned(),
             cursor: "batch-2".to_owned(),
+            attempt: 0,
+        },
+        Err("transient transport error".to_owned()),
+    );
+    assert_eq!(rt.state.messages.len(), 50);
+    assert!(rt.state.error.is_none());
+    assert!(rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::OlderMessages { session, cursor, attempt: 1 }
+            if session == "s1" && cursor == "batch-2"
+    )));
+    rt.update(|s, _| s.pending.clear());
+    deliver(
+        &mut rt,
+        Request::OlderMessages {
+            session: "s1".to_owned(),
+            cursor: "batch-2".to_owned(),
+            attempt: 1,
         },
         Ok(Payload::Messages {
             session_id: "s1".to_owned(),
@@ -5032,7 +5052,7 @@ fn headless_messages_load_in_batches_and_reuse_cache() {
     assert_eq!(rt.state.messages[99].id, "m100");
     assert!(rt.state.pending.values().any(|request| matches!(
         request,
-        Request::OlderMessages { session, cursor } if session == "s1" && cursor == "batch-3"
+        Request::OlderMessages { session, cursor, .. } if session == "s1" && cursor == "batch-3"
     )));
 
     rt.update(|s, _| s.pending.clear());
@@ -5041,6 +5061,7 @@ fn headless_messages_load_in_batches_and_reuse_cache() {
         Request::OlderMessages {
             session: "s1".to_owned(),
             cursor: "batch-3".to_owned(),
+            attempt: 0,
         },
         Ok(Payload::Messages {
             session_id: "s1".to_owned(),
@@ -5063,6 +5084,7 @@ fn headless_messages_load_in_batches_and_reuse_cache() {
         Request::OlderMessages {
             session: "s1".to_owned(),
             cursor: "batch-2".to_owned(),
+            attempt: 0,
         },
         Ok(Payload::Messages {
             session_id: "s1".to_owned(),

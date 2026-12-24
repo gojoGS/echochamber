@@ -576,6 +576,7 @@ enum Request {
     OlderMessages {
         session: String,
         cursor: String,
+        attempt: u8,
     },
     Message {
         session: String,
@@ -4523,7 +4524,11 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
                 }
             })
             .map_err(|error| error.to_string()),
-        Request::OlderMessages { session, cursor } => client
+        Request::OlderMessages {
+            session,
+            cursor,
+            ..
+        } => client
             .get_messages_page(session, Some(cursor))
             .map(|page| {
                 let mut messages = page.data;
@@ -4852,14 +4857,6 @@ fn prepare_attachment(handle: &FileHandle) -> Result<Payload, String> {
         return Err(format!(
             "Could not attach {name}: file exceeds the 20 MB limit"
         ));
-    }
-    #[cfg(not(target_os = "android"))]
-    if let Some(path) = handle.path() {
-        return Ok(Payload::AttachmentReady {
-            name,
-            uri: file_url(&path.to_string_lossy()),
-            is_image,
-        });
     }
     let bytes = handle
         .read_bytes()
@@ -6240,7 +6237,7 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             }) => {
                 if s.open_session.as_deref() == Some(session_id.as_str()) {
                     let older = match &cmd.request {
-                        Request::OlderMessages { session, cursor } => Some((session, cursor)),
+                        Request::OlderMessages { session, cursor, .. } => Some((session, cursor)),
                         _ => None,
                     };
                     let accepted = match older {
@@ -6297,6 +6294,7 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                         s.request(Request::OlderMessages {
                             session: session_id,
                             cursor,
+                            attempt: 0,
                         });
                     }
                 }
@@ -6685,6 +6683,29 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                             options.failed = true;
                             changed = true;
                         }
+                    }
+                }
+                Request::OlderMessages {
+                    session,
+                    cursor,
+                    attempt,
+                } => {
+                    const MAX_MESSAGE_PAGE_RETRIES: u8 = 2;
+                    if s.open_session.as_deref() == Some(session.as_str())
+                        && s.messages_cursor.as_deref() == Some(cursor.as_str())
+                        && *attempt < MAX_MESSAGE_PAGE_RETRIES
+                    {
+                        s.enqueue(Request::OlderMessages {
+                            session: session.clone(),
+                            cursor: cursor.clone(),
+                            attempt: attempt + 1,
+                        });
+                    } else if s.open_session.as_deref() == Some(session.as_str())
+                        && s.messages_cursor.as_deref() == Some(cursor.as_str())
+                        && s.error.as_deref() != Some(error.as_str())
+                    {
+                        s.error = Some(error.clone());
+                        changed = true;
                     }
                 }
                 Request::ContextUsage(_)
