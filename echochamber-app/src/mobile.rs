@@ -7,8 +7,8 @@ use std::thread;
 use std::time::Duration;
 
 use rune::{
-    AppSpec, Cx, El, Key, KeyEvent, PopupMenuRequest, TextEdit, Transition, Tx, Waker, col, el,
-    icon, row, text, text_input,
+    AppSpec, Cx, Drag, El, Key, KeyEvent, Phase, PopupMenuRequest, SwipeEdge, TextEdit, Transition,
+    Tx, Waker, col, el, icon, row, text, text_input,
 };
 
 use crate::*;
@@ -528,6 +528,51 @@ fn mobile_connect_view(s: &State, l: Look, can_cancel: bool) -> El {
     root.child(buttons)
 }
 
+const MOBILE_SWIPE_THRESHOLD: f32 = 32.0;
+const MOBILE_EDGE_SWIPE_WIDTH: f32 = 24.0;
+
+fn mobile_swipe_opens_drawer(s: &mut State, d: &mut Drag, _tx: &mut Tx) {
+    if d.phase == Phase::Up
+        && !d.cancelled()
+        && d.dx >= MOBILE_SWIPE_THRESHOLD
+        && d.dx >= d.dy.abs()
+    {
+        s.mobile_drawer_open = true;
+    }
+}
+
+fn mobile_swipe_closes_drawer(s: &mut State, d: &mut Drag, _tx: &mut Tx) {
+    if d.phase == Phase::Up
+        && !d.cancelled()
+        && d.dx <= -MOBILE_SWIPE_THRESHOLD
+        && -d.dx >= d.dy.abs()
+    {
+        s.mobile_drawer_open = false;
+    }
+}
+
+fn mobile_swipe_gestures(base: El, drawer_open: bool, can_open: bool) -> El {
+    if drawer_open {
+        base.claims_drag_axis(true)
+            .on_drag(mobile_swipe_closes_drawer)
+            .on_edge_drag(
+                SwipeEdge::Right,
+                MOBILE_EDGE_SWIPE_WIDTH,
+                mobile_swipe_closes_drawer,
+            )
+    } else if can_open {
+        base.claims_drag_axis(true)
+            .on_drag(mobile_swipe_opens_drawer)
+            .on_edge_drag(
+                SwipeEdge::Left,
+                MOBILE_EDGE_SWIPE_WIDTH,
+                mobile_swipe_opens_drawer,
+            )
+    } else {
+        base
+    }
+}
+
 fn mobile_home(l: Look) -> El {
     let t = l.theme.t;
     col()
@@ -683,6 +728,12 @@ fn mobile_view(s: &State, cx: &mut Cx<State>) -> El {
         }
     }
 
+    let can_open_drawer = !s.mobile_settings_open
+        && !s.mobile_server_settings
+        && !s.show_settings
+        && !s.brainstorm.open
+        && !session_modal_open(s)
+        && !project_dialog_open(s);
     let base = col()
         .key("mobile-root")
         .transition(Transition::opacity())
@@ -695,6 +746,7 @@ fn mobile_view(s: &State, cx: &mut Cx<State>) -> El {
         .pb(bottom)
         .pl(left)
         .child(content);
+    let base = mobile_swipe_gestures(base, s.mobile_drawer_open, can_open_drawer);
     rune_kit::root(base, overlays)
 }
 
@@ -716,7 +768,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use rune::{Env, Runtime};
+    use rune::{Env, Runtime, TouchPhase};
 
     use super::*;
 
@@ -1145,6 +1197,65 @@ mod tests {
         rt.frame(0.0);
         assert!(!rt.state.brainstorm.open);
         assert_eq!(rt.state.open_session.as_deref(), Some("session-2"));
+        assert!(rt.find("conversation-header").is_some());
+    }
+
+    fn swipe(rt: &mut Runtime<State>, from: (f32, f32), to: (f32, f32)) {
+        rt.touch(1, TouchPhase::Started, from.0, from.1, 0.0);
+        for i in 1..=4 {
+            let k = i as f32 / 4.0;
+            rt.touch(
+                1,
+                TouchPhase::Moved,
+                from.0 + (to.0 - from.0) * k,
+                from.1 + (to.1 - from.1) * k,
+                i as f64 * 0.01,
+            );
+        }
+        rt.touch(1, TouchPhase::Ended, to.0, to.1, 0.05);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn mobile_edge_swipes_open_and_close_drawer() {
+        let _config = ConfigRoot::new();
+        let mut state = mobile_state(false);
+        state.open_session = Some("session-1".to_owned());
+        state.mobile_prev_open_session = Some("session-1".to_owned());
+        state.session = Some(test_session("session-1", "Mobile chat"));
+        let mut rt = mobile_runtime(state, (393.0, 852.0));
+
+        assert!(rt.find("sidebar").is_none());
+        swipe(&mut rt, (10.0, 400.0), (160.0, 400.0));
+        assert!(rt.state.mobile_drawer_open);
+        assert!(rt.find("sidebar").is_some());
+
+        swipe(&mut rt, (380.0, 400.0), (240.0, 400.0));
+        assert!(!rt.state.mobile_drawer_open);
+        assert!(rt.find("sidebar").is_none());
+        assert!(rt.find("conversation-header").is_some());
+    }
+
+    #[test]
+    fn mobile_conversation_and_composer_swipes_open_drawer() {
+        let _config = ConfigRoot::new();
+        let mut state = mobile_state(false);
+        state.open_session = Some("session-1".to_owned());
+        state.mobile_prev_open_session = Some("session-1".to_owned());
+        state.session = Some(test_session("session-1", "Mobile chat"));
+        let mut rt = mobile_runtime(state, (393.0, 852.0));
+
+        let (composer, _) = rt.presented("composer").expect("composer");
+        let y = composer[1] + composer[3] * 0.5;
+        swipe(&mut rt, (100.0, y), (260.0, y));
+        assert!(rt.state.mobile_drawer_open);
+        assert!(rt.find("sidebar").is_some());
+
+        // Swiping back inside the drawer closes it without using the edge.
+        let (sidebar, _) = rt.presented("sidebar").expect("sidebar");
+        let drawer_y = sidebar[1] + sidebar[3] * 0.5;
+        swipe(&mut rt, (300.0, drawer_y), (120.0, drawer_y));
+        assert!(!rt.state.mobile_drawer_open);
         assert!(rt.find("conversation-header").is_some());
     }
 

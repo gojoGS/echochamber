@@ -43,6 +43,72 @@ pub enum PairScanOutcome {
     Cancelled,
 }
 
+/// Sends a user-facing notification through the platform host (Android) or desktop notifier.
+pub type NotificationHandler = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+static NOTIFICATION_HANDLER: Mutex<Option<NotificationHandler>> = Mutex::new(None);
+
+/// Registers the platform notification sink. Desktop and Android install their own; headless
+/// tests can install a recorder.
+pub fn set_notification_handler(
+    handler: impl Fn(&str, &str) + Send + Sync + 'static,
+) {
+    if let Ok(mut slot) = NOTIFICATION_HANDLER.lock() {
+        *slot = Some(Arc::new(handler));
+    }
+}
+
+fn notify_user(title: &str, body: &str) {
+    let handler = NOTIFICATION_HANDLER
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(handler) = handler {
+        handler(title, body);
+    }
+}
+
+fn session_notification_label(s: &State, session_id: &str) -> String {
+    cached_session(s, session_id)
+        .and_then(|session| session.title)
+        .map(|title| title.trim().to_owned())
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| session_id.to_owned())
+}
+
+fn notification_error_text(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(text) => {
+            let text = text.trim();
+            (!text.is_empty()).then(|| text.to_owned())
+        }
+        Value::Object(map) => map
+            .get("message")
+            .or_else(|| map.get("error"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn start_desktop_notifications() {
+    set_notification_handler(|title, body| {
+        let title = title.to_owned();
+        let body = body.to_owned();
+        thread::spawn(move || {
+            let _ = std::process::Command::new("notify-send")
+                .arg("--app-name=EchoChamber")
+                .arg("--icon=echochamber")
+                .arg("--")
+                .arg(title)
+                .arg(body)
+                .status();
+        });
+    });
+}
+
 static FILE_OPEN_HANDLER: OnceLock<FileOpenHandler> = OnceLock::new();
 static PAIR_SCAN_HANDLER: OnceLock<PairScanHandler> = OnceLock::new();
 static PAIR_SCAN_OUTCOME: Mutex<Option<PairScanOutcome>> = Mutex::new(None);
@@ -156,6 +222,7 @@ const EVENT_TYPES: &[&str] = &[
     "session.revert.cleared",
     "session.revert.committed",
     "session.inbox.delivered",
+    "form.created",
 ];
 const DEFAULT_FONT_ID: &str = "__default__";
 const DEFAULT_THEME_ID: &str = "__builtin__";
@@ -5055,6 +5122,7 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                 "session.execution.failed" => SessionOutcome::Failed,
                 _ => SessionOutcome::Interrupted,
             };
+            let session_label = session_notification_label(s, &session_id);
             let mut changed = remove_running(s, &session_id);
             if patch_session(s, &session_id, |session| {
                 if session.outcome == Some(outcome) {
@@ -5065,11 +5133,48 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
             }) {
                 changed = true;
             }
+            match outcome {
+                SessionOutcome::Succeeded => {
+                    notify_user("Turn finished", &session_label);
+                }
+                SessionOutcome::Failed => {
+                    let mut body = session_label;
+                    if let Some(error) =
+                        notification_error_text(event.data.get("error"))
+                    {
+                        body = format!("{body}: {error}");
+                    }
+                    notify_user("Turn failed", &body);
+                }
+                SessionOutcome::Interrupted => {}
+            }
             if s.open_session.as_deref() == Some(session_id.as_str()) {
                 s.request(Request::Session(session_id.clone()));
                 s.request(Request::ContextUsage(session_id));
             }
             changed
+        }
+        "form.created" => {
+            let form = event.data.get("form").unwrap_or(&event.data);
+            let question = form
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .unwrap_or("Waiting for your answer");
+            let session_id = form
+                .get("sessionID")
+                .and_then(Value::as_str)
+                .or_else(|| event.data.get("sessionID").and_then(Value::as_str));
+            let body = match session_id {
+                Some(session_id) => format!(
+                    "{}: {question}",
+                    session_notification_label(s, session_id)
+                ),
+                None => question.to_owned(),
+            };
+            notify_user("Agent question", &body);
+            false
         }
         "session.message.content.updated" => {
             let Some(session_id) = event_session_id(event) else {
@@ -14938,6 +15043,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 /// Launches the desktop client using the local OpenCode server on `127.0.0.1:4096`.
 pub fn run_desktop() {
+    start_desktop_notifications();
     rune::set_app_icon(include_bytes!("../../icon.png").to_vec())
         .expect("embedded app icon must be a valid PNG");
     let password = std::env::var("OPENCODE_SERVER_PASSWORD")

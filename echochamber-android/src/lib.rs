@@ -8,6 +8,9 @@ pub fn start() {
     {
         echochamber_app::set_file_open_handler(android::open_file);
         echochamber_app::set_pair_scan_handler(android::scan_pair);
+        echochamber_app::set_notification_handler(|title, body| {
+            let _ = android::notify(title, body);
+        });
     }
     echochamber_app::run_mobile();
 }

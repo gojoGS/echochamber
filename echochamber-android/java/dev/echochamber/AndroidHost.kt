@@ -1,12 +1,17 @@
 package dev.echochamber
 
 import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Looper
 import android.webkit.MimeTypeMap
 import java.io.File
@@ -19,6 +24,9 @@ import java.io.File
  */
 object AndroidHost {
     private const val CAMERA_PERMISSION_REQUEST = 0xEC01
+    private const val NOTIFICATION_PERMISSION_REQUEST = 0xEC02
+    private const val NOTIFICATION_CHANNEL_ID = "echochamber-events"
+    private const val NOTIFICATION_ID_BASE = 0xEC00
 
     @Volatile
     private var appContext: Context? = null
@@ -28,6 +36,8 @@ object AndroidHost {
 
     private var scanner: PairScanner? = null
     private var cameraPermissionPending = false
+    private var notificationPermissionRequested = false
+    private var nextNotificationId = 0
 
     @JvmStatic
     fun install(context: Context) {
@@ -57,10 +67,27 @@ object AndroidHost {
     @JvmStatic
     fun onResume() {
         scanner?.onHostResume()
+        activity?.let { requestNotificationPermission(it) }
+    }
+
+    private fun requestNotificationPermission(current: Activity) {
+        if (Build.VERSION.SDK_INT < 33 || notificationPermissionRequested) return
+        if (current.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) return
+        notificationPermissionRequested = true
+        try {
+            current.requestPermissions(
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                NOTIFICATION_PERMISSION_REQUEST,
+            )
+        } catch (_: RuntimeException) {
+        }
     }
 
     @JvmStatic
     fun onRequestPermissionsResult(requestCode: Int, grantResults: IntArray): Boolean {
+        if (requestCode == NOTIFICATION_PERMISSION_REQUEST) return true
         if (requestCode != CAMERA_PERMISSION_REQUEST) return false
         val pending = cameraPermissionPending
         cameraPermissionPending = false
@@ -132,6 +159,54 @@ object AndroidHost {
             return error
         }
         return null
+    }
+
+    /** Posts a local notification; returns `null` on success or an error for Rust to log. */
+    @JvmStatic
+    fun notify(title: String, body: String): String? {
+        val context = appContext ?: return "Android host is not ready"
+        if (Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return "Notification permission is not granted"
+        }
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return "Notification service is unavailable"
+        val channel = NotificationChannel(
+            NOTIFICATION_CHANNEL_ID,
+            "EchoChamber",
+            NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+            description = "Turn status and agent questions"
+        }
+        manager.createNotificationChannel(channel)
+        val launch = Intent(context, EchoChamberActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        val pending = PendingIntent.getActivity(
+            context,
+            0,
+            launch,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = Notification.Builder(context, NOTIFICATION_CHANNEL_ID)
+            .setSmallIcon(context.applicationInfo.icon)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(Notification.BigTextStyle().bigText(body))
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .setCategory(Notification.CATEGORY_EVENT)
+            .build()
+        val id = NOTIFICATION_ID_BASE + nextNotificationId
+        nextNotificationId = (nextNotificationId + 1) and 0xFFFF
+        return try {
+            manager.notify(id, notification)
+            null
+        } catch (error: RuntimeException) {
+            error.message ?: "Could not post notification"
+        }
     }
 
     /** Decodes a pairing QR code from an NV21 frame's luma bytes in Rust. */

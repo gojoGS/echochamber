@@ -56,6 +56,76 @@ pub fn scan_pair() -> Result<(), String> {
         .unwrap_or_else(|| Err("Android JNI unavailable".to_owned()))
 }
 
+pub fn notify(title: &str, body: &str) -> Result<(), String> {
+    if title.contains('\0') || body.contains('\0') {
+        return Err("notification contains NUL".to_owned());
+    }
+    with_env(|env| unsafe { notify_jni(env, title, body) })
+        .unwrap_or_else(|| Err("Android JNI unavailable".to_owned()))
+}
+
+unsafe fn notify_jni(env: *mut JNIEnv, title: &str, body: &str) -> Result<(), String> {
+    unsafe {
+        let Some(find_class) = (**env).FindClass else {
+            return Err("Android JNI FindClass unavailable".to_owned());
+        };
+        let class = find_class(env, c"dev/echochamber/AndroidHost".as_ptr());
+        if class.is_null() || clear_exception(env) {
+            return Err("Android host class not found".to_owned());
+        }
+        let Some(get_static_method) = (**env).GetStaticMethodID else {
+            delete_local(env, class);
+            return Err("Android JNI GetStaticMethodID unavailable".to_owned());
+        };
+        let method = get_static_method(
+            env,
+            class,
+            c"notify".as_ptr(),
+            c"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;".as_ptr(),
+        );
+        if method.is_null() || clear_exception(env) {
+            delete_local(env, class);
+            return Err("Android host notify method not found".to_owned());
+        }
+        let Some(jtitle) = new_java_string(env, title) else {
+            delete_local(env, class);
+            return Err("Could not pass notification title to Android host".to_owned());
+        };
+        let Some(jbody) = new_java_string(env, body) else {
+            delete_local(env, jtitle);
+            delete_local(env, class);
+            return Err("Could not pass notification body to Android host".to_owned());
+        };
+        let Some(call) = (**env).CallStaticObjectMethodA else {
+            delete_local(env, jbody);
+            delete_local(env, jtitle);
+            delete_local(env, class);
+            return Err("Android JNI CallStaticObjectMethodA unavailable".to_owned());
+        };
+        let args = [jvalue { l: jtitle }, jvalue { l: jbody }];
+        let result = call(env, class, method, args.as_ptr());
+        let error = if clear_exception(env) {
+            Some("Android notification host threw an exception".to_owned())
+        } else if result.is_null() {
+            None
+        } else {
+            Some(
+                jstring_to_string(env, result)
+                    .filter(|message| !message.is_empty())
+                    .unwrap_or_else(|| "Android notification failed".to_owned()),
+            )
+        };
+        delete_local(env, result);
+        delete_local(env, jbody);
+        delete_local(env, jtitle);
+        delete_local(env, class);
+        match error {
+            Some(message) => Err(message),
+            None => Ok(()),
+        }
+    }
+}
+
 unsafe fn scan_pair_jni(env: *mut JNIEnv) -> Result<(), String> {
     unsafe {
         let Some(find_class) = (**env).FindClass else {

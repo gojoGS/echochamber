@@ -3623,6 +3623,78 @@ fn headless_events_update_sessions_running_transcript_and_delete() {
 }
 
 #[test]
+fn headless_notifications_fire_for_turn_outcomes_and_agent_questions() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let notifications = std::sync::Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let sink = std::sync::Arc::clone(&notifications);
+    set_notification_handler(move |title, body| {
+        sink.lock()
+            .expect("notification sink")
+            .push((title.to_owned(), body.to_owned()));
+    });
+    let mut rt = runtime((1000.0, 900.0));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Notification chat"));
+        s.messages.clear();
+        s.pending.clear();
+    });
+
+    deliver_event(
+        &mut rt,
+        server_event(
+            "evt-notify-1",
+            "session.execution.succeeded",
+            serde_json::json!({ "sessionID": "s1" }),
+        ),
+    );
+    deliver_event(
+        &mut rt,
+        server_event(
+            "evt-notify-2",
+            "session.execution.failed",
+            serde_json::json!({
+                "sessionID": "s1",
+                "error": { "type": "unknown", "message": "provider exploded" }
+            }),
+        ),
+    );
+    deliver_event(
+        &mut rt,
+        server_event(
+            "evt-notify-3",
+            "session.execution.interrupted",
+            serde_json::json!({ "sessionID": "s1", "reason": "user" }),
+        ),
+    );
+    deliver_event(
+        &mut rt,
+        server_event(
+            "evt-notify-4",
+            "form.created",
+            serde_json::json!({
+                "form": { "id": "form_1", "sessionID": "s1", "title": "Ship it?" }
+            }),
+        ),
+    );
+    assert_eq!(
+        *notifications.lock().expect("notification sink"),
+        vec![
+            ("Turn finished".to_owned(), "Notification chat".to_owned()),
+            (
+                "Turn failed".to_owned(),
+                "Notification chat: provider exploded".to_owned()
+            ),
+            (
+                "Agent question".to_owned(),
+                "Notification chat: Ship it?".to_owned()
+            ),
+        ]
+    );
+}
+
+#[test]
 fn headless_events_deduplicate_order_and_reconcile_on_connect() {
     let _lock = lock();
     let _config = TestConfig::new();
