@@ -4902,3 +4902,71 @@ fn headless_inactive_server_results_update_their_saved_view() {
     assert_eq!(rt.state.projects.len(), 1);
     assert_eq!(rt.state.projects[0].id, "remote");
 }
+
+#[test]
+fn headless_pair_selection_uses_theme_accent_highlight() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1000.0, 900.0));
+    let credentials = ServerCredentials::single("192.168.1.20", PORT, "secret-password")
+        .expect("credentials");
+    rt.update(|s, _| {
+        s.set_server_credentials(credentials.clone());
+        s.show_pair = true;
+    });
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let expected = selection_highlight(rt.state.look());
+    let (rect, _) = rt.presented("pair-password").expect("password rect");
+    let y = rect[1] + rect[3] * 0.5;
+    rt.pointer_move(rect[0] + 4.0, y);
+    rt.pointer_down(rect[0] + 4.0, y);
+    rt.pointer_move(rect[0] + rect[2] - 4.0, y);
+    rt.pointer_up(rect[0] + rect[2] - 4.0, y);
+    rt.frame(0.0);
+    assert!(rt.text_selection().is_some(), "selection active");
+    let frame = rt.frame_snapshot(0.0);
+    let selections: Vec<_> = frame
+        .snapshot
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            rune::PaintCommand::Fill {
+                role,
+                color,
+                key,
+                ..
+            } if *role == "selection" && key.as_deref() == Some("pair-password") => {
+                Some(*color)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!selections.is_empty(), "selection highlight must paint");
+    assert_eq!(selections[0], expected);
+
+    let mut worst = (String::new(), f32::MAX);
+    for builtin in builtin_themes() {
+        for dark in [true, false] {
+            let Ok(theme) = builtin_theme(&builtin.id, dark) else {
+                continue;
+            };
+            let look = Look {
+                theme,
+                styles: Styles::from_settings(&AppSettings::default()),
+            };
+            let highlight = selection_highlight(look);
+            let backdrop = look.theme.t.bg;
+            let delta = (highlight.r - backdrop.r).abs()
+                + (highlight.g - backdrop.g).abs()
+                + (highlight.b - backdrop.b).abs();
+            if delta < worst.1 {
+                worst = (format!("{} ({dark})", builtin.id), delta);
+            }
+        }
+    }
+    assert!(
+        worst.1 > 0.05,
+        "selection highlight must distinguish from bg: {worst:?}"
+    );
+}

@@ -1866,6 +1866,11 @@ fn apply_font_families(settings: &AppSettings, tx: &mut Tx) {
     tx.set_font_families(ui, mono);
 }
 
+/// Selection highlight for raw selectable text, matching Markdown's `Kit::selection()`.
+fn selection_highlight(l: Look) -> Color {
+    l.theme.accent.alpha(0.3)
+}
+
 struct Cmd {
     id: u64,
     request: Request,
@@ -8510,6 +8515,7 @@ fn highlighted_text(key: String, body: &str, mono: bool, l: Look, width: f32) ->
         .font(font)
         .color(l.theme.t.text)
         .selectable(true)
+        .selection_color(selection_highlight(l))
         .wrap_anywhere()
         .spans_shared(spans)
         .w_full()
@@ -8832,6 +8838,7 @@ fn highlighted_table(key: String, table: &str, l: Look) -> El {
         .font(l.styles.conversation_mono)
         .color(l.theme.t.text)
         .selectable(true)
+        .selection_color(selection_highlight(l))
         .nowrap()
         .spans_shared(spans);
     col()
@@ -15689,6 +15696,7 @@ fn pair_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
             .font(l.styles.ui_body)
             .color(t.text_secondary)
             .selectable(true)
+            .selection_color(selection_highlight(l))
             .wrap_anywhere()
             .w_full()
             .min_w(0.0),
@@ -15735,6 +15743,7 @@ fn pair_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
                             .font(l.styles.ui_label)
                             .color(t.text)
                             .selectable(true)
+                            .selection_color(selection_highlight(l))
                             .wrap_anywhere()
                             .w_full()
                             .min_w(0.0),
@@ -15749,6 +15758,7 @@ fn pair_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
                             .font(l.styles.ui_label)
                             .color(t.text_secondary)
                             .selectable(true)
+                            .selection_color(selection_highlight(l))
                             .wrap_anywhere()
                             .w_full()
                             .min_w(0.0),
@@ -15766,6 +15776,7 @@ fn pair_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
                     .font(l.styles.ui_label)
                     .color(t.text_secondary)
                     .selectable(true)
+                    .selection_color(selection_highlight(l))
                     .wrap_anywhere()
                     .w_full()
                     .min_w(0.0),
