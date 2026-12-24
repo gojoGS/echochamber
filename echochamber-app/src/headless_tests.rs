@@ -271,6 +271,7 @@ fn seed_conversation(rt: &mut Runtime<State>) {
         Ok(Payload::Messages {
             session_id: "s1".to_owned(),
             messages,
+            next_cursor: None,
         }),
     );
 }
@@ -2149,6 +2150,7 @@ fn headless_sidebar_bottom_settings_context_usage_and_media_grid() {
         Ok(Payload::Messages {
             session_id: "s1".to_owned(),
             messages: vec![user, assistant_message("a1", vec![tool])],
+            next_cursor: None,
         }),
     );
     assert_eq!(rt.state.read_images.len(), 2);
@@ -2227,6 +2229,7 @@ fn headless_image_overlay_keeps_full_image_layer_and_placeholder_while_pending()
         Ok(Payload::Messages {
             session_id: "s1".to_owned(),
             messages: vec![user],
+            next_cursor: None,
         }),
     );
     let key = "user:u1:file:0";
@@ -2724,6 +2727,7 @@ fn headless_undo_redo_banner_and_commit_on_prompt() {
         Ok(Payload::Messages {
             session_id: "s1".to_owned(),
             messages: full,
+            next_cursor: None,
         }),
     );
     assert_eq!(rt.state.messages.len(), 4);
@@ -4426,6 +4430,7 @@ fn headless_markdown_links_open_urls_and_fetch_server_files() {
         Ok(Payload::Messages {
             session_id: "s1".to_owned(),
             messages: vec![user_message("u1", body)],
+            next_cursor: None,
         }),
     );
     rt.update(|s, _| s.notice = None);
@@ -4576,6 +4581,7 @@ fn headless_markdown_images_render_inline_and_open_overlay() {
         Ok(Payload::Messages {
             session_id: "s1".to_owned(),
             messages,
+            next_cursor: None,
         }),
     );
     let data_key = markdown_image_key("/tmp/p1", &data_src);
@@ -4693,6 +4699,7 @@ fn headless_markdown_tables_scroll_horizontally_in_both_modes() {
             Ok(Payload::Messages {
                 session_id: "s1".to_owned(),
                 messages: vec![user_message("u1", table)],
+                next_cursor: None,
             }),
         );
         rt.update(|s, _| s.notice = None);
@@ -4969,4 +4976,148 @@ fn headless_pair_selection_uses_theme_accent_highlight() {
         worst.1 > 0.05,
         "selection highlight must distinguish from bg: {worst:?}"
     );
+}
+
+#[test]
+fn headless_messages_load_in_batches_and_reuse_cache() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1000.0, 800.0));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.messages.clear();
+        s.messages_cursor = None;
+        s.pending.clear();
+    });
+
+    let newest: Vec<SessionMessage> = (51..=100)
+        .map(|index| user_message(&format!("m{index}"), "newest"))
+        .collect();
+    rt.update(|s, _| s.pending.clear());
+    deliver(
+        &mut rt,
+        Request::Messages("s1".to_owned()),
+        Ok(Payload::Messages {
+            session_id: "s1".to_owned(),
+            messages: newest,
+            next_cursor: Some("batch-2".to_owned()),
+        }),
+    );
+    assert_eq!(rt.state.messages.len(), 50);
+    assert_eq!(rt.state.messages[0].id, "m51");
+    assert_eq!(rt.state.messages[49].id, "m100");
+    assert!(rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::OlderMessages { session, cursor } if session == "s1" && cursor == "batch-2"
+    )));
+
+    let older: Vec<SessionMessage> = (1..=50)
+        .map(|index| user_message(&format!("m{index}"), "older"))
+        .collect();
+    rt.update(|s, _| s.pending.clear());
+    deliver(
+        &mut rt,
+        Request::OlderMessages {
+            session: "s1".to_owned(),
+            cursor: "batch-2".to_owned(),
+        },
+        Ok(Payload::Messages {
+            session_id: "s1".to_owned(),
+            messages: older,
+            next_cursor: Some("batch-3".to_owned()),
+        }),
+    );
+    assert_eq!(rt.state.messages.len(), 100);
+    assert_eq!(rt.state.messages[0].id, "m1");
+    assert_eq!(rt.state.messages[99].id, "m100");
+    assert!(rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::OlderMessages { session, cursor } if session == "s1" && cursor == "batch-3"
+    )));
+
+    rt.update(|s, _| s.pending.clear());
+    deliver(
+        &mut rt,
+        Request::OlderMessages {
+            session: "s1".to_owned(),
+            cursor: "batch-3".to_owned(),
+        },
+        Ok(Payload::Messages {
+            session_id: "s1".to_owned(),
+            messages: vec![user_message("m0", "oldest")],
+            next_cursor: None,
+        }),
+    );
+    assert_eq!(rt.state.messages.len(), 101);
+    assert_eq!(rt.state.messages[0].id, "m0");
+    assert!(rt.state.messages_cursor.is_none());
+    assert!(!rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::OlderMessages { .. }
+    )));
+
+    // A stale continuation for an already-consumed cursor is ignored.
+    rt.update(|s, _| s.pending.clear());
+    deliver(
+        &mut rt,
+        Request::OlderMessages {
+            session: "s1".to_owned(),
+            cursor: "batch-2".to_owned(),
+        },
+        Ok(Payload::Messages {
+            session_id: "s1".to_owned(),
+            messages: vec![user_message("stale", "stale")],
+            next_cursor: None,
+        }),
+    );
+    assert_eq!(rt.state.messages.len(), 101);
+    assert_eq!(rt.state.messages[0].id, "m0");
+
+    // Reopening restores cached messages immediately and merges the refreshed newest page
+    // without reloading older batches.
+    rt.update(|s, _| open_session(s, "s2".to_owned()));
+    assert!(rt.state.messages.is_empty());
+    rt.update(|s, _| open_session(s, "s1".to_owned()));
+    assert_eq!(rt.state.messages.len(), 101);
+    assert_eq!(rt.state.messages[0].id, "m0");
+    assert!(rt.state.messages_cursor.is_none());
+    let mut refreshed: Vec<SessionMessage> = (53..=100)
+        .map(|index| user_message(&format!("m{index}"), "refreshed"))
+        .collect();
+    refreshed.push(user_message("m101", "brand new"));
+    rt.update(|s, _| s.pending.clear());
+    deliver(
+        &mut rt,
+        Request::Messages("s1".to_owned()),
+        Ok(Payload::Messages {
+            session_id: "s1".to_owned(),
+            messages: refreshed,
+            next_cursor: Some("server-next".to_owned()),
+        }),
+    );
+    assert_eq!(rt.state.messages.len(), 102);
+    assert_eq!(rt.state.messages[0].id, "m0");
+    assert_eq!(rt.state.messages[101].id, "m101");
+    assert!(rt.state.messages_cursor.is_none());
+    assert!(!rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::OlderMessages { .. }
+    )));
+
+    // A message event for an inactive cached session invalidates that cache.
+    rt.update(|s, _| open_session(s, "s2".to_owned()));
+    deliver_event(
+        &mut rt,
+        server_event(
+            "evt-cache",
+            "session.message.content.updated",
+            serde_json::json!({
+                "sessionID": "s1",
+                "messageID": "m101",
+                "content": [{ "type": "text", "text": "changed" }]
+            }),
+        ),
+    );
+    rt.update(|s, _| open_session(s, "s1".to_owned()));
+    assert!(rt.state.messages.is_empty());
 }

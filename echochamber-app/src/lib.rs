@@ -573,6 +573,10 @@ enum Request {
     Session(String),
     BrainstormSessions,
     Messages(String),
+    OlderMessages {
+        session: String,
+        cursor: String,
+    },
     Message {
         session: String,
         message: String,
@@ -1896,6 +1900,7 @@ enum Payload {
     Messages {
         session_id: String,
         messages: Vec<SessionMessage>,
+        next_cursor: Option<String>,
     },
     Message {
         session_id: String,
@@ -2074,6 +2079,12 @@ struct ReadImage {
     bytes: Arc<[u8]>,
 }
 
+#[derive(Clone)]
+struct CachedMessages {
+    messages: Vec<SessionMessage>,
+    cursor: Option<String>,
+}
+
 #[derive(Clone, Default)]
 struct MarkdownImageLookup {
     images: Rc<HashMap<String, Image>>,
@@ -2127,6 +2138,8 @@ struct SavedServerView {
     open_session: Option<String>,
     session: Option<Session>,
     messages: Vec<SessionMessage>,
+    messages_cursor: Option<String>,
+    message_cache: HashMap<String, CachedMessages>,
     context_usage: Option<SessionContextUsage>,
     read_images: HashMap<String, ReadImage>,
     markdown_image_keys: HashMap<String, String>,
@@ -2218,6 +2231,8 @@ impl SavedServerView {
             open_session: None,
             session: None,
             messages: Vec::new(),
+            messages_cursor: None,
+            message_cache: HashMap::new(),
             context_usage: None,
             read_images: HashMap::new(),
             markdown_image_keys: HashMap::new(),
@@ -2296,6 +2311,8 @@ struct State {
     open_session: Option<String>,
     session: Option<Session>,
     messages: Vec<SessionMessage>,
+    messages_cursor: Option<String>,
+    message_cache: HashMap<String, CachedMessages>,
     context_usage: Option<SessionContextUsage>,
     read_images: HashMap<String, ReadImage>,
     markdown_image_keys: HashMap<String, String>,
@@ -2439,6 +2456,8 @@ impl State {
             open_session: None,
             session: None,
             messages: Vec::new(),
+            messages_cursor: None,
+            message_cache: HashMap::new(),
             context_usage: None,
             read_images: HashMap::new(),
             markdown_image_keys: HashMap::new(),
@@ -2565,6 +2584,8 @@ impl State {
             open_session: self.open_session.take(),
             session: self.session.take(),
             messages: std::mem::take(&mut self.messages),
+            messages_cursor: self.messages_cursor.take(),
+            message_cache: std::mem::take(&mut self.message_cache),
             context_usage: self.context_usage.take(),
             read_images: std::mem::take(&mut self.read_images),
             markdown_image_keys: std::mem::take(&mut self.markdown_image_keys),
@@ -2643,6 +2664,8 @@ impl State {
             open_session,
             session,
             messages,
+            messages_cursor,
+            message_cache,
             context_usage,
             read_images,
             markdown_image_keys,
@@ -2717,6 +2740,8 @@ impl State {
         self.open_session = open_session;
         self.session = session;
         self.messages = messages;
+        self.messages_cursor = messages_cursor;
+        self.message_cache = message_cache;
         self.context_usage = context_usage;
         self.read_images = read_images;
         self.markdown_image_keys = markdown_image_keys;
@@ -4487,10 +4512,27 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
             .map(Payload::BrainstormSessions)
             .map_err(|error| error.to_string()),
         Request::Messages(session_id) => client
-            .get_messages(session_id)
-            .map(|messages| Payload::Messages {
-                session_id: session_id.clone(),
-                messages,
+            .get_messages_page(session_id, None)
+            .map(|page| {
+                let mut messages = page.data;
+                messages.reverse();
+                Payload::Messages {
+                    session_id: session_id.clone(),
+                    messages,
+                    next_cursor: page.cursor.next.filter(|cursor| !cursor.is_empty()),
+                }
+            })
+            .map_err(|error| error.to_string()),
+        Request::OlderMessages { session, cursor } => client
+            .get_messages_page(session, Some(cursor))
+            .map(|page| {
+                let mut messages = page.data;
+                messages.reverse();
+                Payload::Messages {
+                    session_id: session.clone(),
+                    messages,
+                    next_cursor: page.cursor.next.filter(|cursor| !cursor.is_empty()),
+                }
             })
             .map_err(|error| error.to_string()),
         Request::Message { session, message } => client
@@ -5209,10 +5251,12 @@ fn remove_running(s: &mut State, session_id: &str) -> bool {
 
 fn remove_session(s: &mut State, session_id: &str) -> bool {
     let mut changed = false;
+    s.message_cache.remove(session_id);
     if s.open_session.as_deref() == Some(session_id) {
         s.open_session = None;
         s.session = None;
         s.messages.clear();
+        s.messages_cursor = None;
         s.context_usage = None;
         s.read_images.clear();
         s.markdown_image_keys.clear();
@@ -5475,6 +5519,40 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
     }
     if !remember_event(s, event) || !accept_durable_event(s, event) {
         return false;
+    }
+    if let Some(session_id) = event_session_id(event)
+        && s.open_session.as_deref() != Some(session_id)
+        && matches!(
+            event.kind.as_str(),
+            "session.message.content.updated"
+                | "session.text.delta"
+                | "session.reasoning.delta"
+                | "session.text.ended"
+                | "session.reasoning.ended"
+                | "session.tool.called"
+                | "session.tool.success"
+                | "session.tool.failed"
+                | "session.step.ended"
+                | "session.step.failed"
+                | "session.synthetic"
+                | "session.skill.activated"
+                | "session.shell.started"
+                | "session.shell.ended"
+                | "session.compaction.started"
+                | "session.compaction.ended"
+                | "session.compaction.failed"
+                | "session.revert.staged"
+                | "session.revert.cleared"
+                | "session.revert.committed"
+                | "session.inbox.delivered"
+                | "session.deleted"
+                | "session.execution.started"
+                | "session.execution.succeeded"
+                | "session.execution.failed"
+                | "session.execution.interrupted"
+        )
+    {
+        s.message_cache.remove(session_id);
     }
     match event.kind.as_str() {
         "location.shutdown" => {
@@ -6158,14 +6236,69 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             Ok(Payload::Messages {
                 session_id,
                 messages,
+                next_cursor,
             }) => {
-                if s.open_session.as_deref() == Some(session_id.as_str()) && s.messages != messages
-                {
-                    s.messages = messages;
-                    s.sync_read_images();
-                    apply_revert_boundary(s);
-                    ensure_focused_target_valid(s);
-                    changed = true;
+                if s.open_session.as_deref() == Some(session_id.as_str()) {
+                    let older = match &cmd.request {
+                        Request::OlderMessages { session, cursor } => Some((session, cursor)),
+                        _ => None,
+                    };
+                    let accepted = match older {
+                        Some((session, cursor)) => {
+                            if session == &session_id
+                                && s.messages_cursor.as_deref() == Some(cursor.as_str())
+                            {
+                                let mut older_messages = messages;
+                                older_messages.retain(|message| {
+                                    !s.messages.iter().any(|existing| existing.id == message.id)
+                                });
+                                older_messages.append(&mut s.messages);
+                                s.messages = older_messages;
+                                s.messages_cursor = next_cursor.clone();
+                                s.sync_read_images();
+                                apply_revert_boundary(s);
+                                ensure_focused_target_valid(s);
+                                changed = true;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        None => {
+                            let anchor = messages.iter().find_map(|message| {
+                                s.messages
+                                    .iter()
+                                    .position(|existing| existing.id == message.id)
+                            });
+                            if let Some(index) = anchor {
+                                let mut combined = s.messages[..index].to_vec();
+                                combined.extend(messages);
+                                if s.messages != combined {
+                                    s.messages = combined;
+                                    s.sync_read_images();
+                                    apply_revert_boundary(s);
+                                    ensure_focused_target_valid(s);
+                                    changed = true;
+                                }
+                            } else {
+                                if s.messages != messages {
+                                    s.messages = messages;
+                                    s.sync_read_images();
+                                    apply_revert_boundary(s);
+                                    ensure_focused_target_valid(s);
+                                    changed = true;
+                                }
+                                s.messages_cursor = next_cursor;
+                            }
+                            true
+                        }
+                    };
+                    if accepted && let Some(cursor) = s.messages_cursor.clone() {
+                        s.request(Request::OlderMessages {
+                            session: session_id,
+                            cursor,
+                        });
+                    }
                 }
             }
             Ok(Payload::Message {
@@ -6789,6 +6922,17 @@ fn reload_themes(s: &mut State, tx: &mut Tx) {
 }
 
 fn open_session(s: &mut State, session_id: String) {
+    if let Some(previous) = s.open_session.take()
+        && !s.messages.is_empty()
+    {
+        s.message_cache.insert(
+            previous,
+            CachedMessages {
+                messages: std::mem::take(&mut s.messages),
+                cursor: s.messages_cursor.take(),
+            },
+        );
+    }
     s.mobile_drawer_open = false;
     s.show_settings = false;
     brainstorm::close_brainstorm(s);
@@ -6801,6 +6945,11 @@ fn open_session(s: &mut State, session_id: String) {
     s.open_session = Some(session_id.clone());
     s.session = None;
     s.messages.clear();
+    s.messages_cursor = None;
+    if let Some(cached) = s.message_cache.remove(&session_id) {
+        s.messages = cached.messages;
+        s.messages_cursor = cached.cursor;
+    }
     s.context_usage = None;
     s.read_images.clear();
     s.markdown_image_keys.clear();
@@ -6809,6 +6958,9 @@ fn open_session(s: &mut State, session_id: String) {
     s.media_grid_open = false;
     clear_inspect(s);
     s.focused_target = None;
+    if !s.messages.is_empty() {
+        s.sync_read_images();
+    }
     s.request(Request::Session(session_id.clone()));
     s.request(Request::Messages(session_id.clone()));
     s.request(Request::ContextUsage(session_id));

@@ -2,9 +2,12 @@ use opencode_sdk::{
     AgentInfo, CommandInfo, CreateSessionInput, CreateWorktreeInput, Error, FileSystemEntry,
     McpServer, MessageKind, MessageOrder, MessageQuery, ModelInfo, ModelRef, OpencodeClient,
     Project, ProviderInfo, ReferenceInfo, RevertInfo, Session, SessionCommandInput,
-    SessionContextUsage, SessionExport, SessionMessage, SessionPromptInput, SessionQuery,
-    SessionStats, SkillInfo, Worktree,
+    SessionContextUsage, SessionExport, SessionMessage, SessionMessagesPage, SessionPromptInput,
+    SessionQuery, SessionStats, SkillInfo, Worktree,
 };
+
+/// Messages requested per page when progressively loading a transcript.
+pub const MESSAGE_BATCH_SIZE: u32 = 50;
 
 #[derive(Clone)]
 pub struct EchochamberClient {
@@ -26,6 +29,27 @@ impl EchochamberClient {
 
     pub fn get_messages(&self, session_id: &str) -> Result<Vec<SessionMessage>, Error> {
         self.oc_client.session_messages(session_id)
+    }
+
+    /// Newest page first (`cursor == None`), then older pages using each page's `cursor.next`.
+    pub fn get_messages_page(
+        &self,
+        session_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<SessionMessagesPage, Error> {
+        let query = match cursor {
+            Some(cursor) => MessageQuery {
+                limit: Some(MESSAGE_BATCH_SIZE),
+                cursor: Some(cursor.to_owned()),
+                ..Default::default()
+            },
+            None => MessageQuery {
+                limit: Some(MESSAGE_BATCH_SIZE),
+                order: Some(MessageOrder::Desc),
+                ..Default::default()
+            },
+        };
+        self.oc_client.session_messages_page(session_id, &query)
     }
 
     pub fn get_message(
