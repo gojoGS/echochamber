@@ -23,6 +23,10 @@ use crate::types::{
     WorktreeErrorEncoded,
 };
 
+/// Cap on response bodies read into memory. Message pages can be tens of MB for sessions with
+/// large tool outputs, well above ureq's 10 MiB `read_to_string` convenience default.
+const MAX_RESPONSE_BODY_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Filters for `GET /api/session`.
 #[derive(Debug, Clone, Default)]
 pub struct SessionQuery {
@@ -178,6 +182,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -213,6 +219,8 @@ impl OpencodeClient {
         if status != 200 {
             let body = response
                 .body_mut()
+                .with_config()
+                .limit(MAX_RESPONSE_BODY_BYTES)
                 .read_to_string()
                 .map_err(Error::Transport)?;
             return match status {
@@ -248,6 +256,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -281,6 +291,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -328,6 +340,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -379,6 +393,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -434,6 +450,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -468,6 +486,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -508,6 +528,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -556,6 +578,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -707,6 +731,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -742,6 +768,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -770,6 +798,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         if status == success {
@@ -864,6 +894,8 @@ impl OpencodeClient {
         }
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -928,6 +960,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -972,6 +1006,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -1005,6 +1041,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -1043,6 +1081,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -1083,6 +1123,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -1132,6 +1174,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -1160,6 +1204,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -1190,6 +1236,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -1219,6 +1267,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -1252,6 +1302,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
@@ -1321,6 +1373,8 @@ impl OpencodeClient {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
             .read_to_string()
             .map_err(Error::Transport)?;
         match status {
