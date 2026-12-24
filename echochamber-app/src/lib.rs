@@ -15685,8 +15685,10 @@ fn pair_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
     });
     let mut panel = panel.child(header).child(
         text("Scan this code with EchoChamber on Android to fill in the server connection.")
+            .key("pair-instructions")
             .font(l.styles.ui_body)
             .color(t.text_secondary)
+            .selectable(true)
             .wrap_anywhere()
             .w_full()
             .min_w(0.0),
@@ -15729,8 +15731,10 @@ fn pair_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
                                     .collect::<Vec<_>>()
                                     .join("\n"),
                             )
+                            .key("pair-origins")
                             .font(l.styles.ui_label)
                             .color(t.text)
+                            .selectable(true)
                             .wrap_anywhere()
                             .w_full()
                             .min_w(0.0),
@@ -15741,8 +15745,10 @@ fn pair_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
                                 } else {
                                     format!("Password: {}", credentials.password)
                             })
+                            .key("pair-password")
                             .font(l.styles.ui_label)
                             .color(t.text_secondary)
+                            .selectable(true)
                             .wrap_anywhere()
                             .w_full()
                             .min_w(0.0),
@@ -15754,7 +15760,16 @@ fn pair_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
                 .pair_qr_error
                 .clone()
                 .unwrap_or_else(|| "Server credentials are unavailable.".to_owned());
-            panel = panel.child(note(&message, l).key("pair-error"));
+            panel = panel.child(
+                text(message)
+                    .key("pair-error")
+                    .font(l.styles.ui_label)
+                    .color(t.text_secondary)
+                    .selectable(true)
+                    .wrap_anywhere()
+                    .w_full()
+                    .min_w(0.0),
+            );
         }
     }
     let buttons = row().w_full().min_w(0.0).justify_end().child(dialog_button(
