@@ -2853,6 +2853,7 @@ fn headless_collapsed_project_underlines_unread_sessions() {
         "s1".to_owned(),
         SessionMeta {
             project_id: "p1".to_owned(),
+            title: Some("Unread chat".to_owned()),
             idle: Some(2.0),
             viewed: Some(1.0),
         },
@@ -2904,6 +2905,120 @@ fn headless_collapsed_project_underlines_unread_sessions() {
     assert!(
         underlined(&mut rt),
         "idle transition marks the collapsed project unread"
+    );
+}
+
+#[test]
+fn headless_catch_up_lists_unread_finished_sessions_between_running_and_projects() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((900.0, 1100.0));
+    let running = session("s-running", "Running chat");
+    rt.update(|s, _| {
+        s.projects.clear();
+        s.expanded_projects.clear();
+        s.session_meta.clear();
+        s.unread_projects.clear();
+        s.running = vec![running.clone()];
+        s.pending.clear();
+    });
+    let mut session_meta = HashMap::new();
+    for (id, title, idle, viewed) in [
+        ("s-new", "New result", Some(300.0), None),
+        ("s-old", "Older result", Some(200.0), Some(100.0)),
+        ("s-read", "Already read", Some(400.0), Some(400.0)),
+        ("s-running", "Running chat", Some(500.0), None),
+    ] {
+        session_meta.insert(
+            id.to_owned(),
+            SessionMeta {
+                project_id: "p1".to_owned(),
+                title: Some(title.to_owned()),
+                idle,
+                viewed,
+            },
+        );
+    }
+    deliver(
+        &mut rt,
+        Request::Projects,
+        Ok(Payload::Projects {
+            projects: vec![project("p1", "Alpha")],
+            latest_finished: HashMap::new(),
+            session_meta,
+        }),
+    );
+
+    let y = |rt: &Runtime<State>, key: &str| {
+        rt.find(key)
+            .unwrap_or_else(|| panic!("{key} visible"))
+            .1
+    };
+    assert!(rt.find("catch-up-heading").is_some());
+    assert!(rt.find("catch-up-session-s-new").is_some());
+    assert!(rt.find("catch-up-session-s-old").is_some());
+    assert!(rt.find("catch-up-session-s-read").is_none());
+    assert!(
+        rt.find("catch-up-session-s-running").is_none(),
+        "currently running sessions stay in Running"
+    );
+    assert!(y(&rt, "running-heading") < y(&rt, "catch-up-heading"));
+    assert!(y(&rt, "catch-up-heading") < y(&rt, "projects-heading"));
+    assert!(
+        y(&rt, "catch-up-session-s-new") < y(&rt, "catch-up-session-s-old"),
+        "newest finished session first"
+    );
+
+    // Viewing clears the catch-up row.
+    deliver_event(
+        &mut rt,
+        server_event(
+            "evt-catchup-viewed",
+            "session.viewed",
+            serde_json::json!({ "sessionID": "s-new", "idle": 300.0 }),
+        ),
+    );
+    assert!(rt.find("catch-up-session-s-new").is_none());
+    assert!(rt.find("catch-up-session-s-old").is_some());
+
+    // A finished idle transition adds another unread session.
+    let mut idle = server_event(
+        "evt-catchup-idle",
+        "session.idle",
+        serde_json::json!({ "sessionID": "s-fresh" }),
+    );
+    idle.created = Some(600.0);
+    rt.update(|s, _| {
+        s.session_meta.insert(
+            "s-fresh".to_owned(),
+            SessionMeta {
+                project_id: "p1".to_owned(),
+                title: Some("Fresh result".to_owned()),
+                idle: None,
+                viewed: None,
+            },
+        );
+    });
+    deliver_event(&mut rt, idle);
+    assert!(rt.find("catch-up-session-s-fresh").is_some());
+
+    // Clicking opens the session; its title also updates from rename events.
+    rt.click("catch-up-session-s-fresh");
+    assert_eq!(rt.state.open_session.as_deref(), Some("s-fresh"));
+    deliver_event(
+        &mut rt,
+        server_event(
+            "evt-catchup-renamed",
+            "session.renamed",
+            serde_json::json!({ "sessionID": "s-fresh", "title": "Renamed result" }),
+        ),
+    );
+    assert_eq!(
+        rt.state
+            .session_meta
+            .get("s-fresh")
+            .and_then(|meta| meta.title.as_deref()),
+        Some("Renamed result")
     );
 }
 
@@ -5443,5 +5558,96 @@ fn headless_project_directory_browser_creates_project() {
             .values()
             .any(|request| matches!(request, Request::Projects))
     );
+}
+
+#[test]
+fn headless_code_execution_extracts_and_highlights_code() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut tool = part(ContentKind::Tool, Some("tool output"));
+    tool.extra
+        .insert("name".to_owned(), Value::String("execute".to_owned()));
+    tool.extra.insert(
+        "state".to_owned(),
+        serde_json::json!({
+            "status": "completed",
+            "input": {
+                "language": "rust",
+                "code": "fn main() {\n    println!(\"hi\");\n}",
+                "timeout": 30
+            },
+            "content": [{"type": "text", "text": "hi\n"}],
+            "metadata": {"executor": "sandbox"}
+        }),
+    );
+
+    assert_eq!(tool_label(&tool), "execute · rust · fn main() {");
+    let body = tool_markdown(&tool);
+    assert!(
+        body.contains("**Code**\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```"),
+        "code property becomes a highlighted rust fence: {body}"
+    );
+    assert!(!body.contains("\"code\""), "raw code JSON is omitted: {body}");
+    assert!(body.contains("**Input**"), "extra input fields remain: {body}");
+    assert!(body.contains("\"timeout\": 30"), "extra args shown: {body}");
+    assert!(body.contains("**Output**"), "output is labelled: {body}");
+    assert!(body.contains("**Metadata**"), "metadata is preserved: {body}");
+    assert!(body.contains("sandbox"), "metadata value shown: {body}");
+
+    let mut python = part(ContentKind::Tool, Some("hello\n"));
+    python
+        .extra
+        .insert("name".to_owned(), Value::String("run_python".to_owned()));
+    python.extra.insert(
+        "state".to_owned(),
+        serde_json::json!({
+            "status": "completed",
+            "input": {"code": "print('hello')"}
+        }),
+    );
+    assert!(
+        tool_markdown(&python).contains("```python\nprint('hello')\n```"),
+        "language is inferred from the tool name"
+    );
+
+    let mut script = part(ContentKind::Tool, Some("hi\n"));
+    script
+        .extra
+        .insert("name".to_owned(), Value::String("code".to_owned()));
+    script.extra.insert(
+        "state".to_owned(),
+        serde_json::json!({
+            "status": "completed",
+            "input": {"code": "#!/usr/bin/env bash\necho hi"}
+        }),
+    );
+    assert!(
+        tool_markdown(&script).contains("```bash\n#!/usr/bin/env bash\necho hi\n```"),
+        "language falls back to the shebang"
+    );
+
+    let mut rt = runtime((900.0, 1400.0));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Code execution"));
+        s.messages = vec![assistant_message("a1", vec![tool.clone()])];
+        s.open_blocks.insert("a1:0".to_owned());
+        s.open_blocks.insert("a1:0/step-0".to_owned());
+        s.focused_target = None;
+        s.inspect_target = None;
+        s.pending.clear();
+    });
+    for _ in 0..3 {
+        rt.frame(0.0);
+    }
+    let rendered = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("md-a1:0/step-0"))
+        .and_then(|element| element.text)
+        .expect("expanded code execution body");
+    assert!(rendered.contains("fn main()"));
+    assert!(rendered.contains("println!"));
+    assert!(!rendered.contains("\"code\""));
 }
 

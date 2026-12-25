@@ -2108,6 +2108,7 @@ struct MarkdownImageLookup {
 #[derive(Clone, Debug, PartialEq)]
 struct SessionMeta {
     project_id: String,
+    title: Option<String>,
     idle: Option<f64>,
     viewed: Option<f64>,
 }
@@ -4532,6 +4533,7 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
                     session.id.clone(),
                     SessionMeta {
                         project_id,
+                        title: session.title.clone(),
                         idle: session.time.idle,
                         viewed: session.time.viewed,
                     },
@@ -5671,13 +5673,20 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
             let Some(title) = event.data.get("title").and_then(Value::as_str) else {
                 return false;
             };
-            patch_session(s, session_id, |session| {
+            let mut changed = patch_session(s, session_id, |session| {
                 if session.title.as_deref() == Some(title) {
                     return false;
                 }
                 session.title = Some(title.to_owned());
                 true
-            })
+            });
+            if let Some(meta) = s.session_meta.get_mut(session_id)
+                && meta.title.as_deref() != Some(title)
+            {
+                meta.title = Some(title.to_owned());
+                changed = true;
+            }
+            changed
         }
         "session.agent.selected" => {
             let Some(session_id) = event_session_id(event) else {
@@ -5769,6 +5778,7 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                     session_id.to_owned(),
                     SessionMeta {
                         project_id: session.project_id,
+                        title: session.title.clone(),
                         idle: session.time.idle,
                         viewed: session.time.viewed,
                     },
@@ -5947,6 +5957,7 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                     session_id.clone(),
                     SessionMeta {
                         project_id: session.project_id,
+                        title: session.title.clone(),
                         idle: session.time.idle,
                         viewed: session.time.viewed,
                     },
@@ -7774,6 +7785,60 @@ fn running_sessions(running: &[Session], collapsed: &HashSet<String>, l: Look) -
     root
 }
 
+fn catch_up_sessions(s: &State, l: Look) -> El {
+    let t = l.theme.t;
+    let mut root = col().key("catch-up-sessions");
+    root = root.child(heading("Catch up", l).key("catch-up-heading"));
+    let is_running = |id: &str| s.running.iter().any(|session| session.id == id);
+    let mut sessions: Vec<(&String, &SessionMeta)> = s
+        .session_meta
+        .iter()
+        .filter(|(id, meta)| meta.is_unread() && !is_running(id))
+        .collect();
+    sessions.sort_by(|a, b| {
+        b.1.idle
+            .unwrap_or(f64::NEG_INFINITY)
+            .total_cmp(&a.1.idle.unwrap_or(f64::NEG_INFINITY))
+            .then_with(|| a.0.cmp(b.0))
+    });
+    if sessions.is_empty() {
+        root = root.child(note("No unread sessions", l).key("catch-up-empty"));
+    }
+    for (id, meta) in sessions {
+        let label = meta
+            .title
+            .clone()
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| id.clone());
+        let open_id = id.clone();
+        let row_key = format!("catch-up-session-{id}");
+        root = root.child(
+            row()
+                .key(row_key.clone())
+                .min_h(32.0)
+                .px(10.0)
+                .gap(4.0)
+                .center_y()
+                .radius(6.0)
+                .child(fold_spacer())
+                .child(
+                    text(label.clone())
+                        .key(format!("{row_key}-label"))
+                        .font(l.styles.ui_body)
+                        .color(t.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .text_decoration(
+                            TextDecoration::underline(0..label.len()).color(l.theme.accent),
+                        ),
+                )
+                .on_press(move |s: &mut State| open_session(s, open_id.clone())),
+        );
+    }
+    root
+}
+
 fn session_is_unread(session: &Session) -> bool {
     session
         .time
@@ -7798,6 +7863,7 @@ fn rebuild_unread_projects(s: &mut State) -> bool {
 fn remember_session_meta(s: &mut State, session: &Session) -> bool {
     let meta = SessionMeta {
         project_id: session.project_id.clone(),
+        title: session.title.clone(),
         idle: session.time.idle,
         viewed: session.time.viewed,
     };
@@ -7832,6 +7898,7 @@ fn update_session_meta_viewed(s: &mut State, session_id: &str, idle: f64) -> boo
         session_id.to_owned(),
         SessionMeta {
             project_id: session.project_id,
+            title: session.title.clone(),
             idle: session.time.idle,
             viewed: Some(viewed),
         },
@@ -9613,6 +9680,237 @@ fn input_str<'a>(input: Option<&'a serde_json::Value>, key: &str) -> Option<&'a 
     input?.get(key)?.as_str()
 }
 
+fn tool_code(state: &serde_json::Value) -> Option<&str> {
+    tool_input(state)
+        .and_then(|input| input.get("code"))
+        .and_then(Value::as_str)
+        .filter(|code| !code.trim().is_empty())
+        .or_else(|| {
+            state
+                .get("code")
+                .and_then(Value::as_str)
+                .filter(|code| !code.trim().is_empty())
+        })
+}
+
+fn language_alias(token: &str) -> Option<&'static str> {
+    let lower = token.to_ascii_lowercase();
+    match lower.as_str() {
+        "python" | "python3" | "python2" | "py" => Some("python"),
+        "javascript" | "js" | "node" | "nodejs" => Some("javascript"),
+        "typescript" | "ts" | "mts" | "cts" => Some("typescript"),
+        "tsx" => Some("tsx"),
+        "jsx" => Some("jsx"),
+        "shell" | "sh" | "bash" | "zsh" | "shellscript" => Some("bash"),
+        "rust" | "rs" => Some("rust"),
+        "ruby" | "rb" => Some("ruby"),
+        "go" | "golang" => Some("go"),
+        "kotlin" | "kt" | "kts" => Some("kotlin"),
+        "java" => Some("java"),
+        "c" => Some("c"),
+        "c++" | "cpp" | "cc" | "cxx" => Some("cpp"),
+        "c#" | "csharp" | "cs" => Some("csharp"),
+        "swift" => Some("swift"),
+        "php" => Some("php"),
+        "lua" => Some("lua"),
+        "perl" | "pl" => Some("perl"),
+        "r" => Some("r"),
+        "scala" => Some("scala"),
+        "dart" => Some("dart"),
+        "elixir" | "ex" | "exs" => Some("elixir"),
+        "erlang" | "erl" => Some("erlang"),
+        "haskell" | "hs" => Some("haskell"),
+        "zig" => Some("zig"),
+        "solidity" | "sol" => Some("solidity"),
+        "proto" | "protobuf" => Some("proto"),
+        "powershell" | "pwsh" | "ps1" => Some("powershell"),
+        "sql" => Some("sql"),
+        "json" => Some("json"),
+        "yaml" | "yml" => Some("yaml"),
+        "toml" => Some("toml"),
+        "xml" => Some("xml"),
+        "html" | "htm" => Some("html"),
+        "css" => Some("css"),
+        "scss" => Some("scss"),
+        "sass" => Some("sass"),
+        "markdown" | "md" => Some("markdown"),
+        "dockerfile" | "docker" => Some("dockerfile"),
+        "diff" | "patch" => Some("diff"),
+        "plaintext" | "plain" | "text" | "txt" => Some("text"),
+        _ => None,
+    }
+}
+
+fn normalized_language(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('`').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for token in trimmed
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '#' | '-')))
+        .filter(|token| !token.is_empty())
+    {
+        if let Some(alias) = language_alias(token) {
+            return Some(alias.to_owned());
+        }
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn language_from_shebang(code: &str) -> Option<&'static str> {
+    let first = code.lines().next()?.trim();
+    let rest = first.strip_prefix("#!")?.to_ascii_lowercase();
+    for (needle, language) in [
+        ("python", "python"),
+        ("node", "javascript"),
+        ("deno", "typescript"),
+        ("bun", "typescript"),
+        ("bash", "bash"),
+        ("zsh", "bash"),
+        ("sh", "bash"),
+        ("ruby", "ruby"),
+        ("perl", "perl"),
+        ("php", "php"),
+        ("lua", "lua"),
+    ] {
+        if rest.contains(needle) {
+            return Some(language);
+        }
+    }
+    None
+}
+
+fn tool_code_language(
+    name: &str,
+    state: &serde_json::Value,
+    input: Option<&serde_json::Value>,
+    code: &str,
+) -> String {
+    for key in ["language", "lang", "languageId", "language_id", "runtime"] {
+        if let Some(raw) = input_str(input, key)
+            && let Some(language) = normalized_language(raw)
+        {
+            return language;
+        }
+    }
+    for key in ["language", "lang", "languageId", "language_id", "runtime"] {
+        if let Some(raw) = state.get(key).and_then(Value::as_str)
+            && let Some(language) = normalized_language(raw)
+        {
+            return language;
+        }
+    }
+    if let Some(metadata) = state.get("metadata") {
+        for key in ["language", "lang", "languageId", "language_id", "runtime"] {
+            if let Some(raw) = metadata.get(key).and_then(Value::as_str)
+                && let Some(language) = normalized_language(raw)
+            {
+                return language;
+            }
+        }
+    }
+    for key in ["path", "filePath", "file", "filename"] {
+        if let Some(path) = input_str(input, key)
+            && let Some(language) = lang_for_path(path)
+            && let Some(language) = normalized_language(language)
+        {
+            return language;
+        }
+    }
+    if let Some(language) = language_alias(name) {
+        return language.to_owned();
+    }
+    for token in name
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '#')))
+        .filter(|token| !token.is_empty())
+    {
+        if let Some(language) = language_alias(token) {
+            return language.to_owned();
+        }
+    }
+    if let Some(language) = language_from_shebang(code) {
+        return language.to_owned();
+    }
+    "text".to_owned()
+}
+
+fn push_tool_metadata(out: &mut String, metadata: Option<&serde_json::Value>) {
+    let Some(metadata) = metadata.and_then(|metadata| metadata.as_object()) else {
+        return;
+    };
+    let mut rest = serde_json::Map::new();
+    for (key, value) in metadata {
+        if matches!(
+            key.as_str(),
+            "status" | "exit" | "truncated" | "files" | "matches" | "shellID"
+        ) {
+            continue;
+        }
+        rest.insert(key.clone(), value.clone());
+    }
+    if !rest.is_empty() {
+        push_section(
+            out,
+            &format!(
+                "**Metadata**\n\n{}",
+                json_fence(&serde_json::Value::Object(rest))
+            ),
+        );
+    }
+}
+
+fn append_tool_error(state: &serde_json::Value, out: &mut String) {
+    if let Some(error) = state.get("error").and_then(|error| error.as_str())
+        && !error.is_empty()
+    {
+        push_section(out, &format!("**Error**\n\n{}", fence("text", error)));
+    }
+}
+
+fn code_tool_markdown(
+    state: &serde_json::Value,
+    name: &str,
+    code: &str,
+    out: &mut String,
+) {
+    let language = tool_code_language(name, state, tool_input(state), code);
+    push_section(out, &format!("**Code**\n\n{}", fence(&language, code)));
+    if let Some(input) = tool_input(state).and_then(|input| input.as_object()) {
+        let mut rest = serde_json::Map::new();
+        for (key, value) in input {
+            if matches!(
+                key.as_str(),
+                "code" | "language" | "lang" | "languageId" | "language_id" | "runtime"
+            ) {
+                continue;
+            }
+            rest.insert(key.clone(), value.clone());
+        }
+        if !rest.is_empty() {
+            push_section(
+                out,
+                &format!(
+                    "**Input**\n\n{}",
+                    json_fence(&serde_json::Value::Object(rest))
+                ),
+            );
+        }
+    }
+    let status = tool_status(state);
+    if status == "running" {
+        push_section(out, "_Running…_");
+    }
+    match tool_output(state) {
+        Some(output) => push_section(
+            out,
+            &format!("**Output**\n\n{}", fence("text", &output)),
+        ),
+        None if status == "completed" => push_section(out, "_No output._"),
+        None => {}
+    }
+    push_tool_metadata(out, state.get("metadata"));
+}
+
 fn push_section(out: &mut String, section: &str) {
     if section.is_empty() {
         return;
@@ -9636,6 +9934,12 @@ fn tool_markdown(part: &MessageContent) -> String {
     let input = tool_input(state);
     let meta = state.get("metadata");
     let mut out = String::new();
+
+    if let Some(code) = tool_code(state) {
+        code_tool_markdown(state, name, code, &mut out);
+        append_tool_error(state, &mut out);
+        return out;
+    }
 
     match name {
         "shell" | "bash" => {
@@ -9768,35 +10072,11 @@ fn tool_markdown(part: &MessageContent) -> String {
             if let Some(output) = tool_output(state) {
                 push_section(&mut out, &fence("text", &output));
             }
-            if let Some(metadata) = meta.and_then(|meta| meta.as_object()) {
-                let mut rest = serde_json::Map::new();
-                for (key, value) in metadata {
-                    if matches!(
-                        key.as_str(),
-                        "status" | "exit" | "truncated" | "files" | "matches" | "shellID"
-                    ) {
-                        continue;
-                    }
-                    rest.insert(key.clone(), value.clone());
-                }
-                if !rest.is_empty() {
-                    push_section(
-                        &mut out,
-                        &format!(
-                            "**Metadata**\n\n{}",
-                            json_fence(&serde_json::Value::Object(rest))
-                        ),
-                    );
-                }
-            }
+            push_tool_metadata(&mut out, meta);
         }
     }
 
-    if let Some(error) = state.get("error").and_then(|error| error.as_str())
-        && !error.is_empty()
-    {
-        push_section(&mut out, &format!("**Error**\n\n{}", fence("text", error)));
-    }
+    append_tool_error(state, &mut out);
     if out.is_empty() && !matches!(status, "" | "completed") {
         push_section(&mut out, &format!("_{status}_"));
     }
@@ -9812,7 +10092,24 @@ fn tool_label(part: &MessageContent) -> String {
         .get("name")
         .and_then(|name| name.as_str())
         .unwrap_or("tool");
-    let input = part.extra.get("state").and_then(tool_input);
+    let state = part.extra.get("state");
+    if let Some(state) = state
+        && let Some(code) = tool_code(state)
+    {
+        let language = tool_code_language(name, state, tool_input(state), code);
+        let first = code
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        let mut label = format!("{name} · {language}");
+        if !first.is_empty() {
+            label.push_str(" · ");
+            label.push_str(&truncate_chars(first, 64));
+        }
+        return label;
+    }
+    let input = state.and_then(tool_input);
     match name {
         "shell" | "bash" => {
             let command = input_str(input, "command")
@@ -16557,6 +16854,7 @@ fn sidebar_panel(s: &State, l: Look, width: f32, mobile: bool) -> El {
         &s.collapsed_session_children,
         l,
     ));
+    sidebar_scroll = sidebar_scroll.child(catch_up_sessions(s, l));
     sidebar_scroll = sidebar_scroll.child(projects_list(s, l));
     if !s.pending.is_empty() && s.running.is_empty() && s.projects.is_empty() {
         sidebar_scroll = sidebar_scroll.child(note("Loading…", l).key("sidebar-loading"));
