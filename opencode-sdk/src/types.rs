@@ -569,6 +569,26 @@ pub struct FileSystemEntry {
     pub kind: FileSystemKind,
 }
 
+/// `GET /api/fs/list`'s 200 body: the resolved location and its direct children.
+///
+/// Entry paths remain relative to `location.directory` even when `path` names an
+/// absolute directory elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSystemList {
+    #[serde(default)]
+    pub location: Option<SessionLocation>,
+    pub data: Vec<FileSystemEntry>,
+}
+
+/// 404 body of `/api/fs/list`: the requested location directory does not exist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocationNotFoundErrorEncoded {
+    /// Always `"LocationNotFoundError"`.
+    #[serde(rename = "_tag")]
+    pub tag: String,
+    pub message: String,
+}
+
 /// A structured prompt mention span (`Prompt.Mention`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptMention {

@@ -1,8 +1,8 @@
 //! Minimal OpenCode server client. Operations so far: `GET /api/info`, `GET /api/project`,
 //! `GET /api/worktree`, `GET /api/session` (including `/active`, `/{sessionID}`,
 //! `/{sessionID}/message` and context usage), `GET /api/command`, `/api/agent`, `/api/model`,
-//! `/api/provider`, `/api/skill`, `/api/reference` and `/api/fs/find`, plus `POST` for prompts,
-//! commands and session selection and `DELETE` for sessions and worktrees.
+//! `/api/provider`, `/api/skill`, `/api/reference`, `/api/fs/list` and `/api/fs/find`, plus
+//! `POST` for prompts, commands and session selection and `DELETE` for sessions and worktrees.
 
 mod client;
 mod error;
@@ -16,8 +16,9 @@ pub use client::{EventStream, MessageQuery, OpencodeClient, SessionQuery};
 pub use error::Error;
 pub use types::{
     AgentInfo, CommandInfo, ConflictErrorEncoded, ContentKind, CreateSessionInput, EventDurable,
-    CreateWorktreeInput, FileSystemEntry, FileSystemKind, InfoResponse, InvalidRequestErrorEncoded,
-    McpServer, McpStatus, MessageContent, MessageKind, MessageNotFoundErrorEncoded, MessageOrder,
+    CreateWorktreeInput, FileSystemEntry, FileSystemKind, FileSystemList, InfoResponse,
+    InvalidRequestErrorEncoded, LocationNotFoundErrorEncoded, McpServer, McpStatus, MessageContent,
+    MessageKind, MessageNotFoundErrorEncoded, MessageOrder,
     MessageTime, ModelInfo, ModelRef, ModelVariant, Project, ProjectCommands, ProjectIcon,
     ProjectNotFoundErrorEncoded, ProjectTime, PromptAgentAttachment, PromptFileAttachment,
     PromptMention, PromptSkillAttachment, ProviderInfo, ReferenceInfo, RevertInfo,

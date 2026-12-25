@@ -1,7 +1,7 @@
 use opencode_sdk::{
     AgentInfo, CommandInfo, CreateSessionInput, CreateWorktreeInput, Error, FileSystemEntry,
-    McpServer, MessageKind, MessageOrder, MessageQuery, ModelInfo, ModelRef, OpencodeClient,
-    Project, ProviderInfo, ReferenceInfo, RevertInfo, Session, SessionCommandInput,
+    FileSystemList, McpServer, MessageKind, MessageOrder, MessageQuery, ModelInfo, ModelRef,
+    OpencodeClient, Project, ProviderInfo, ReferenceInfo, RevertInfo, Session, SessionCommandInput,
     SessionContextUsage, SessionExport, SessionMessage, SessionMessagesPage, SessionPromptInput,
     SessionQuery, SessionStats, SkillInfo, Worktree,
 };
@@ -227,6 +227,13 @@ impl EchochamberClient {
 
     pub fn list_references(&self, directory: Option<&str>) -> Result<Vec<ReferenceInfo>, Error> {
         self.oc_client.reference_list(directory)
+    }
+
+    /// Server-side directory listing for browsing project locations. Entries are relative to
+    /// the returned resolved location; an empty `directory` lists the server's default location.
+    pub fn list_directory(&self, directory: &str) -> Result<FileSystemList, Error> {
+        let location = (!directory.is_empty()).then_some(directory);
+        self.oc_client.fs_list(location, None)
     }
 
     /// Server-side ranked workspace file search for composer `@` mentions.

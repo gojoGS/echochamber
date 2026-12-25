@@ -5158,3 +5158,290 @@ fn headless_messages_load_in_batches_and_reuse_cache() {
     rt.update(|s, _| open_session(s, "s1".to_owned()));
     assert!(rt.state.messages.is_empty());
 }
+
+#[test]
+fn headless_local_desktop_project_add_uses_native_folder_picker() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1100.0, 900.0));
+    rt.update(|s, _| {
+        s.server_entries[0].profile = ServerProfile::new(
+            "local",
+            "Local",
+            [ServerOrigin::new(HOST, PORT).expect("local origin")],
+            "headless-test-password",
+        )
+        .expect("local profile");
+        s.pending.clear();
+    });
+
+    rt.click("project-add");
+    assert!(!rt.state.project_create_open);
+    assert!(rt.find("project-create-overlay").is_none());
+    assert!(rt.file_dialog().is_some());
+    assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Folder);
+
+    rt.resolve_file_dialog(Some(PathBuf::from("/tmp/local-project")))
+        .expect("resolve local folder picker");
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::CreateProject { directory } if directory == "/tmp/local-project"
+    )));
+}
+
+#[test]
+fn directory_path_helpers_cover_posix_and_windows_roots() {
+    assert_eq!(parent_directory("/tmp/p1/alpha"), Some("/tmp/p1".to_owned()));
+    assert_eq!(parent_directory("/tmp"), Some("/".to_owned()));
+    assert_eq!(parent_directory("/"), None);
+    assert_eq!(parent_directory(""), None);
+    assert_eq!(
+        parent_directory("C:\\Users\\me"),
+        Some("C:\\Users".to_owned())
+    );
+    assert_eq!(
+        parent_directory("C:\\Users"),
+        Some("C:\\".to_owned())
+    );
+    assert_eq!(parent_directory("C:\\"), None);
+    assert_eq!(join_directory_child("/tmp/p1", "alpha/"), "/tmp/p1/alpha");
+    assert_eq!(join_directory_child("/", "tmp/"), "/tmp");
+    assert_eq!(
+        join_directory_child("C:\\Users", "me\\"),
+        "C:\\Users\\me"
+    );
+    assert_eq!(directory_name("/tmp/p1/alpha/"), "alpha");
+    assert_eq!(directory_name("/"), "/");
+}
+
+#[test]
+fn headless_project_directory_browser_creates_project() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1100.0, 900.0));
+    deliver(
+        &mut rt,
+        Request::Projects,
+        Ok(Payload::Projects {
+            projects: vec![project("p1", "Alpha")],
+            latest_finished: HashMap::new(),
+            session_meta: HashMap::new(),
+        }),
+    );
+    rt.update(|s, _| s.pending.clear());
+
+    rt.click("project-add");
+    assert!(rt.state.project_create_open);
+    assert!(rt.find("project-create-overlay").is_some());
+    assert!(rt.find("project-create-path").is_some());
+    assert_eq!(rt.state.project_create_path.text, "/tmp/p1");
+    assert!(rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::ListDirectory { path } if path == "/tmp/p1"
+    )));
+
+    // Only directories are listed, sorted by name; the returned location wins.
+    rt.update(|s, _| s.pending.clear());
+    deliver(
+        &mut rt,
+        Request::ListDirectory {
+            path: "/tmp/p1".to_owned(),
+        },
+        Ok(Payload::DirectoryListed {
+            path: "/tmp/p1".to_owned(),
+            directory: "/tmp/p1".to_owned(),
+            entries: vec![
+                FileSystemEntry {
+                    path: "beta/".to_owned(),
+                    kind: FileSystemKind::Directory,
+                },
+                FileSystemEntry {
+                    path: "readme.md".to_owned(),
+                    kind: FileSystemKind::File,
+                },
+                FileSystemEntry {
+                    path: "alpha/".to_owned(),
+                    kind: FileSystemKind::Directory,
+                },
+            ],
+        }),
+    );
+    assert_eq!(
+        rt.state
+            .project_create_entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha/", "beta/"]
+    );
+    assert!(rt.find("project-create-dir-0").is_some());
+    assert!(rt.find("project-create-dir-1").is_some());
+
+    // Opening a subdirectory requests its listing; stale results are ignored.
+    rt.update(|s, _| s.pending.clear());
+    rt.click("project-create-dir-0");
+    assert_eq!(rt.state.project_create_path.text, "/tmp/p1/alpha");
+    assert!(rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::ListDirectory { path } if path == "/tmp/p1/alpha"
+    )));
+    rt.update(|s, _| s.pending.clear());
+    deliver(
+        &mut rt,
+        Request::ListDirectory {
+            path: "/tmp/p1".to_owned(),
+        },
+        Ok(Payload::DirectoryListed {
+            path: "/tmp/p1".to_owned(),
+            directory: "/tmp/p1".to_owned(),
+            entries: vec![FileSystemEntry {
+                path: "stale/".to_owned(),
+                kind: FileSystemKind::Directory,
+            }],
+        }),
+    );
+    assert_eq!(rt.state.project_create_entries.len(), 2);
+    deliver(
+        &mut rt,
+        Request::ListDirectory {
+            path: "/tmp/p1/alpha".to_owned(),
+        },
+        Ok(Payload::DirectoryListed {
+            path: "/tmp/p1/alpha".to_owned(),
+            directory: "/tmp/p1/alpha".to_owned(),
+            entries: vec![FileSystemEntry {
+                path: "nested/".to_owned(),
+                kind: FileSystemKind::Directory,
+            }],
+        }),
+    );
+    assert_eq!(rt.state.project_create_browse_path, "/tmp/p1/alpha");
+    assert_eq!(
+        rt.state
+            .project_create_entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        ["nested/"]
+    );
+
+    // Typed paths can be navigated directly; failures restore the last valid path.
+    rt.update(|s, _| {
+        s.project_create_path = TextEdit::new("/srv/missing".to_owned());
+    });
+    rt.click("project-create-go");
+    assert!(rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::ListDirectory { path } if path == "/srv/missing"
+    )));
+    rt.update(|s, _| s.pending.clear());
+    deliver(
+        &mut rt,
+        Request::ListDirectory {
+            path: "/srv/missing".to_owned(),
+        },
+        Err("location not found: /srv/missing".to_owned()),
+    );
+    assert_eq!(rt.state.project_create_path.text, "/tmp/p1/alpha");
+    assert!(rt.find("project-create-error").is_some());
+    assert!(rt.state.project_create_error.is_some());
+
+    // Up walks to the parent and selecting a directory confirms project creation.
+    rt.click("project-create-up");
+    assert!(rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::ListDirectory { path } if path == "/tmp/p1"
+    )));
+    rt.update(|s, _| s.pending.clear());
+    deliver(
+        &mut rt,
+        Request::ListDirectory {
+            path: "/tmp/p1".to_owned(),
+        },
+        Ok(Payload::DirectoryListed {
+            path: "/tmp/p1".to_owned(),
+            directory: "/tmp/p1".to_owned(),
+            entries: vec![
+                FileSystemEntry {
+                    path: "alpha/".to_owned(),
+                    kind: FileSystemKind::Directory,
+                },
+                FileSystemEntry {
+                    path: "beta/".to_owned(),
+                    kind: FileSystemKind::Directory,
+                },
+            ],
+        }),
+    );
+    rt.click("project-create-dir-1");
+    rt.update(|s, _| s.pending.clear());
+    deliver(
+        &mut rt,
+        Request::ListDirectory {
+            path: "/tmp/p1/beta".to_owned(),
+        },
+        Ok(Payload::DirectoryListed {
+            path: "/tmp/p1/beta".to_owned(),
+            directory: "/tmp/p1/beta".to_owned(),
+            entries: Vec::new(),
+        }),
+    );
+    assert!(rt.find("project-create-empty").is_some());
+    rt.click("project-create-confirm");
+    assert!(rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::CreateProject { directory } if directory == "/tmp/p1/beta"
+    )));
+
+    // Creation failure stays in the dialog and shows the server error.
+    rt.update(|s, _| s.pending.clear());
+    deliver(
+        &mut rt,
+        Request::CreateProject {
+            directory: "/tmp/p1/beta".to_owned(),
+        },
+        Err("invalid request: directory is not accessible".to_owned()),
+    );
+    assert!(rt.state.project_create_open);
+    assert_eq!(
+        rt.state.project_create_error.as_deref(),
+        Some("invalid request: directory is not accessible")
+    );
+    assert!(
+        rt.state
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("Project creation failed"))
+    );
+
+    // Success closes the dialog, opens the blank session, and refreshes projects.
+    rt.click("project-create-confirm");
+    let mut created = session("s-new", "");
+    created.project_id = "p2".to_owned();
+    created.location.directory = "/tmp/p1/beta".to_owned();
+    deliver(
+        &mut rt,
+        Request::CreateProject {
+            directory: "/tmp/p1/beta".to_owned(),
+        },
+        Ok(Payload::ProjectCreated(Box::new(created))),
+    );
+    assert!(!rt.state.project_create_open);
+    assert!(rt.find("project-create-overlay").is_none());
+    assert_eq!(rt.state.open_session.as_deref(), Some("s-new"));
+    assert!(
+        rt.state
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("Project ready"))
+    );
+    assert!(
+        rt.state
+            .pending
+            .values()
+            .any(|request| matches!(request, Request::Projects))
+    );
+}
+

@@ -863,6 +863,9 @@ fn mobile_view(s: &State, cx: &mut Cx<State>) -> El {
         if let Some(overlay) = session_dialog_overlay(s, l, width, height) {
             overlays.push(overlay);
         }
+        if let Some(overlay) = project_create_overlay(s, l, width, height) {
+            overlays.push(overlay);
+        }
         if let Some(overlay) = worktree_dialog_overlay(s, l, width, height) {
             overlays.push(overlay);
         }
@@ -1485,6 +1488,24 @@ mod tests {
         assert!(rt.state.worktree_create_open);
         assert!(rt.find("worktree-create-overlay").is_some());
         assert!(rt.find("worktree-create-name").is_some());
+    }
+
+    #[test]
+    fn mobile_project_add_opens_directory_browser_and_closes_drawer() {
+        let _config = ConfigRoot::new();
+        let mut state = mobile_state(false);
+        state.mobile_drawer_open = true;
+        state.projects = vec![test_project("p1", "Alpha")];
+        let mut rt = mobile_runtime(state, (393.0, 852.0));
+
+        assert!(rt.find("sidebar").is_some());
+        rt.click("project-add");
+        rt.frame(0.0);
+        assert!(!rt.state.mobile_drawer_open);
+        assert!(rt.state.project_create_open);
+        assert!(rt.find("project-create-overlay").is_some());
+        assert!(rt.find("project-create-path").is_some());
+        assert!(rt.find("project-create-confirm").is_some());
     }
 
     #[test]

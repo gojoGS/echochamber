@@ -3,8 +3,9 @@
 use std::fmt;
 
 use crate::types::{
-    InvalidRequestErrorEncoded, MessageNotFoundErrorEncoded, ProjectNotFoundErrorEncoded,
-    SessionNotFoundErrorEncoded, UnauthorizedErrorEncoded, WorktreeErrorEncoded,
+    InvalidRequestErrorEncoded, LocationNotFoundErrorEncoded, MessageNotFoundErrorEncoded,
+    ProjectNotFoundErrorEncoded, SessionNotFoundErrorEncoded, UnauthorizedErrorEncoded,
+    WorktreeErrorEncoded,
 };
 
 #[derive(Debug)]
@@ -27,6 +28,8 @@ pub enum Error {
     Conflict(String),
     /// 404 on a worktree operation: no project with that ID.
     ProjectNotFound(ProjectNotFoundErrorEncoded),
+    /// 404 on a filesystem operation: no directory at that location.
+    LocationNotFound(LocationNotFoundErrorEncoded),
     /// 400 on a worktree operation: the worktree could not be created or removed.
     Worktree(WorktreeErrorEncoded),
     /// A status this crate doesn't model (e.g. 500).
@@ -45,6 +48,7 @@ impl fmt::Display for Error {
             Self::SessionBusy(message) => write!(f, "session busy: {message}"),
             Self::Conflict(message) => write!(f, "conflict: {message}"),
             Self::ProjectNotFound(e) => write!(f, "project not found: {}", e.message),
+            Self::LocationNotFound(e) => write!(f, "location not found: {}", e.message),
             Self::Worktree(e) => write!(f, "worktree error: {}", e.data.message),
             Self::UnexpectedStatus { status, body } => {
                 write!(f, "unexpected status {status}: {body}")
@@ -65,6 +69,7 @@ impl std::error::Error for Error {
             | Self::SessionBusy(_)
             | Self::Conflict(_)
             | Self::ProjectNotFound(_)
+            | Self::LocationNotFound(_)
             | Self::Worktree(_)
             | Self::UnexpectedStatus { .. } => None,
         }

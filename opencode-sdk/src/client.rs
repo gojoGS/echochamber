@@ -1,7 +1,7 @@
 //! One connection pool per server. Operations so far: `GET /api/info`, `GET /api/project`,
 //! `GET /api/worktree`, `GET /api/session` (including `/active`, `/{sessionID}` and context
 //! usage), composer catalogs (`/api/command`, `/api/agent`, `/api/model`, `/api/provider`,
-//! `/api/skill`, `/api/reference`, `/api/fs/find`, `/api/fs/read`), plus `POST` and `DELETE` for
+//! `/api/skill`, `/api/reference`, `/api/fs/list`, `/api/fs/find`, `/api/fs/read`), plus `POST` and `DELETE` for
 //! sessions, prompts, commands, session selection and worktrees.
 
 use std::collections::HashMap;
@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::Error;
 use crate::types::{
     AgentInfo, CommandInfo, ConflictErrorEncoded, CreateSessionInput, CreateWorktreeInput,
-    FileSystemEntry, FileSystemKind, InfoResponse, InvalidRequestErrorEncoded, McpServer,
-    MessageKind, MessageNotFoundErrorEncoded, MessageOrder, ModelInfo, ModelRef, Project,
+    FileSystemEntry, FileSystemKind, FileSystemList, InfoResponse, InvalidRequestErrorEncoded,
+    LocationNotFoundErrorEncoded, McpServer, MessageKind, MessageNotFoundErrorEncoded,
+    MessageOrder, ModelInfo, ModelRef, Project,
     ProjectNotFoundErrorEncoded, ProviderInfo, ReferenceInfo, RevertInfo, Session, SessionActive,
     SessionBusyErrorEncoded, SessionCommandInput, SessionContextUsage, SessionExport,
     SessionMessage, SessionMessagesPage, SessionNotFoundErrorEncoded, SessionPromptInput,
@@ -880,6 +881,48 @@ impl OpencodeClient {
             401 => Err(Error::UnauthorizedError(
                 serde_json::from_str(&body).map_err(Error::Decode)?,
             )),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `GET /api/fs/list`: direct children of `path` (absolute or relative to `location`).
+    /// Entry paths stay relative to the resolved location directory. 400 is
+    /// [`Error::InvalidRequestError`], 401 is [`Error::UnauthorizedError`], and 404 is
+    /// [`Error::LocationNotFound`].
+    pub fn fs_list(
+        &self,
+        directory: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<FileSystemList, Error> {
+        let mut params = location_params(directory);
+        if let Some(path) = path {
+            params.push(("path", path.to_owned()));
+        }
+        let mut request = self.agent.get(format!("{}/api/fs/list", self.base));
+        for (key, value) in params {
+            request = request.query(key, value);
+        }
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.call().map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            200 => serde_json::from_str::<FileSystemList>(&body).map_err(Error::Decode),
+            400 => Err(decode_invalid_request(&body)),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            404 => match serde_json::from_str::<LocationNotFoundErrorEncoded>(&body) {
+                Ok(error) if error.tag == "LocationNotFoundError" => {
+                    Err(Error::LocationNotFound(error))
+                }
+                _ => Err(Error::UnexpectedStatus { status, body }),
+            },
             status => Err(Error::UnexpectedStatus { status, body }),
         }
     }

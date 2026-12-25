@@ -617,6 +617,12 @@ enum Request {
     CreateSession {
         directory: Option<String>,
     },
+    CreateProject {
+        directory: String,
+    },
+    ListDirectory {
+        path: String,
+    },
     CreateWorktree {
         project_id: String,
         name: String,
@@ -1945,6 +1951,12 @@ enum Payload {
         model: ModelRef,
     },
     SessionCreated(Box<Session>),
+    ProjectCreated(Box<Session>),
+    DirectoryListed {
+        path: String,
+        directory: String,
+        entries: Vec<FileSystemEntry>,
+    },
     WorktreeCreated {
         project_id: String,
         worktree: Worktree,
@@ -2180,6 +2192,12 @@ struct SavedServerView {
     mcp_servers: Option<Vec<McpServer>>,
     mcps_error: Option<String>,
     mcps_loading: bool,
+    project_create_open: bool,
+    project_create_path: TextEdit,
+    project_create_browse_path: String,
+    project_create_entries: Vec<FileSystemEntry>,
+    project_create_loading_path: Option<String>,
+    project_create_error: Option<String>,
     worktree_create_open: bool,
     worktree_create_project: Option<String>,
     worktree_create_name: TextEdit,
@@ -2273,6 +2291,12 @@ impl SavedServerView {
             mcp_servers: None,
             mcps_error: None,
             mcps_loading: false,
+            project_create_open: false,
+            project_create_path: TextEdit::default(),
+            project_create_browse_path: String::new(),
+            project_create_entries: Vec::new(),
+            project_create_loading_path: None,
+            project_create_error: None,
             worktree_create_open: false,
             worktree_create_project: None,
             worktree_create_name: TextEdit::default(),
@@ -2363,6 +2387,12 @@ struct State {
     mcp_servers: Option<Vec<McpServer>>,
     mcps_error: Option<String>,
     mcps_loading: bool,
+    project_create_open: bool,
+    project_create_path: TextEdit,
+    project_create_browse_path: String,
+    project_create_entries: Vec<FileSystemEntry>,
+    project_create_loading_path: Option<String>,
+    project_create_error: Option<String>,
     worktree_create_open: bool,
     worktree_create_project: Option<String>,
     worktree_create_name: TextEdit,
@@ -2509,6 +2539,12 @@ impl State {
             mcp_servers: None,
             mcps_error: None,
             mcps_loading: false,
+            project_create_open: false,
+            project_create_path: TextEdit::default(),
+            project_create_browse_path: String::new(),
+            project_create_entries: Vec::new(),
+            project_create_loading_path: None,
+            project_create_error: None,
             worktree_create_open: false,
             worktree_create_project: None,
             worktree_create_name: TextEdit::default(),
@@ -2628,6 +2664,12 @@ impl State {
             mcp_servers: self.mcp_servers.take(),
             mcps_error: self.mcps_error.take(),
             mcps_loading: std::mem::take(&mut self.mcps_loading),
+            project_create_open: std::mem::take(&mut self.project_create_open),
+            project_create_path: std::mem::take(&mut self.project_create_path),
+            project_create_browse_path: std::mem::take(&mut self.project_create_browse_path),
+            project_create_entries: std::mem::take(&mut self.project_create_entries),
+            project_create_loading_path: self.project_create_loading_path.take(),
+            project_create_error: self.project_create_error.take(),
             worktree_create_open: std::mem::take(&mut self.worktree_create_open),
             worktree_create_project: self.worktree_create_project.take(),
             worktree_create_name: std::mem::take(&mut self.worktree_create_name),
@@ -2708,6 +2750,12 @@ impl State {
             mcp_servers,
             mcps_error,
             mcps_loading,
+            project_create_open,
+            project_create_path,
+            project_create_browse_path,
+            project_create_entries,
+            project_create_loading_path,
+            project_create_error,
             worktree_create_open,
             worktree_create_project,
             worktree_create_name,
@@ -2784,6 +2832,12 @@ impl State {
         self.mcp_servers = mcp_servers;
         self.mcps_error = mcps_error;
         self.mcps_loading = mcps_loading;
+        self.project_create_open = project_create_open;
+        self.project_create_path = project_create_path;
+        self.project_create_browse_path = project_create_browse_path;
+        self.project_create_entries = project_create_entries;
+        self.project_create_loading_path = project_create_loading_path;
+        self.project_create_error = project_create_error;
         self.worktree_create_open = worktree_create_open;
         self.worktree_create_project = worktree_create_project;
         self.worktree_create_name = worktree_create_name;
@@ -4648,6 +4702,24 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
             .create_session(directory.as_deref())
             .map(|session| Payload::SessionCreated(Box::new(session)))
             .map_err(|error| error.to_string()),
+        Request::CreateProject { directory } => client
+            .create_session(Some(directory))
+            .map(|session| Payload::ProjectCreated(Box::new(session)))
+            .map_err(|error| error.to_string()),
+        Request::ListDirectory { path } => {
+            let listing = client
+                .list_directory(path)
+                .map_err(|error| error.to_string())?;
+            let directory = listing
+                .location
+                .map(|location| location.directory)
+                .unwrap_or_else(|| path.clone());
+            Ok(Payload::DirectoryListed {
+                path: path.clone(),
+                directory,
+                entries: listing.data,
+            })
+        }
         Request::CreateWorktree { project_id, name } => {
             let worktree = client
                 .create_worktree(&CreateWorktreeInput {
@@ -6480,6 +6552,43 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 refresh_after_session_change(s);
                 changed = true;
             }
+            Ok(Payload::ProjectCreated(session)) => {
+                let session = *session;
+                let session_id = session.id.clone();
+                let directory = session.location.directory.clone();
+                let name = directory_name(&directory);
+                remember_session_meta(s, &session);
+                open_session(s, session_id);
+                s.notice = Some(format!("Project ready · new session opened in {name}"));
+                refresh_after_session_change(s);
+                changed = true;
+            }
+            Ok(Payload::DirectoryListed {
+                path,
+                directory,
+                entries,
+            }) => {
+                if s.project_create_open
+                    && s.project_create_loading_path.as_deref() == Some(path.as_str())
+                {
+                    let mut entries: Vec<FileSystemEntry> = entries
+                        .into_iter()
+                        .filter(|entry| entry.kind == FileSystemKind::Directory)
+                        .collect();
+                    entries.sort_by(|a, b| {
+                        directory_name(&a.path)
+                            .to_lowercase()
+                            .cmp(&directory_name(&b.path).to_lowercase())
+                            .then_with(|| a.path.cmp(&b.path))
+                    });
+                    s.project_create_loading_path = None;
+                    s.project_create_browse_path = directory.clone();
+                    s.project_create_path = TextEdit::new(directory);
+                    s.project_create_entries = entries;
+                    s.project_create_error = None;
+                    changed = true;
+                }
+            }
             Ok(Payload::WorktreeCreated {
                 project_id,
                 worktree,
@@ -6762,6 +6871,28 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                     s.notice = Some(error.clone());
                     changed = true;
                 }
+                Request::ListDirectory { path } => {
+                    if s.project_create_open
+                        && s.project_create_loading_path.as_deref() == Some(path.as_str())
+                    {
+                        s.project_create_loading_path = None;
+                        s.project_create_path =
+                            TextEdit::new(s.project_create_browse_path.clone());
+                        if s.project_create_error.as_deref() != Some(error.as_str()) {
+                            s.project_create_error = Some(error.clone());
+                        }
+                        changed = true;
+                    }
+                }
+                Request::CreateProject { .. } => {
+                    if s.project_create_open
+                        && s.project_create_error.as_deref() != Some(error.as_str())
+                    {
+                        s.project_create_error = Some(error.clone());
+                    }
+                    s.notice = Some(format!("Project creation failed: {error}"));
+                    changed = true;
+                }
                 Request::CreateWorktree { .. } => {
                     s.worktree_create_error = Some(error.clone());
                     s.notice = Some(format!("Worktree creation failed: {error}"));
@@ -7030,6 +7161,7 @@ fn close_session_dialogs(s: &mut State) {
     s.show_stats = false;
     s.show_mcps = false;
     s.show_pair = false;
+    close_project_create_dialog(s);
     s.worktree_create_open = false;
     s.worktree_create_error = None;
     s.worktree_remove_open = false;
@@ -7058,7 +7190,7 @@ fn session_modal_open(s: &State) -> bool {
 }
 
 fn project_dialog_open(s: &State) -> bool {
-    s.worktree_create_open || s.worktree_remove_open
+    s.project_create_open || s.worktree_create_open || s.worktree_remove_open
 }
 
 fn current_session_directory(s: &State) -> Option<String> {
@@ -7945,6 +8077,208 @@ fn generate_worktree_name() -> String {
     format!("{adjective}-{noun}")
 }
 
+fn clean_directory_path(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut path = raw.to_owned();
+    while path.len() > 1 && path.ends_with(['/', '\\']) {
+        let rest = &path[..path.len() - 1];
+        if rest == "/" || rest == "\\" || is_directory_root(rest) {
+            break;
+        }
+        path.pop();
+    }
+    path
+}
+
+fn is_directory_root(path: &str) -> bool {
+    if path == "/" || path == "\\" {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || (bytes.len() == 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\'))
+}
+
+fn is_absolute_directory_path(path: &str) -> bool {
+    if path.starts_with('/') || path.starts_with('\\') {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn parent_directory(path: &str) -> Option<String> {
+    let path = clean_directory_path(path);
+    if path.is_empty() || is_directory_root(&path) {
+        return None;
+    }
+    let sep_ix = path.rfind(['/', '\\'])?;
+    let prefix = &path[..sep_ix];
+    if prefix.is_empty() {
+        return Some(path[..=sep_ix].to_owned());
+    }
+    if is_directory_root(prefix) && !prefix.ends_with(['/', '\\']) {
+        return Some(format!("{prefix}{}", &path[sep_ix..=sep_ix]));
+    }
+    Some(prefix.to_owned())
+}
+
+fn join_directory_child(base: &str, child: &str) -> String {
+    let child = child.trim();
+    let child = child.strip_prefix("./").unwrap_or(child);
+    if is_absolute_directory_path(child) {
+        return clean_directory_path(child);
+    }
+    let child = clean_directory_path(child);
+    if child.is_empty() {
+        return clean_directory_path(base);
+    }
+    let base = clean_directory_path(base);
+    if base.is_empty() {
+        return child;
+    }
+    let sep = if base.contains('\\') && !base.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    if base.ends_with('/') || base.ends_with('\\') {
+        format!("{base}{child}")
+    } else {
+        format!("{base}{sep}{child}")
+    }
+}
+
+fn directory_name(path: &str) -> String {
+    let cleaned = clean_directory_path(path);
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    if is_directory_root(&cleaned) {
+        return cleaned;
+    }
+    cleaned
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .next_back()
+        .unwrap_or(cleaned.as_str())
+        .to_owned()
+}
+
+fn close_project_create_dialog(s: &mut State) {
+    s.project_create_open = false;
+    s.project_create_path = TextEdit::default();
+    s.project_create_browse_path.clear();
+    s.project_create_entries.clear();
+    s.project_create_loading_path = None;
+    s.project_create_error = None;
+}
+
+fn start_browse_project_directory(s: &mut State, path: String) {
+    let path = path.trim().to_owned();
+    s.project_create_error = None;
+    s.project_create_loading_path = Some(path.clone());
+    s.project_create_path = TextEdit::new(path.clone());
+    s.request(Request::ListDirectory { path });
+}
+
+fn browse_project_path_input(s: &mut State) {
+    let path = s.project_create_path.text.clone();
+    start_browse_project_directory(s, path);
+}
+
+fn open_project_create_dialog_in_app(s: &mut State, tx: &mut Tx) {
+    close_session_dialogs(s);
+    s.mobile_drawer_open = false;
+    s.project_create_open = true;
+    s.project_create_path = TextEdit::default();
+    s.project_create_browse_path = String::new();
+    s.project_create_entries.clear();
+    s.project_create_loading_path = None;
+    s.project_create_error = None;
+    let start = current_session_directory(s)
+        .or_else(|| ordered_projects(s).first().map(|project| project.canonical.clone()))
+        .unwrap_or_default();
+    s.project_create_browse_path = start.clone();
+    start_browse_project_directory(s, start);
+    tx.focus_when_shown("project-create-path", false);
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn active_server_shares_local_filesystem(s: &State) -> bool {
+    // `new_desktop_state` pins the local OpenCode service to profile id "local"; other profiles
+    // are remote servers (including another loopback port, SSH tunnel, or WSL).
+    s.active_profile().id == "local"
+}
+
+fn open_project_create_dialog(s: &mut State, tx: &mut Tx) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if active_server_shares_local_filesystem(s) {
+        let directory = current_session_directory(s)
+            .or_else(|| ordered_projects(s).first().map(|project| project.canonical.clone()))
+            .map(PathBuf::from)
+            .filter(|path| path.is_dir());
+        let options = FileDialogOptions {
+            title: "New project".to_owned(),
+            directory,
+            confirm_label: Some("Select folder".to_owned()),
+            ..Default::default()
+        };
+        tx.open_folder(options, |s: &mut State, result, tx| match result {
+            Ok(Some(path)) => {
+                let directory = clean_directory_path(&path.to_string_lossy());
+                create_project_in_directory(s, directory);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                open_project_create_dialog_in_app(s, tx);
+                s.notice = Some(format!(
+                    "Could not open the system folder picker ({error}); browsing the server instead."
+                ));
+            }
+        });
+        return;
+    }
+    open_project_create_dialog_in_app(s, tx);
+}
+
+fn create_project_in_directory(s: &mut State, directory: String) {
+    if s
+        .pending
+        .values()
+        .any(|request| matches!(request, Request::CreateProject { .. }))
+    {
+        return;
+    }
+    if directory.is_empty() {
+        s.project_create_error = Some("Choose or enter a directory first".to_owned());
+        return;
+    }
+    s.project_create_error = None;
+    s.notice = Some("Creating project…".to_owned());
+    s.enqueue(Request::CreateProject { directory });
+}
+
+fn confirm_create_project(s: &mut State, _tx: &mut Tx) {
+    let directory = clean_directory_path(&s.project_create_path.text);
+    let directory = if directory.is_empty() {
+        clean_directory_path(&s.project_create_browse_path)
+    } else {
+        directory
+    };
+    if directory.is_empty() {
+        s.project_create_error = Some("Choose or enter a directory first".to_owned());
+        return;
+    }
+    create_project_in_directory(s, directory);
+}
+
 fn open_worktree_create_dialog(s: &mut State, project_id: String, tx: &mut Tx) {
     close_session_dialogs(s);
     s.mobile_drawer_open = false;
@@ -8190,7 +8524,31 @@ fn project_session_row(
 fn projects_list(s: &State, l: Look) -> El {
     let t = l.theme.t;
     let mut root = col().key("projects-list");
-    root = root.child(heading("Projects", l).key("projects-heading"));
+    root = root.child(
+        row()
+            .key("projects-header")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .center_y()
+            .child(heading("Projects", l).key("projects-heading"))
+            .child(el().grow(1.0))
+            .child(
+                el().key("project-add")
+                    .role("button")
+                    .label("New project from directory")
+                    .size(24.0, 24.0)
+                    .center()
+                    .radius(5.0)
+                    .hover(t.hover)
+                    .press(t.press)
+                    .focusable(true)
+                    .child(icon(&ICON_PLUS, 13.0).color(t.text_secondary))
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        open_project_create_dialog(s, tx);
+                    }),
+            ),
+    );
     if s.projects.is_empty() {
         root = root.child(note("No projects", l).key("projects-empty"));
     }
@@ -14913,6 +15271,185 @@ fn mcps_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
     Some(root)
 }
 
+fn project_create_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
+    if !s.project_create_open {
+        return None;
+    }
+    let t = l.theme.t;
+    let mut root = modal_root("project-create-overlay", "New project", l, ww, wh);
+    let panel = modal_panel(
+        "project-create-dialog",
+        l,
+        ww,
+        wh,
+        (ww - 120.0).max(320.0).min(560.0),
+        460.0,
+    );
+    let header = modal_header(
+        "project-create",
+        "New project",
+        l,
+        "project-create-close",
+        |s| close_project_create_dialog(s),
+    );
+    let path_input = text_input(&s.project_create_path, l.styles.ui_body)
+        .key("project-create-path")
+        .label("Directory path")
+        .placeholder("Server directory path", t.text_secondary)
+        .color(t.text)
+        .single_line()
+        .grow(1.0)
+        .min_w(0.0)
+        .h(34.0)
+        .padding(8.0)
+        .radius(6.0)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .on_edit(|s: &mut State| &mut s.project_create_path)
+        .on_submit(|s: &mut State, _tx: &mut Tx| browse_project_path_input(s));
+    let nav = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(path_input)
+        .child(dialog_button(
+            "project-create-up",
+            "Up",
+            false,
+            l,
+            |s, _tx| {
+                if let Some(parent) = parent_directory(&s.project_create_browse_path) {
+                    start_browse_project_directory(s, parent);
+                }
+            },
+        ))
+        .child(dialog_button(
+            "project-create-go",
+            "Go",
+            false,
+            l,
+            |s, _tx| browse_project_path_input(s),
+        ));
+    let mut list = col()
+        .key("project-create-list")
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0);
+    if s.project_create_loading_path.is_some() {
+        list = list.child(note("Loading…", l).key("project-create-loading"));
+    }
+    if s.project_create_entries.is_empty()
+        && s.project_create_loading_path.is_none()
+        && s.project_create_error.is_none()
+    {
+        list = list.child(note("No subdirectories", l).key("project-create-empty"));
+    }
+    for (index, entry) in s.project_create_entries.iter().enumerate() {
+        let name = directory_name(&entry.path);
+        let label = if name.is_empty() {
+            entry.path.clone()
+        } else {
+            name
+        };
+        let child_path = join_directory_child(&s.project_create_browse_path, &entry.path);
+        list = list.child(
+            row()
+                .key(format!("project-create-dir-{index}"))
+                .role("button")
+                .label(format!("Open {label}"))
+                .w_full()
+                .min_w(0.0)
+                .min_h(34.0)
+                .px(8.0)
+                .py(5.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .hover(t.hover)
+                .press(t.press)
+                .focusable(true)
+                .preserve_focus_on_press(true)
+                .child(icon(&ICON_FOLDER, 14.0).color(t.text_secondary))
+                .child(
+                    text(label)
+                        .font(l.styles.ui_body)
+                        .color(t.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .truncate(),
+                )
+                .child(icon(&ICON_CHEVRON_RIGHT, 12.0).color(t.text_secondary))
+                .on_press(move |s: &mut State, _tx: &mut Tx| {
+                    start_browse_project_directory(s, child_path.clone());
+                }),
+        );
+    }
+    let mut content = col()
+        .key("project-create-content")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .shrink()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(
+            text("Browse directories on the server and select where to create the project. A new session opens in the selected directory.")
+                .font(l.styles.ui_label)
+                .color(t.text_secondary)
+                .wrap_anywhere()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(nav);
+    if let Some(error) = &s.project_create_error {
+        content = content.child(
+            text(error.clone())
+                .key("project-create-error")
+                .font(l.styles.ui_label)
+                .color(error_color(l.theme.dark))
+                .wrap_anywhere()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+    content = content.child(
+        col()
+            .key("project-create-dir-scroll")
+            .w_full()
+            .min_w(0.0)
+            .shrink()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(list),
+    );
+    let buttons = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(el().grow(1.0))
+        .child(dialog_button(
+            "project-create-cancel",
+            "Cancel",
+            false,
+            l,
+            |s, _tx| close_project_create_dialog(s),
+        ))
+        .child(dialog_button(
+            "project-create-confirm",
+            "Create project",
+            true,
+            l,
+            confirm_create_project,
+        ));
+    let panel = panel.child(header).child(content).child(buttons);
+    root = root.child(panel);
+    Some(root)
+}
+
 fn worktree_create_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
     if !s.worktree_create_open {
         return None;
@@ -16270,6 +16807,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         overlays.push(overlay);
     }
     if let Some(overlay) = pair_overlay(s, l, window_width, window_height) {
+        overlays.push(overlay);
+    }
+    if let Some(overlay) = project_create_overlay(s, l, window_width, window_height) {
         overlays.push(overlay);
     }
     if let Some(overlay) = worktree_dialog_overlay(s, l, window_width, window_height) {
