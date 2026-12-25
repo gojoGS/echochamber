@@ -151,6 +151,7 @@ fn setup_mobile(s: &mut State, waker: Waker) {
     s.runtime_waker = Some(waker.clone());
     set_pair_scan_waker(waker.clone());
     set_mobile_resolve_waker(waker.clone());
+    share::set_share_waker(waker.clone());
     if !s.mobile_settings_open && !s.mobile_started {
         setup(s, waker);
         s.mobile_started = true;
@@ -678,8 +679,51 @@ fn mobile_swipe_gestures(base: El, drawer_open: bool, can_open: bool) -> El {
     }
 }
 
-fn mobile_home(l: Look) -> El {
+fn mobile_home(s: &State, l: Look) -> El {
     let t = l.theme.t;
+    let body = if s.share.has_content() {
+        col()
+            .key("mobile-share-draft")
+            .w_full()
+            .min_w(0.0)
+            .gap(10.0)
+            .center()
+            .child(
+                text("Shared content is ready")
+                    .font(l.styles.ui_body)
+                    .color(t.text),
+            )
+            .child(
+                text("Choose a project or session to send it in.")
+                    .font(l.styles.ui_label)
+                    .color(t.text_secondary),
+            )
+            .child(
+                el().key("mobile-share-target")
+                    .role("button")
+                    .label("Choose target")
+                    .min_h(42.0)
+                    .px(18.0)
+                    .center()
+                    .radius(8.0)
+                    .fill(l.theme.accent)
+                    .hover(t.hover)
+                    .press(t.press)
+                    .focusable(true)
+                    .child(
+                        text("Choose target")
+                            .font(l.styles.ui_label)
+                            .color(t.bg),
+                    )
+                    .on_press(|s: &mut State, _tx: &mut Tx| share::open_share_target(s)),
+            )
+    } else {
+        col().center().child(
+            text("Choose a session from the sidebar")
+                .font(l.styles.ui_body)
+                .color(t.text_secondary),
+        )
+    };
     col()
         .key("mobile-home")
         .w_full()
@@ -718,11 +762,7 @@ fn mobile_home(l: Look) -> El {
                 .min_h(0.0)
                 .center()
                 .padding(24.0)
-                .child(
-                    text("Choose a session from the sidebar")
-                        .font(l.styles.ui_body)
-                        .color(t.text_secondary),
-                ),
+                .child(body),
         )
 }
 
@@ -764,7 +804,7 @@ fn mobile_view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         match &s.open_session {
             Some(session_id) => session_view(s, session_id, l, width, true),
-            None => mobile_home(l),
+            None => mobile_home(s, l),
         }
     };
 
@@ -817,6 +857,9 @@ fn mobile_view(s: &State, cx: &mut Cx<State>) -> El {
         }
     }
     if !s.mobile_settings_open && !s.mobile_server_settings && !s.show_settings {
+        if let Some(overlay) = share::share_target_overlay(s, l, width, height) {
+            overlays.push(overlay);
+        }
         if let Some(overlay) = session_dialog_overlay(s, l, width, height) {
             overlays.push(overlay);
         }
@@ -871,6 +914,7 @@ pub fn run_mobile() {
     .with_init(new_mobile)
     .on_key_capture(mobile_key_capture)
     .on_popup_menu(mobile_popup_menu)
+    .on_share(share::receive_shared_content)
     .run();
 }
 
@@ -926,7 +970,8 @@ mod tests {
         }
         .with_init(move || state)
         .on_key_capture(mobile_key_capture)
-        .on_popup_menu(mobile_popup_menu);
+        .on_popup_menu(mobile_popup_menu)
+        .on_share(share::receive_shared_content);
         let mut rt = app.headless_runtime(size, Env::new(true, 3.0));
         rt.set_safe_area([32.0, 0.0, 24.0, 0.0]);
         rt.frame(0.0);
@@ -1735,5 +1780,219 @@ mod tests {
         let store = crate::servers::load_store();
         assert_eq!(store.profiles.len(), 1);
         assert_eq!(store.profiles[0].primary_origin().host, "192.168.50.7");
+    }
+
+    #[test]
+    fn mobile_share_text_opens_target_picker_and_chooses_project_session() {
+        let _config = ConfigRoot::new();
+        let mut state = mobile_state(false);
+        state.projects = vec![
+            test_project("p1", "Alpha"),
+            test_project("p2", "Beta"),
+        ];
+        let s1 = test_session("s1", "One");
+        state.open_session = Some("s1".to_owned());
+        state.session = Some(s1.clone());
+        state.mobile_prev_open_session = state.open_session.clone();
+        state.project_sessions.insert(
+            "p1".to_owned(),
+            vec![ProjectSession {
+                session: s1,
+                latest_user: None,
+            }],
+        );
+        let mut s2 = test_session("s2", "Two");
+        s2.project_id = "p2".to_owned();
+        s2.location.directory = "/tmp/p2".to_owned();
+        state.project_sessions.insert(
+            "p2".to_owned(),
+            vec![ProjectSession {
+                session: s2,
+                latest_user: None,
+            }],
+        );
+        let mut rt = mobile_runtime(state, (393.0, 852.0));
+        let content = rune::SharedContent::new()
+            .with_text("https://example.com/article")
+            .with_subject("Article");
+        rt.update(|s, tx| crate::share::receive_shared_content(s, content, tx));
+        rt.frame(0.0);
+
+        assert_eq!(rt.state.composer.text, "https://example.com/article");
+        assert!(rt.state.share.target_open);
+        assert_eq!(rt.state.share.selected_project.as_deref(), Some("p1"));
+        assert!(rt.find("share-target-overlay").is_some());
+        assert!(rt.find("share-project-p2").is_some());
+        assert!(rt.find("share-session-s1").is_some());
+
+        rt.click("share-project-p2");
+        rt.frame(0.0);
+        assert_eq!(rt.state.share.selected_project.as_deref(), Some("p2"));
+        assert!(rt.find("share-session-s2").is_some());
+
+        rt.click("share-session-s2");
+        rt.frame(0.0);
+        assert!(!rt.state.share.target_open);
+        assert_eq!(rt.state.open_session.as_deref(), Some("s2"));
+        assert_eq!(rt.state.composer.text, "https://example.com/article");
+        assert_eq!(rt.state.share.texts, vec!["https://example.com/article"]);
+    }
+
+    #[test]
+    fn mobile_share_image_and_resource_attach_and_new_session_keeps_draft() {
+        let _config = ConfigRoot::new();
+        let mut state = mobile_state(false);
+        state.projects = vec![test_project("p1", "Alpha")];
+        let mut rt = mobile_runtime(state, (393.0, 852.0));
+        let image = vec![137, 80, 78, 71, 1, 2, 3, 4];
+        let notes = b"hello shared file".to_vec();
+        let content = rune::SharedContent::new()
+            .with_text("look at these")
+            .with_mime("image/png")
+            .with_file(
+                rune::FileHandle::from_bytes("photo.png", image.clone())
+                    .with_mime("image/png"),
+            )
+            .with_file(
+                rune::FileHandle::from_bytes("notes.txt", notes.clone())
+                    .with_mime("text/plain"),
+            );
+        rt.update(|s, tx| crate::share::receive_shared_content(s, content, tx));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rt.state.share.loading > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            rt.frame(0.0);
+        }
+        assert_eq!(rt.state.share.loading, 0);
+        assert_eq!(rt.state.composer_files.len(), 2);
+        assert!(rt.state.share.target_open);
+        let image_attachment = rt
+            .state
+            .composer_files
+            .iter()
+            .find(|item| item.file.name.as_deref() == Some("photo.png"))
+            .expect("shared image attached");
+        assert!(image_attachment.is_image);
+        assert!(
+            image_attachment
+                .file
+                .uri
+                .starts_with("data:image/png;base64,")
+        );
+        use base64::Engine as _;
+        let encoded = image_attachment
+            .file
+            .uri
+            .strip_prefix("data:image/png;base64,")
+            .unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap(),
+            image
+        );
+        let notes_attachment = rt
+            .state
+            .composer_files
+            .iter()
+            .find(|item| item.file.name.as_deref() == Some("notes.txt"))
+            .expect("shared resource attached");
+        assert!(!notes_attachment.is_image);
+        assert!(
+            notes_attachment
+                .file
+                .uri
+                .starts_with("data:text/plain;base64,")
+        );
+
+        rt.click("share-new-session-p1");
+        rt.frame(0.0);
+        assert!(!rt.state.share.target_open);
+        assert!(rt.state.mobile_drawer_open == false);
+        assert!(rt.state.pending.values().any(|request| matches!(
+            request,
+            Request::CreateSession { directory: Some(directory) } if directory == "/tmp/p1"
+        )));
+
+        let created = test_session("new-s1", "New chat");
+        let res_tx = rt
+            .state
+            .services
+            .as_ref()
+            .expect("services")
+            .res_tx
+            .clone();
+        let request = Request::CreateSession {
+            directory: Some("/tmp/p1".to_owned()),
+        };
+        let id = rt.state.next_id;
+        rt.state.next_id += 1;
+        res_tx
+            .send(Res {
+                cmd: Cmd {
+                    id,
+                    request: request.clone(),
+                },
+                result: Ok(Payload::SessionCreated(Box::new(created))),
+            })
+            .unwrap();
+        rt.frame(0.0);
+        assert_eq!(rt.state.open_session.as_deref(), Some("new-s1"));
+        assert_eq!(rt.state.composer.text, "look at these");
+        assert_eq!(rt.state.composer_files.len(), 2);
+
+        rt.update(|s, _| {
+            s.composer = TextEdit::new("look at these\nwhat is in them?");
+        });
+        rt.frame(0.0);
+        rt.click("send");
+        rt.frame(0.0);
+        let prompt = rt
+            .state
+            .pending
+            .values()
+            .find_map(|request| match request {
+                Request::Prompt { session, input } if session == "new-s1" => Some(input),
+                _ => None,
+            })
+            .expect("prompt queued");
+        assert_eq!(prompt.text, "look at these\nwhat is in them?");
+        assert_eq!(prompt.files.len(), 2);
+        assert!(prompt.files.iter().any(|file| {
+            file.name.as_deref() == Some("photo.png")
+                && file.uri.starts_with("data:image/png;base64,")
+        }));
+        assert!(prompt.files.iter().any(|file| {
+            file.name.as_deref() == Some("notes.txt")
+                && file.uri.starts_with("data:text/plain;base64,")
+        }));
+        assert!(!rt.state.share.has_content());
+        assert!(rt.state.composer.text.is_empty());
+        assert!(rt.state.composer_files.is_empty());
+    }
+
+    #[test]
+    fn mobile_share_during_first_connect_survives_profile_creation() {
+        let _config = ConfigRoot::new();
+        let state = new_mobile();
+        assert!(state.mobile_settings_open);
+        let mut rt = mobile_runtime(state, (393.0, 852.0));
+        let content = rune::SharedContent::new().with_text("https://example.com/shared");
+        rt.update(|s, tx| crate::share::receive_shared_content(s, content, tx));
+        rt.frame(0.0);
+        assert_eq!(rt.state.composer.text, "https://example.com/shared");
+        assert!(rt.state.share.target_open);
+
+        rt.update(|s, _| {
+            s.mobile_host = TextEdit::new("192.168.1.30");
+            s.mobile_port = TextEdit::new("4096");
+            s.mobile_password = TextEdit::new("");
+        });
+        rt.click("mobile-connect-button");
+        rt.frame(0.0);
+        assert!(!rt.state.mobile_settings_open);
+        assert_eq!(rt.state.composer.text, "https://example.com/shared");
+        assert!(rt.state.share.target_open);
+        assert!(rt.find("share-target-overlay").is_some());
     }
 }

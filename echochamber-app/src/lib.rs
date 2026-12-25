@@ -29,6 +29,7 @@ use serde_json::Value;
 
 mod brainstorm;
 mod mobile;
+mod share;
 mod pair;
 mod servers;
 pub use mobile::run_mobile;
@@ -2404,6 +2405,7 @@ struct State {
     runtime_waker: Option<Waker>,
     workers_started: bool,
     brainstorm: brainstorm::BrainstormState,
+    share: share::ShareState,
 }
 
 impl State {
@@ -2552,6 +2554,7 @@ impl State {
             runtime_waker: None,
             workers_started: false,
             brainstorm: brainstorm::BrainstormState::default(),
+            share: share::ShareState::default(),
         }
     }
 
@@ -2986,6 +2989,7 @@ impl State {
             let old = &self.server_entries[index].profile;
             old.origins != profile.origins || old.password != profile.password
         });
+        let mut view_reset = false;
         let target = match existing {
             Some(index) => {
                 self.server_entries[index].profile = profile.clone();
@@ -2994,6 +2998,7 @@ impl State {
                         SavedServerView::new(EchochamberClient::new(profile.build_client()));
                     if index == self.active_server {
                         self.restore_view(fresh);
+                        view_reset = true;
                     } else {
                         self.server_entries[index].saved = Some(fresh);
                     }
@@ -3012,6 +3017,7 @@ impl State {
         };
         if target != self.active_server {
             self.switch_server(target);
+            view_reset = true;
         }
         if self.runtime_waker.is_some() {
             if !self.workers_started {
@@ -3031,6 +3037,9 @@ impl State {
         self.mobile_server_settings = false;
         self.show_servers = false;
         self.mobile_drawer_open = false;
+        if view_reset {
+            share::apply_share_snapshot(self);
+        }
         self.mobile_prev_open_session = self.open_session.clone();
         true
     }
@@ -5018,6 +5027,7 @@ fn start_server_workers(s: &mut State, waker: Waker) {
 
 fn setup(s: &mut State, waker: Waker) {
     s.runtime_waker = Some(waker.clone());
+    share::set_share_waker(waker.clone());
     s.workers_started = true;
     let original = s.active_server;
     for index in 0..s.server_entries.len() {
@@ -6133,7 +6143,11 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     s.show_pair = show_pair;
     s.show_servers = show_servers;
     s.server_form_open = server_form_open;
-    poll_connection(s, _now, tx)
+    let mut changed = poll_connection(s, _now, tx);
+    if share::poll_share_results(s) {
+        changed = true;
+    }
+    changed
 }
 
 fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
@@ -6182,12 +6196,18 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 if s.project_worktrees.len() != worktrees {
                     changed = true;
                 }
+                if share::prepare_share_target(s) {
+                    changed = true;
+                }
             }
             Ok(Payload::ProjectSessions {
                 project_id,
                 sessions,
             }) => {
-                if s.expanded_projects.contains(&project_id) {
+                if s.expanded_projects.contains(&project_id)
+                    || (s.share.target_open
+                        && s.share.selected_project.as_deref() == Some(project_id.as_str()))
+                {
                     let entry = s.project_sessions.entry(project_id).or_default();
                     if *entry != sessions {
                         *entry = sessions;
@@ -6199,7 +6219,10 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 project_id,
                 worktrees,
             }) => {
-                if s.expanded_projects.contains(&project_id) {
+                if s.expanded_projects.contains(&project_id)
+                    || (s.share.target_open
+                        && s.share.selected_project.as_deref() == Some(project_id.as_str()))
+                {
                     let entry = s.project_worktrees.entry(project_id).or_default();
                     if *entry != worktrees {
                         *entry = worktrees;
@@ -7018,6 +7041,7 @@ fn close_session_dialogs(s: &mut State) {
     s.server_form_open = false;
     s.server_form_editing = None;
     s.mobile_connect_error = None;
+    s.share.target_open = false;
 }
 
 fn session_modal_open(s: &State) -> bool {
@@ -7030,6 +7054,7 @@ fn session_modal_open(s: &State) -> bool {
         || s.show_mcps
         || s.show_pair
         || s.show_servers
+        || s.share.target_open
 }
 
 fn project_dialog_open(s: &State) -> bool {
@@ -7363,6 +7388,7 @@ fn send_prompt(s: &mut State, tx: &mut Tx) {
         s.composer.clear();
         s.composer_mentions.clear();
         s.composer_files.clear();
+        share::clear_after_send(s);
         s.attachment_menu_open = false;
         s.autocomplete.last_text = s.composer.text.clone();
         s.autocomplete.last_focus = s.composer.focus;
@@ -7384,6 +7410,7 @@ fn send_prompt(s: &mut State, tx: &mut Tx) {
     s.composer.clear();
     s.composer_mentions.clear();
     s.composer_files.clear();
+    share::clear_after_send(s);
     s.attachment_menu_open = false;
     s.autocomplete.last_text = s.composer.text.clone();
     s.autocomplete.last_focus = s.composer.focus;
@@ -10361,7 +10388,6 @@ fn image_thumbnails(s: &State, l: Look, prefix: &str, keys: &[String], focused: 
                 .size(IMAGE_THUMB_W, IMAGE_THUMB_H)
                 .radius(6.0)
                 .fill(t.bg)
-                .border(1.0, t.card_border)
                 .pixels_fit(asset.thumb.pixels(), SurfaceFit::Fit)
                 .label(label)
                 .on_press(move |s: &mut State| {
@@ -10634,7 +10660,6 @@ fn media_grid_view(s: &State, l: Look, window_width: f32, window_height: f32) ->
                     .size(MEDIA_TILE_W, MEDIA_TILE_H)
                     .radius(8.0)
                     .fill(t.bg)
-                    .border(1.0, t.card_border)
                     .pixels_fit(asset.thumb.pixels(), SurfaceFit::Fit)
                     .label(label)
                     .on_press(move |s: &mut State| {
@@ -10900,6 +10925,10 @@ fn first_description_line(message: &SessionMessage) -> Option<&str> {
 fn synthetic_shell_metadata(message: &SessionMessage) -> Option<&serde_json::Map<String, Value>> {
     let metadata = message.extra.get("metadata")?.as_object()?;
     (metadata.get("source").and_then(Value::as_str) == Some("shell")).then_some(metadata)
+}
+
+fn system_label(message: &SessionMessage) -> String {
+    described_author("System", message)
 }
 
 fn synthetic_label(message: &SessionMessage) -> String {
@@ -11639,6 +11668,7 @@ fn target_is_collapsible_row(messages: &[SessionMessage], target: &str) -> bool 
                     | ConversationRowKind::Shell { .. }
                     | ConversationRowKind::Compaction { .. }
                     | ConversationRowKind::Synthetic { .. }
+                    | ConversationRowKind::System { .. }
             )
     })
 }
@@ -11806,19 +11836,22 @@ fn conversation_row(
             .messages
             .get(*message)
             .map(|message| {
-                let author = described_author("System", message);
-                bubble(
+                let open = s.open_blocks.contains(&descriptor.key) || row_inspected;
+                let label = system_label(message);
+                let body = message.text.clone().unwrap_or_default();
+                drawer(
                     descriptor.key.clone(),
-                    &author,
-                    &ICON_INFO,
-                    BubbleRole::Other,
-                    message.text.as_deref().unwrap_or(""),
+                    label,
+                    open,
+                    AgentStepKind::Synthetic,
                     l,
                     width,
                     s.settings.markdown,
                     markdown_images,
+                    None,
                     row_focused,
                     row_inspected.then_some(&s.inspect_edit),
+                    move || body,
                 )
             })
             .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
@@ -13072,7 +13105,8 @@ fn composer_attachment_bar(s: &State, l: Look) -> Option<El> {
             .child(icon(&ICON_CLOSE, 11.0).color(t.text_secondary))
             .on_press(move |s: &mut State| {
                 if index < s.composer_files.len() {
-                    s.composer_files.remove(index);
+                    let removed = s.composer_files.remove(index);
+                    share::forget_attachment(s, &removed.file.uri);
                 }
             });
         chips.push(
@@ -16226,6 +16260,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(overlay) = media_grid_view(s, l, window_width, window_height) {
         overlays.push(overlay);
     }
+    if let Some(overlay) = share::share_target_overlay(s, l, window_width, window_height) {
+        overlays.push(overlay);
+    }
     if let Some(overlay) = session_dialog_overlay(s, l, window_width, window_height) {
         overlays.push(overlay);
     }
@@ -16332,6 +16369,7 @@ pub fn run_desktop() {
     .with_init(move || new_desktop_state(credentials))
     .on_key_capture(on_key_capture)
     .on_popup_menu(on_popup_menu)
+    .on_share(share::receive_shared_content)
     .run();
 }
 

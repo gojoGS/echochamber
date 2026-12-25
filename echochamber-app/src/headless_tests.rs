@@ -1920,7 +1920,7 @@ fn headless_renders_all_message_kinds() {
     for target in &targets {
         element_by_key(target);
     }
-    for body in ["system body", "other body", "unknown content body"] {
+    for body in ["other body", "unknown content body"] {
         assert!(has_text(body), "rendered message body missing: {body}");
     }
     assert!(
@@ -1946,6 +1946,7 @@ fn headless_renders_all_message_kinds() {
         assert!(has_text(label), "rendered label missing: {label}");
     }
     assert!(rt.find("md-synthetic-syn").is_none());
+    assert!(rt.find("md-system-sys").is_none());
     assert!(rt.find("md-skill-sk").is_none());
     assert!(rt.find("md-shell-sh").is_none());
     assert!(rt.find("md-compaction-c1").is_none());
@@ -1963,6 +1964,20 @@ fn headless_renders_all_message_kinds() {
     rt.click("drawer-synthetic-syn");
     rt.frame(0.0);
     assert!(!rt.state.open_blocks.contains("synthetic-syn"));
+
+    rt.click("drawer-system-sys");
+    rt.frame(0.0);
+    assert!(rt.state.open_blocks.contains("system-sys"));
+    assert!(
+        rt.elements().iter().any(|element| {
+            element.key.as_deref() == Some("md-system-sys")
+                && element.text.as_deref().is_some_and(|text| text == "system body")
+        }),
+        "expanded system drawer renders its body"
+    );
+    rt.click("drawer-system-sys");
+    rt.frame(0.0);
+    assert!(!rt.state.open_blocks.contains("system-sys"));
 
     // Collapsible message kinds expand and collapse through the keyboard and header press.
     rt.update(|s, _| {
