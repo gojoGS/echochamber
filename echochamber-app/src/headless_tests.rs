@@ -1416,7 +1416,7 @@ fn headless_composer_attachments_send_icon_and_sync_conveyor() {
         .cloned()
         .collect();
     requests.sort_by_key(|request| match request {
-        Request::ReadAttachment { handle } => handle.0.name().to_owned(),
+        Request::ReadAttachment { handle, .. } => handle.0.name().to_owned(),
         _ => String::new(),
     });
     assert_eq!(requests.len(), 2);
@@ -1424,7 +1424,7 @@ fn headless_composer_attachments_send_icon_and_sync_conveyor() {
     rt.update(|s, _| s.pending.clear());
     for request in requests {
         let payload = match &request {
-            Request::ReadAttachment { handle } => {
+            Request::ReadAttachment { handle, .. } => {
                 prepare_attachment(&handle.0).expect("prepare attachment")
             }
             _ => unreachable!(),
@@ -1515,6 +1515,7 @@ fn headless_composer_attachments_send_icon_and_sync_conveyor() {
             name,
             uri,
             is_image,
+            ..
         } => {
             assert_eq!(name, "foo.txt");
             assert_eq!(uri, "data:text/plain;base64,aGVsbG8=");
@@ -1550,6 +1551,111 @@ fn headless_composer_attachments_send_icon_and_sync_conveyor() {
     rt.update(|s, _| s.event_status = EventStatus::Disconnected);
     rt.frame(0.0);
     assert!(rt.find("sync-conveyor").is_some());
+}
+
+#[test]
+fn headless_composer_buffers_are_per_session() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1000.0, 1000.0));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "First"));
+        s.messages.clear();
+        s.pending.clear();
+        s.composer = TextEdit::new("see @a.txt now");
+        s.composer.set_caret(7);
+        s.composer_mentions.push(ComposerMention {
+            kind: ComposerMentionKind::File {
+                uri: "file://a.txt".to_owned(),
+                name: "a.txt".to_owned(),
+            },
+            token: "@a.txt".to_owned(),
+            start: 4,
+            end: 10,
+        });
+        s.composer_files.push(ComposerAttachment {
+            file: PromptFileAttachment {
+                uri: "data:text/plain;base64,YQ==".to_owned(),
+                name: Some("a.txt".to_owned()),
+                mention: None,
+            },
+            is_image: false,
+        });
+        s.attachment_loading = 1;
+    });
+
+    rt.update(|s, _| open_session(s, "s2".to_owned()));
+    assert_eq!(rt.state.open_session.as_deref(), Some("s2"));
+    assert!(rt.state.composer.text.is_empty());
+    assert_eq!(rt.state.composer_mentions.len(), 0);
+    assert_eq!(rt.state.composer_files.len(), 0);
+    assert_eq!(rt.state.attachment_loading, 0);
+
+    rt.update(|s, _| {
+        s.composer = TextEdit::new("beta draft");
+        s.composer.set_caret(4);
+    });
+    rt.update(|s, _| open_session(s, "s1".to_owned()));
+    assert_eq!(rt.state.composer.text, "see @a.txt now");
+    assert_eq!(rt.state.composer.focus, 7);
+    assert_eq!(rt.state.composer_mentions.len(), 1);
+    assert_eq!(rt.state.composer_files.len(), 1);
+    assert_eq!(rt.state.attachment_loading, 1);
+
+    rt.update(|s, _| open_session(s, "s2".to_owned()));
+    assert_eq!(rt.state.composer.text, "beta draft");
+    assert_eq!(rt.state.composer.focus, 4);
+
+    // Sending clears only the open session's buffer.
+    rt.update(|s, _| s.pending.clear());
+    ctrl(&mut rt, Key::Enter);
+    assert!(rt.state.composer.text.is_empty());
+    assert!(
+        rt.state
+            .pending
+            .values()
+            .any(|request| matches!(request, Request::Prompt { session, .. } if session == "s2"))
+    );
+    rt.update(|s, _| open_session(s, "s1".to_owned()));
+    assert_eq!(rt.state.composer.text, "see @a.txt now");
+    rt.update(|s, _| open_session(s, "s2".to_owned()));
+    assert!(rt.state.composer.text.is_empty());
+
+    // Attachments finishing in the background land in their originating session.
+    rt.update(|s, _| begin_attachment_loading(s, Some("s1")));
+    let finished = finish_attachment_loading(&mut rt.state, Some("s1"));
+    assert!(finished);
+    assert!(add_attachment_for_session(
+        &mut rt.state,
+        Some("s1"),
+        ComposerAttachment {
+            file: PromptFileAttachment {
+                uri: "data:text/plain;base64,Yg==".to_owned(),
+                name: Some("later.txt".to_owned()),
+                mention: None,
+            },
+            is_image: false,
+        },
+    ));
+    rt.update(|s, _| open_session(s, "s1".to_owned()));
+    assert_eq!(rt.state.composer_files.len(), 2);
+    assert!(rt
+        .state
+        .composer_files
+        .iter()
+        .any(|item| item.file.name.as_deref() == Some("later.txt")));
+
+    // Deleting the session drops its composer buffer.
+    rt.update(|s, _| {
+        let _ = remove_session(s, "s1");
+    });
+    assert!(rt.state.open_session.is_none());
+    assert!(rt.state.composer.text.is_empty());
+    rt.update(|s, _| open_session(s, "s1".to_owned()));
+    assert!(rt.state.composer.text.is_empty());
+    assert!(rt.state.composer_files.is_empty());
+    assert!(rt.state.composer_mentions.is_empty());
 }
 
 #[test]

@@ -682,6 +682,7 @@ enum Request {
     },
     ReadAttachment {
         handle: AttachmentHandle,
+        session: Option<String>,
     },
     ReadMarkdownImage {
         session_id: String,
@@ -2213,6 +2214,23 @@ struct ImageOverlay {
     index: usize,
 }
 
+#[derive(Clone, Default)]
+struct ComposerBuffer {
+    edit: TextEdit,
+    mentions: Vec<ComposerMention>,
+    files: Vec<ComposerAttachment>,
+    loading: usize,
+}
+
+impl ComposerBuffer {
+    fn is_empty(&self) -> bool {
+        self.edit.text.is_empty()
+            && self.mentions.is_empty()
+            && self.files.is_empty()
+            && self.loading == 0
+    }
+}
+
 /// All per-server data and runtime channels that move with the active connection when the user
 /// switches servers. Shared UI chrome (settings, theme, mobile shell) stays on `State`.
 struct SavedServerView {
@@ -2260,6 +2278,7 @@ struct SavedServerView {
     session_options: SessionOptionsState,
     composer_mentions: Vec<ComposerMention>,
     composer_files: Vec<ComposerAttachment>,
+    composer_buffers: HashMap<String, ComposerBuffer>,
     attachment_loading: usize,
     attachment_menu_open: bool,
     error: Option<String>,
@@ -2359,6 +2378,7 @@ impl SavedServerView {
             session_options: SessionOptionsState::default(),
             composer_mentions: Vec::new(),
             composer_files: Vec::new(),
+            composer_buffers: HashMap::new(),
             attachment_loading: 0,
             attachment_menu_open: false,
             error: None,
@@ -2448,6 +2468,7 @@ struct State {
     session_options: SessionOptionsState,
     composer_mentions: Vec<ComposerMention>,
     composer_files: Vec<ComposerAttachment>,
+    composer_buffers: HashMap<String, ComposerBuffer>,
     attachment_loading: usize,
     attachment_menu_open: bool,
     error: Option<String>,
@@ -2601,6 +2622,7 @@ impl State {
             session_options: SessionOptionsState::default(),
             composer_mentions: Vec::new(),
             composer_files: Vec::new(),
+            composer_buffers: HashMap::new(),
             attachment_loading: 0,
             attachment_menu_open: false,
             error: None,
@@ -2734,6 +2756,7 @@ impl State {
             session_options: std::mem::take(&mut self.session_options),
             composer_mentions: std::mem::take(&mut self.composer_mentions),
             composer_files: std::mem::take(&mut self.composer_files),
+            composer_buffers: std::mem::take(&mut self.composer_buffers),
             attachment_loading: std::mem::take(&mut self.attachment_loading),
             attachment_menu_open: std::mem::take(&mut self.attachment_menu_open),
             error: self.error.take(),
@@ -2820,6 +2843,7 @@ impl State {
             session_options,
             composer_mentions,
             composer_files,
+            composer_buffers,
             attachment_loading,
             attachment_menu_open,
             error,
@@ -2902,6 +2926,7 @@ impl State {
         self.session_options = session_options;
         self.composer_mentions = composer_mentions;
         self.composer_files = composer_files;
+        self.composer_buffers = composer_buffers;
         self.attachment_loading = attachment_loading;
         self.attachment_menu_open = attachment_menu_open;
         self.error = error;
@@ -3900,8 +3925,74 @@ fn toggle_attachment_menu(s: &mut State) {
     s.attachment_menu_open = true;
 }
 
+fn composer_target_is_active(s: &State, session: Option<&str>) -> bool {
+    session.is_none_or(|id| s.open_session.as_deref() == Some(id))
+}
+
+fn begin_attachment_loading(s: &mut State, session: Option<&str>) {
+    if composer_target_is_active(s, session) {
+        s.attachment_loading += 1;
+    } else if let Some(id) = session {
+        s.composer_buffers.entry(id.to_owned()).or_default().loading += 1;
+    }
+}
+
+fn finish_attachment_loading(s: &mut State, session: Option<&str>) -> bool {
+    if composer_target_is_active(s, session) {
+        let before = s.attachment_loading;
+        s.attachment_loading = s.attachment_loading.saturating_sub(1);
+        return before != s.attachment_loading;
+    }
+    let Some(id) = session else {
+        return false;
+    };
+    let mut remove = false;
+    let changed = if let Some(buffer) = s.composer_buffers.get_mut(id) {
+        let before = buffer.loading;
+        buffer.loading = buffer.loading.saturating_sub(1);
+        remove = buffer.is_empty();
+        before != buffer.loading
+    } else {
+        false
+    };
+    if remove {
+        s.composer_buffers.remove(id);
+    }
+    changed
+}
+
+fn add_attachment_for_session(
+    s: &mut State,
+    session: Option<&str>,
+    attachment: ComposerAttachment,
+) -> bool {
+    if composer_target_is_active(s, session) {
+        if s.composer_files
+            .iter()
+            .any(|item| item.file.uri == attachment.file.uri)
+        {
+            return false;
+        }
+        s.composer_files.push(attachment);
+        return true;
+    }
+    let Some(id) = session else {
+        return false;
+    };
+    let files = &mut s.composer_buffers.entry(id.to_owned()).or_default().files;
+    if files
+        .iter()
+        .any(|item| item.file.uri == attachment.file.uri)
+    {
+        return false;
+    }
+    files.push(attachment);
+    true
+}
+
 fn open_attachment_picker(s: &mut State, tx: &mut Tx, images_only: bool) {
     s.attachment_menu_open = false;
+    let session = s.open_session.clone();
     let mut options = FileDialogOptions {
         title: if images_only {
             "Attach images".to_owned()
@@ -3919,12 +4010,13 @@ fn open_attachment_picker(s: &mut State, tx: &mut Tx, images_only: bool) {
             ],
         );
     }
-    tx.pick_files(options, |s: &mut State, result, _tx| match result {
+    tx.pick_files(options, move |s: &mut State, result, _tx| match result {
         Ok(Some(handles)) => {
             for handle in handles {
-                s.attachment_loading += 1;
+                begin_attachment_loading(s, session.as_deref());
                 s.enqueue(Request::ReadAttachment {
                     handle: AttachmentHandle(handle),
+                    session: session.clone(),
                 });
             }
         }
@@ -4975,7 +5067,7 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
             .list_mcp_servers(directory.as_deref())
             .map(|servers| Payload::McpServers { servers })
             .map_err(|error| error.to_string()),
-        Request::ReadAttachment { handle } => prepare_attachment(&handle.0),
+        Request::ReadAttachment { handle, .. } => prepare_attachment(&handle.0),
         Request::ReadMarkdownImage {
             session_id,
             directory,
@@ -5435,9 +5527,21 @@ fn remove_running(s: &mut State, session_id: &str) -> bool {
 fn remove_session(s: &mut State, session_id: &str) -> bool {
     let mut changed = false;
     s.message_cache.remove(session_id);
+    if s.composer_buffers.remove(session_id).is_some() {
+        changed = true;
+    }
     if s.open_session.as_deref() == Some(session_id) {
         s.open_session = None;
         s.session = None;
+        s.composer = TextEdit::default();
+        s.composer_mentions.clear();
+        s.composer_files.clear();
+        s.attachment_loading = 0;
+        s.autocomplete.close_popup();
+        s.autocomplete.last_text.clear();
+        s.autocomplete.last_focus = 0;
+        s.autocomplete.last_directory = None;
+        s.autocomplete.dismissed = None;
         s.messages.clear();
         s.messages_cursor = None;
         s.context_usage = None;
@@ -6856,18 +6960,27 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 uri,
                 is_image,
             }) => {
-                s.attachment_loading = s.attachment_loading.saturating_sub(1);
-                if !s.composer_files.iter().any(|item| item.file.uri == uri) {
-                    s.composer_files.push(ComposerAttachment {
+                let session = match &cmd.request {
+                    Request::ReadAttachment { session, .. } => session.as_deref(),
+                    _ => None,
+                };
+                if finish_attachment_loading(s, session) {
+                    changed = true;
+                }
+                if add_attachment_for_session(
+                    s,
+                    session,
+                    ComposerAttachment {
                         file: PromptFileAttachment {
                             uri,
                             name: Some(name),
                             mention: None,
                         },
                         is_image,
-                    });
+                    },
+                ) {
+                    changed = true;
                 }
-                changed = true;
             }
             Ok(Payload::MarkdownImage {
                 session_id,
@@ -6961,8 +7074,8 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                     s.notice = Some(format!("Export failed: {error}"));
                     changed = true;
                 }
-                Request::ReadAttachment { .. } => {
-                    s.attachment_loading = s.attachment_loading.saturating_sub(1);
+                Request::ReadAttachment { session, .. } => {
+                    finish_attachment_loading(s, session.as_deref());
                     s.notice = Some(error.clone());
                     changed = true;
                 }
@@ -7188,17 +7301,54 @@ fn reload_themes(s: &mut State, tx: &mut Tx) {
     apply_settings_changes(s, tx);
 }
 
+fn save_composer_buffer(s: &mut State, session_id: &str) {
+    let buffer = ComposerBuffer {
+        edit: std::mem::take(&mut s.composer),
+        mentions: std::mem::take(&mut s.composer_mentions),
+        files: std::mem::take(&mut s.composer_files),
+        loading: std::mem::take(&mut s.attachment_loading),
+    };
+    if buffer.is_empty() {
+        s.composer_buffers.remove(session_id);
+    } else {
+        s.composer_buffers.insert(session_id.to_owned(), buffer);
+    }
+}
+
+fn load_composer_buffer(s: &mut State, session_id: &str) {
+    let buffer = s.composer_buffers.remove(session_id).unwrap_or_default();
+    s.composer = buffer.edit;
+    s.composer_mentions = buffer.mentions;
+    s.composer_files = buffer.files;
+    s.attachment_loading = buffer.loading;
+}
+
+fn share_draft_pending(s: &State) -> bool {
+    !s.share.texts.is_empty() || !s.share.attachments.is_empty() || s.share.loading > 0
+}
+
 fn open_session(s: &mut State, session_id: String) {
-    if let Some(previous) = s.open_session.take()
-        && !s.messages.is_empty()
-    {
-        s.message_cache.insert(
-            previous,
-            CachedMessages {
-                messages: std::mem::take(&mut s.messages),
-                cursor: s.messages_cursor.take(),
-            },
-        );
+    let carry_share = share_draft_pending(s);
+    let previous = s.open_session.take();
+    if let Some(previous) = &previous {
+        if !s.messages.is_empty() {
+            s.message_cache.insert(
+                previous.clone(),
+                CachedMessages {
+                    messages: std::mem::take(&mut s.messages),
+                    cursor: s.messages_cursor.take(),
+                },
+            );
+        }
+        if !carry_share {
+            save_composer_buffer(s, previous);
+        }
+    }
+    if previous.is_none() || carry_share {
+        // Keep the active composer for the new target (share intake or a brand-new session).
+        s.composer_buffers.remove(&session_id);
+    } else {
+        load_composer_buffer(s, &session_id);
     }
     s.mobile_drawer_open = false;
     s.show_settings = false;
@@ -7207,6 +7357,9 @@ fn open_session(s: &mut State, session_id: String) {
     s.session_options.close_popup();
     s.attachment_menu_open = false;
     s.autocomplete.dismissed = None;
+    s.autocomplete.last_text = s.composer.text.clone();
+    s.autocomplete.last_focus = s.composer.focus;
+    s.autocomplete.last_directory = None;
     close_session_dialogs(s);
     s.notice = None;
     s.open_session = Some(session_id.clone());
@@ -7613,6 +7766,7 @@ fn send_prompt(s: &mut State, tx: &mut Tx) {
         s.composer.clear();
         s.composer_mentions.clear();
         s.composer_files.clear();
+        s.composer_buffers.remove(&session_id);
         share::clear_after_send(s);
         s.attachment_menu_open = false;
         s.autocomplete.last_text = s.composer.text.clone();
@@ -7635,6 +7789,7 @@ fn send_prompt(s: &mut State, tx: &mut Tx) {
     s.composer.clear();
     s.composer_mentions.clear();
     s.composer_files.clear();
+    s.composer_buffers.remove(&session_id);
     share::clear_after_send(s);
     s.attachment_menu_open = false;
     s.autocomplete.last_text = s.composer.text.clone();
