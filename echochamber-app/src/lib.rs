@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -1169,12 +1170,61 @@ fn compile_shortcuts(shortcuts: &Shortcuts) -> [Option<Keybind>; ShortcutAction:
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn from_value(value: Option<&Value>, legacy_dark: bool) -> Self {
+        match value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("system" | "auto") => Self::System,
+            Some("light") => Self::Light,
+            Some("dark") => Self::Dark,
+            _ if legacy_dark => Self::Dark,
+            _ => Self::Light,
+        }
+    }
+
+    fn resolve(self, system_dark: bool) -> bool {
+        match self {
+            Self::System => system_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+
+    fn color_scheme(self) -> ColorScheme {
+        match self {
+            Self::System => ColorScheme::System,
+            Self::Light => ColorScheme::Light,
+            Self::Dark => ColorScheme::Dark,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct AppSettings {
     ui_size: f32,
     conversation_size: f32,
     composer_size: f32,
     dark: bool,
+    theme_mode: ThemeMode,
     markdown: MarkdownMode,
     theme_id: Option<String>,
     theme_file: Option<PathBuf>,
@@ -1194,6 +1244,7 @@ impl Default for AppSettings {
             conversation_size: 13.0,
             composer_size: 13.0,
             dark: true,
+            theme_mode: ThemeMode::Dark,
             markdown: MarkdownMode::Highlight,
             theme_id: None,
             theme_file: None,
@@ -1268,14 +1319,22 @@ fn settings_from_value(v: &Value) -> AppSettings {
             .filter(|name| !name.is_empty())
             .map(str::to_owned)
     };
+    let dark = v
+        .get("dark")
+        .and_then(Value::as_bool)
+        .unwrap_or(defaults.dark);
+    let theme_mode = ThemeMode::from_value(v.get("theme_mode"), dark);
+    let dark = match theme_mode {
+        ThemeMode::Light => false,
+        ThemeMode::Dark => true,
+        ThemeMode::System => dark,
+    };
     AppSettings {
         ui_size: size("ui_size", defaults.ui_size),
         conversation_size: size("conversation_size", defaults.conversation_size),
         composer_size: size("composer_size", defaults.composer_size),
-        dark: v
-            .get("dark")
-            .and_then(Value::as_bool)
-            .unwrap_or(defaults.dark),
+        dark,
+        theme_mode,
         markdown: MarkdownMode::from_value(v.get("markdown")),
         theme_id: v
             .get("theme_id")
@@ -1333,6 +1392,7 @@ fn settings_to_value(s: &AppSettings) -> Value {
         "conversation_size": s.conversation_size,
         "composer_size": s.composer_size,
         "dark": s.dark,
+        "theme_mode": s.theme_mode.as_str(),
         "markdown": s.markdown.as_str(),
         "theme_id": s.theme_id,
         "theme_file": s.theme_file.as_ref().map(|path| path.to_string_lossy().into_owned()),
@@ -1429,6 +1489,18 @@ struct AppTheme {
     markdown_strong: Option<Color>,
     markdown_list: Option<Color>,
     markdown_list_enum: Option<Color>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AppThemeSet {
+    dark: AppTheme,
+    light: AppTheme,
+}
+
+impl AppThemeSet {
+    fn select(self, dark: bool) -> AppTheme {
+        if dark { self.dark } else { self.light }
+    }
 }
 
 impl AppTheme {
@@ -1771,20 +1843,29 @@ fn builtin_theme_label(id: &str) -> Option<String> {
         .map(|theme| format!("{} · {}", theme.source, theme.name))
 }
 
-fn load_app_theme(settings: &AppSettings) -> (AppTheme, Option<String>) {
+fn load_app_theme_for(settings: &AppSettings, dark: bool) -> (AppTheme, Option<String>) {
     if let Some(path) = settings.theme_file.as_ref() {
-        return match load_theme_file(path, settings.dark) {
+        return match load_theme_file(path, dark) {
             Ok(theme) => (theme, None),
-            Err(error) => (AppTheme::builtin(settings.dark), Some(error)),
+            Err(error) => (AppTheme::builtin(dark), Some(error)),
         };
     }
     if let Some(id) = settings.theme_id.as_deref() {
-        return match builtin_theme(id, settings.dark) {
+        return match builtin_theme(id, dark) {
             Ok(theme) => (theme, None),
-            Err(error) => (AppTheme::builtin(settings.dark), Some(error)),
+            Err(error) => (AppTheme::builtin(dark), Some(error)),
         };
     }
-    (AppTheme::builtin(settings.dark), None)
+    (AppTheme::builtin(dark), None)
+}
+
+fn load_app_themes(settings: &AppSettings) -> (AppThemeSet, Option<String>) {
+    let (dark, dark_error) = load_app_theme_for(settings, true);
+    let (light, light_error) = load_app_theme_for(settings, false);
+    (
+        AppThemeSet { dark, light },
+        dark_error.or(light_error),
+    )
 }
 
 fn named_family(name: Option<&str>) -> Family {
@@ -2365,7 +2446,8 @@ struct State {
     error: Option<String>,
     settings: AppSettings,
     styles: Styles,
-    app_theme: AppTheme,
+    app_themes: AppThemeSet,
+    system_dark: AtomicBool,
     theme_files: Vec<ThemeFile>,
     settings_error: Option<String>,
     show_settings: bool,
@@ -2445,7 +2527,7 @@ impl State {
         let (res_tx, res_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         let settings = load_settings();
-        let (app_theme, settings_error) = load_app_theme(&settings);
+        let (app_themes, settings_error) = load_app_themes(&settings);
         let styles = Styles::from_settings(&settings);
         let compiled_shortcuts = compile_shortcuts(&settings.shortcuts);
         let shortcut_edits = std::array::from_fn(|index| {
@@ -2517,7 +2599,8 @@ impl State {
             error: None,
             settings,
             styles,
-            app_theme,
+            app_themes,
+            system_dark: AtomicBool::new(true),
             theme_files: discover_theme_files(),
             settings_error,
             show_settings: false,
@@ -3135,9 +3218,21 @@ impl State {
         true
     }
 
+    fn sync_system_dark(&self, dark: bool) {
+        if self.system_dark.load(AtomicOrdering::Relaxed) != dark {
+            self.system_dark.store(dark, AtomicOrdering::Relaxed);
+        }
+    }
+
+    fn resolved_dark(&self) -> bool {
+        self.settings
+            .theme_mode
+            .resolve(self.system_dark.load(AtomicOrdering::Relaxed))
+    }
+
     fn look(&self) -> Look {
         Look {
-            theme: self.app_theme,
+            theme: self.app_themes.select(self.resolved_dark()),
             styles: self.styles,
         }
     }
@@ -6196,11 +6291,7 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     if !s.runtime_style_applied {
         s.runtime_style_applied = true;
         apply_font_families(&s.settings, tx);
-        tx.set_color_scheme(if s.settings.dark {
-            ColorScheme::Dark
-        } else {
-            ColorScheme::Light
-        });
+        tx.set_color_scheme(s.settings.theme_mode.color_scheme());
     }
     let original = s.active_server;
     let drawer_open = s.mobile_drawer_open;
@@ -7060,18 +7151,15 @@ fn open_settings(s: &mut State) {
 }
 
 fn apply_settings_changes(s: &mut State, tx: &mut Tx) {
+    s.settings.dark = s.resolved_dark();
     s.styles = Styles::from_settings(&s.settings);
-    let (app_theme, theme_error) = load_app_theme(&s.settings);
-    s.app_theme = app_theme;
+    let (app_themes, theme_error) = load_app_themes(&s.settings);
+    s.app_themes = app_themes;
     s.compiled_shortcuts = compile_shortcuts(&s.settings.shortcuts);
     let save_error = save_settings(&s.settings).err();
     s.settings_error = theme_error.or(save_error);
     apply_font_families(&s.settings, tx);
-    tx.set_color_scheme(if s.settings.dark {
-        ColorScheme::Dark
-    } else {
-        ColorScheme::Light
-    });
+    tx.set_color_scheme(s.settings.theme_mode.color_scheme());
 }
 
 #[derive(Clone, Copy)]
@@ -14562,9 +14650,10 @@ fn settings_view(s: &State, l: Look, width: f32, compact: bool, overlays: &mut V
         .child(settings_button(
             "theme-dark",
             "Dark",
-            s.settings.dark,
+            s.settings.theme_mode == ThemeMode::Dark,
             l,
             |s, tx| {
+                s.settings.theme_mode = ThemeMode::Dark;
                 s.settings.dark = true;
                 apply_settings_changes(s, tx);
             },
@@ -14572,10 +14661,21 @@ fn settings_view(s: &State, l: Look, width: f32, compact: bool, overlays: &mut V
         .child(settings_button(
             "theme-light",
             "Light",
-            !s.settings.dark,
+            s.settings.theme_mode == ThemeMode::Light,
             l,
             |s, tx| {
+                s.settings.theme_mode = ThemeMode::Light;
                 s.settings.dark = false;
+                apply_settings_changes(s, tx);
+            },
+        ))
+        .child(settings_button(
+            "theme-system",
+            "System",
+            s.settings.theme_mode == ThemeMode::System,
+            l,
+            |s, tx| {
+                s.settings.theme_mode = ThemeMode::System;
                 apply_settings_changes(s, tx);
             },
         ));
@@ -17045,6 +17145,7 @@ fn sidebar_panel(s: &State, l: Look, width: f32, mobile: bool) -> El {
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    s.sync_system_dark(cx.system_dark());
     let l = s.look();
     let t = l.theme.t;
     let sidebar = sidebar_panel(s, l, 220.0, false);

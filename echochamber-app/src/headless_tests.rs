@@ -452,6 +452,51 @@ fn headless_settings_toggle_shortcut_rebind_and_use() {
 }
 
 #[test]
+fn headless_system_theme_follows_system_dark_mode() {
+    let _lock = lock();
+    let config = TestConfig::new();
+    let mut rt = runtime((1100.0, 1100.0));
+
+    rt.click("settings-nav");
+    assert!(rt.find("theme-system").is_some());
+    assert!(rt.state.look().theme.dark, "headless starts in system dark");
+
+    rt.click("theme-system");
+    assert_eq!(rt.state.settings.theme_mode, ThemeMode::System);
+    assert_eq!(config.settings()["theme_mode"], "system");
+    assert!(rt.state.look().theme.dark);
+
+    // System preference changes flow through the rendered theme live.
+    rt.set_system_dark(false);
+    rt.frame(0.0);
+    assert!(!rt.state.look().theme.dark);
+    assert!(rt.find("theme-system").is_some());
+
+    // Explicit modes stay independent of the system preference.
+    rt.click("theme-dark");
+    rt.set_system_dark(false);
+    rt.frame(0.0);
+    assert!(rt.state.look().theme.dark);
+    assert_eq!(config.settings()["theme_mode"], "dark");
+    assert_eq!(config.settings()["dark"], true);
+
+    rt.click("theme-light");
+    rt.set_system_dark(true);
+    rt.frame(0.0);
+    assert!(!rt.state.look().theme.dark);
+    assert_eq!(config.settings()["theme_mode"], "light");
+    assert_eq!(config.settings()["dark"], false);
+
+    // Legacy settings without theme_mode keep their light/dark preference.
+    let legacy_light = settings_from_value(&serde_json::json!({ "dark": false }));
+    assert_eq!(legacy_light.theme_mode, ThemeMode::Light);
+    let legacy_dark = settings_from_value(&serde_json::json!({ "dark": true }));
+    assert_eq!(legacy_dark.theme_mode, ThemeMode::Dark);
+    let auto = settings_from_value(&serde_json::json!({ "theme_mode": "system" }));
+    assert_eq!(auto.theme_mode, ThemeMode::System);
+}
+
+#[test]
 fn headless_projects_sort_by_activity_and_pin_through_context_menu() {
     let _lock = lock();
     let config = TestConfig::new();

@@ -767,6 +767,7 @@ fn mobile_home(s: &State, l: Look) -> El {
 }
 
 fn mobile_view(s: &State, cx: &mut Cx<State>) -> El {
+    s.sync_system_dark(cx.system_dark());
     let l = s.look();
     let t = l.theme.t;
     let [top, right, bottom, left] = cx.safe_area();
