@@ -3068,6 +3068,301 @@ fn headless_catch_up_lists_unread_finished_sessions_between_running_and_projects
 }
 
 #[test]
+fn headless_execution_finish_marks_unread_in_catch_up_and_collapsed_project() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((900.0, 1100.0));
+    let running = session("s1", "Finished chat");
+    rt.update(|s, _| {
+        s.projects = vec![project("p1", "Alpha")];
+        s.expanded_projects.clear();
+        s.session_meta.clear();
+        s.unread_projects.clear();
+        s.running = vec![running.clone()];
+        s.pending.clear();
+        s.session_meta.insert(
+            "s1".to_owned(),
+            SessionMeta {
+                project_id: "p1".to_owned(),
+                title: Some("Finished chat".to_owned()),
+                idle: Some(100.0),
+                viewed: Some(100.0),
+            },
+        );
+    });
+    let underlined = |rt: &mut Runtime<State>| {
+        let frame = rt.frame_snapshot(0.0);
+        frame.snapshot.commands.iter().any(|command| {
+            matches!(
+                command,
+                rune::PaintCommand::Text(run)
+                    if run.key.as_deref() == Some("project-name-p1") && run.underline.is_some()
+            )
+        })
+    };
+
+    // The server reports a finished turn through session.execution.succeeded, not session.idle.
+    let mut finished = server_event(
+        "evt-finish-1",
+        "session.execution.succeeded",
+        serde_json::json!({ "sessionID": "s1" }),
+    );
+    finished.created = Some(500.0);
+    deliver_event(&mut rt, finished);
+    assert!(rt.state.running.is_empty());
+    assert_eq!(
+        rt.state.session_meta.get("s1").and_then(|meta| meta.idle),
+        Some(500.0)
+    );
+    assert!(rt.find("catch-up-session-s1").is_some());
+    assert!(underlined(&mut rt));
+
+    // Viewing the session clears it; a later finished turn makes it unread again.
+    deliver_event(
+        &mut rt,
+        server_event(
+            "evt-finish-viewed",
+            "session.viewed",
+            serde_json::json!({ "sessionID": "s1", "idle": 500.0 }),
+        ),
+    );
+    assert!(rt.find("catch-up-session-s1").is_none());
+    assert!(!underlined(&mut rt));
+
+    let mut finished_again = server_event(
+        "evt-finish-2",
+        "session.execution.succeeded",
+        serde_json::json!({ "sessionID": "s1" }),
+    );
+    finished_again.created = Some(800.0);
+    deliver_event(&mut rt, finished_again);
+    assert!(rt.find("catch-up-session-s1").is_some());
+    assert!(underlined(&mut rt));
+
+    // A server shutdown interrupt is not a completed turn.
+    deliver_event(
+        &mut rt,
+        server_event(
+            "evt-finish-viewed-2",
+            "session.viewed",
+            serde_json::json!({ "sessionID": "s1", "idle": 800.0 }),
+        ),
+    );
+    let mut shutdown = server_event(
+        "evt-finish-shutdown",
+        "session.execution.interrupted",
+        serde_json::json!({ "sessionID": "s1", "reason": "shutdown" }),
+    );
+    shutdown.created = Some(900.0);
+    deliver_event(&mut rt, shutdown);
+    assert_eq!(
+        rt.state.session_meta.get("s1").and_then(|meta| meta.idle),
+        Some(800.0)
+    );
+    assert!(rt.find("catch-up-session-s1").is_none());
+}
+
+#[test]
+fn headless_running_session_context_menu_offers_actions() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1000.0, 900.0));
+    let running = session("s-run", "Working chat");
+    rt.update(|s, _| {
+        s.running = vec![running.clone()];
+        s.pending.clear();
+    });
+    rt.frame(0.0);
+
+    right_click(&mut rt, "session-s-run");
+    assert!(
+        rt.state
+            .popup_menu
+            .as_ref()
+            .is_some_and(|menu| menu.is_open()),
+        "right-clicking a running session opens the context menu"
+    );
+    for item in [
+        "rename-session",
+        "move-to-worktree",
+        "interrupt-session",
+        "fork-session",
+        "delete-session",
+    ] {
+        assert!(
+            rt.find(&format!("context-menu-item-{item}")).is_some(),
+            "{item} is offered for running sessions"
+        );
+    }
+    rt.click("context-menu-item-interrupt-session");
+    rt.frame(0.0);
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(request, Request::InterruptSession { session } if session == "s-run")
+    }));
+}
+
+#[test]
+fn headless_interrupt_session_shortcut_defaults_to_ctrl_escape() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let defaults = Shortcuts::default();
+    assert_eq!(
+        defaults.spec(ShortcutAction::InterruptSession),
+        "ctrl+escape"
+    );
+
+    let mut rt = runtime((1000.0, 900.0));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.pending.clear();
+        s.notice = None;
+    });
+    ctrl(&mut rt, Key::Escape);
+    assert!(
+        rt.state
+            .pending
+            .values()
+            .any(|request| matches!(request, Request::InterruptSession { session } if session == "s1")),
+        "ctrl+escape interrupts the open session"
+    );
+    assert_eq!(rt.state.notice.as_deref(), Some("Interrupting session…"));
+}
+
+#[test]
+fn headless_single_step_is_not_wrapped_in_group() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut single_tool = part(ContentKind::Tool, Some("ok"));
+    single_tool
+        .extra
+        .insert("name".to_owned(), Value::String("shell".to_owned()));
+    single_tool.extra.insert(
+        "state".to_owned(),
+        serde_json::json!({
+            "status": "completed",
+            "input": {"command": "echo ok"},
+            "content": [{"type": "text", "text": "ok\n"}]
+        }),
+    );
+    let messages = vec![
+        user_message("u0", "question"),
+        assistant_message(
+            "a1",
+            vec![part(ContentKind::Reasoning, Some("only thinking"))],
+        ),
+        user_message("u1", "follow-up"),
+        assistant_message("a2", vec![single_tool]),
+    ];
+
+    let descriptors = conversation_descriptors(&messages);
+    let reasoning_step = descriptors
+        .iter()
+        .find(|descriptor| descriptor.key == "a1:0")
+        .expect("single reasoning step");
+    assert!(matches!(
+        reasoning_step.kind,
+        ConversationRowKind::Step { .. }
+    ));
+    let tool_step = descriptors
+        .iter()
+        .find(|descriptor| descriptor.key == "a2:0")
+        .expect("single tool step");
+    assert!(matches!(
+        tool_step.kind,
+        ConversationRowKind::Step { .. }
+    ));
+
+    let multi = conversation_descriptors(&[assistant_message(
+        "a3",
+        vec![
+            part(ContentKind::Reasoning, Some("first")),
+            part(ContentKind::Reasoning, Some("second")),
+        ],
+    )]);
+    assert!(matches!(
+        multi[0].kind,
+        ConversationRowKind::Group { .. }
+    ));
+
+    let mut rt = runtime((900.0, 900.0));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Single steps"));
+        s.messages = messages;
+        s.open_blocks.clear();
+        s.open_blocks.insert("a1:0".to_owned());
+        s.open_blocks.insert("a2:0".to_owned());
+        s.focused_target = None;
+        s.inspect_target = None;
+        s.pending.clear();
+    });
+    for _ in 0..3 {
+        rt.frame(0.0);
+    }
+    let keys: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .collect();
+    assert!(keys.iter().any(|key| key == "drawer-a1:0"));
+    assert!(keys.iter().any(|key| key == "md-a1:0"));
+    assert!(keys.iter().any(|key| key == "drawer-a2:0"));
+    assert!(keys.iter().any(|key| key == "md-a2:0"));
+    assert!(
+        !keys.iter().any(|key| key.contains("/step-")),
+        "single steps are not wrapped in a group: {keys:?}"
+    );
+}
+
+#[test]
+fn headless_collapsible_message_uses_one_indented_container() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((900.0, 900.0));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Drawer container"));
+        s.messages = vec![assistant_message(
+            "a1",
+            vec![part(ContentKind::Reasoning, Some("indented thinking body"))],
+        )];
+        s.open_blocks.clear();
+        s.open_blocks.insert("a1:0".to_owned());
+        s.focused_target = None;
+        s.inspect_target = None;
+        s.pending.clear();
+    });
+    for _ in 0..3 {
+        rt.frame(0.0);
+    }
+    let element = |key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+            .unwrap_or_else(|| panic!("{key} mounted"))
+    };
+    let outer = element("a1:0").rect;
+    let header = element("drawer-a1:0").rect;
+    let body = element("md-a1:0").rect;
+    assert!(
+        header[1] >= outer[1] - 1.0 && header[1] + header[3] <= outer[1] + outer[3] + 1.0,
+        "header sits inside the shared container: outer={outer:?} header={header:?}"
+    );
+    assert!(
+        body[1] >= header[1] + header[3] - 1.0,
+        "body sits below the header inside the same container: header={header:?} body={body:?}"
+    );
+    assert!(
+        body[1] + body[3] <= outer[1] + outer[3] + 1.0,
+        "body stays inside the shared container: outer={outer:?} body={body:?}"
+    );
+    assert!(
+        body[0] >= outer[0] + 40.0,
+        "body contents are indented from the container edge: outer={outer:?} body={body:?}"
+    );
+}
+
+#[test]
 fn headless_project_session_context_menu_actions() {
     let _lock = lock();
     let _config = TestConfig::new();
@@ -5671,13 +5966,28 @@ fn headless_code_execution_extracts_and_highlights_code() {
         "language falls back to the shebang"
     );
 
+    let mut js = part(ContentKind::Tool, Some("1"));
+    js.extra
+        .insert("name".to_owned(), Value::String("execute".to_owned()));
+    js.extra.insert(
+        "state".to_owned(),
+        serde_json::json!({
+            "status": "completed",
+            "input": {"code": "const answer = 42;"}
+        }),
+    );
+    assert_eq!(tool_label(&js), "execute · javascript · const answer = 42;");
+    assert!(
+        tool_markdown(&js).contains("```javascript\nconst answer = 42;\n```"),
+        "execute tool calls default to javascript highlighting"
+    );
+
     let mut rt = runtime((900.0, 1400.0));
     rt.update(|s, _| {
         s.open_session = Some("s1".to_owned());
         s.session = Some(session("s1", "Code execution"));
         s.messages = vec![assistant_message("a1", vec![tool.clone()])];
         s.open_blocks.insert("a1:0".to_owned());
-        s.open_blocks.insert("a1:0/step-0".to_owned());
         s.focused_target = None;
         s.inspect_target = None;
         s.pending.clear();
@@ -5688,7 +5998,7 @@ fn headless_code_execution_extracts_and_highlights_code() {
     let rendered = rt
         .elements()
         .into_iter()
-        .find(|element| element.key.as_deref() == Some("md-a1:0/step-0"))
+        .find(|element| element.key.as_deref() == Some("md-a1:0"))
         .and_then(|element| element.text)
         .expect("expanded code execution body");
     assert!(rendered.contains("fn main()"));

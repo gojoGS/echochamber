@@ -887,6 +887,7 @@ enum ConversationRowKind {
     User { message: usize },
     AssistantText { message: usize, part: usize },
     AssistantOther { message: usize, part: usize },
+    Step { message: usize, part: usize },
     Group { parts: Vec<PartRef>, label: String },
     Images { keys: Vec<String> },
     Synthetic { message: usize },
@@ -957,10 +958,11 @@ enum ShortcutAction {
     FindInSession,
     OpenTimeline,
     OpenSessionMenu,
+    InterruptSession,
 }
 
 impl ShortcutAction {
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 26] = [
         Self::SendMessage,
         Self::FocusConversation,
         Self::FocusComposer,
@@ -986,6 +988,7 @@ impl ShortcutAction {
         Self::FindInSession,
         Self::OpenTimeline,
         Self::OpenSessionMenu,
+        Self::InterruptSession,
     ];
     const COUNT: usize = Self::ALL.len();
 
@@ -1016,6 +1019,7 @@ impl ShortcutAction {
             Self::FindInSession => 22,
             Self::OpenTimeline => 23,
             Self::OpenSessionMenu => 24,
+            Self::InterruptSession => 25,
         }
     }
 
@@ -1046,6 +1050,7 @@ impl ShortcutAction {
             Self::FindInSession => "find_in_session",
             Self::OpenTimeline => "open_timeline",
             Self::OpenSessionMenu => "open_session_menu",
+            Self::InterruptSession => "interrupt_session",
         }
     }
 
@@ -1076,6 +1081,7 @@ impl ShortcutAction {
             Self::FindInSession => "Find in session",
             Self::OpenTimeline => "Open timeline",
             Self::OpenSessionMenu => "Open session actions",
+            Self::InterruptSession => "Interrupt session",
         }
     }
 
@@ -1106,6 +1112,7 @@ impl ShortcutAction {
             Self::FindInSession => "ctrl+f",
             Self::OpenTimeline => "alt+g",
             Self::OpenSessionMenu => "alt+a",
+            Self::InterruptSession => "ctrl+escape",
         }
     }
 }
@@ -6018,7 +6025,15 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                 .and_then(Value::as_str);
             match kind {
                 Some("busy" | "retry") => ensure_running(s, session_id),
-                Some("idle") => remove_running(s, session_id),
+                Some("idle") => {
+                    let mut changed = remove_running(s, session_id);
+                    if let Some(idle) = event.created
+                        && mark_session_idle(s, session_id, idle)
+                    {
+                        changed = true;
+                    }
+                    changed
+                }
                 _ => false,
             }
         }
@@ -6028,40 +6043,7 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
             };
             let idle = event.created.unwrap_or(0.0);
             let mut changed = remove_running(s, &session_id);
-            if patch_session(s, &session_id, |session| {
-                let mut updated = false;
-                if session.time.idle != Some(idle) {
-                    session.time.idle = Some(idle);
-                    updated = true;
-                }
-                if session.time.updated < idle {
-                    session.time.updated = idle;
-                    updated = true;
-                }
-                updated
-            }) {
-                changed = true;
-            }
-            if let Some(meta) = s.session_meta.get_mut(&session_id) {
-                if meta.idle != Some(idle) {
-                    meta.idle = Some(idle);
-                    changed = true;
-                }
-            } else if let Some(session) = cached_session(s, &session_id) {
-                s.session_meta.insert(
-                    session_id.clone(),
-                    SessionMeta {
-                        project_id: session.project_id,
-                        title: session.title.clone(),
-                        idle: session.time.idle,
-                        viewed: session.time.viewed,
-                    },
-                );
-                changed = true;
-            } else {
-                s.request(Request::Projects);
-            }
-            if rebuild_unread_projects(s) {
+            if mark_session_idle(s, &session_id, idle) {
                 changed = true;
             }
             let unread_idle = s
@@ -6104,6 +6086,17 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                 true
             }) {
                 changed = true;
+            }
+            let shutdown = outcome == SessionOutcome::Interrupted
+                && event.data.get("reason").and_then(Value::as_str) == Some("shutdown");
+            if !shutdown {
+                if let Some(idle) = event.created {
+                    if mark_session_idle(s, &session_id, idle) {
+                        changed = true;
+                    }
+                } else {
+                    s.request(Request::Projects);
+                }
             }
             match outcome {
                 SessionOutcome::Succeeded => {
@@ -7371,6 +7364,7 @@ fn focused_target_message_id(s: &State) -> Option<String> {
             ConversationRowKind::User { message }
             | ConversationRowKind::AssistantText { message, .. }
             | ConversationRowKind::AssistantOther { message, .. }
+            | ConversationRowKind::Step { message, .. }
             | ConversationRowKind::Synthetic { message }
             | ConversationRowKind::System { message }
             | ConversationRowKind::Skill { message }
@@ -7833,6 +7827,8 @@ fn running_sessions(running: &[Session], collapsed: &HashSet<String>, l: Look) -
         let label = session.title.clone().unwrap_or_else(|| session.id.clone());
         let id = session.id.clone();
         let toggle_id = session.id.clone();
+        let menu_id = session.id.clone();
+        let menu_title = session.title.clone().unwrap_or_default();
         let row_key = format!("session-{}", session.id);
         let expanded = !collapsed.contains(&session.id);
         let mut row_el = row()
@@ -7864,7 +7860,10 @@ fn running_sessions(running: &[Session], collapsed: &HashSet<String>, l: Look) -
                     .min_w(0.0)
                     .max_lines(1),
             )
-            .on_press(move |s: &mut State| open_session(s, id.clone()));
+            .on_press(move |s: &mut State| open_session(s, id.clone()))
+            .on_secondary_press(move |_s: &mut State, press: PointerPress, tx: &mut Tx| {
+                open_session_context_menu(tx, menu_id.clone(), menu_title.clone(), press);
+            });
         if depth > 0 {
             row_el = row_el.ml(depth as f32 * 24.0);
         }
@@ -7961,6 +7960,47 @@ fn remember_session_meta(s: &mut State, session: &Session) -> bool {
         s.session_meta.insert(session.id.clone(), meta);
         true
     };
+    if rebuild_unread_projects(s) {
+        changed = true;
+    }
+    changed
+}
+
+fn mark_session_idle(s: &mut State, session_id: &str, idle: f64) -> bool {
+    let mut changed = false;
+    if patch_session(s, session_id, |session| {
+        let mut updated = false;
+        if session.time.idle != Some(idle) {
+            session.time.idle = Some(idle);
+            updated = true;
+        }
+        if session.time.updated < idle {
+            session.time.updated = idle;
+            updated = true;
+        }
+        updated
+    }) {
+        changed = true;
+    }
+    if let Some(meta) = s.session_meta.get_mut(session_id) {
+        if meta.idle != Some(idle) {
+            meta.idle = Some(idle);
+            changed = true;
+        }
+    } else if let Some(session) = cached_session(s, session_id) {
+        s.session_meta.insert(
+            session_id.to_owned(),
+            SessionMeta {
+                project_id: session.project_id,
+                title: session.title,
+                idle: session.time.idle,
+                viewed: session.time.viewed,
+            },
+        );
+        changed = true;
+    } else {
+        s.request(Request::Projects);
+    }
     if rebuild_unread_projects(s) {
         changed = true;
     }
@@ -8568,6 +8608,13 @@ fn interrupt_session_by_id(s: &mut State, session_id: &str) {
     s.enqueue(Request::InterruptSession {
         session: session_id.to_owned(),
     });
+}
+
+fn interrupt_current_session(s: &mut State) {
+    let Some(session_id) = s.open_session.clone() else {
+        return;
+    };
+    interrupt_session_by_id(s, &session_id);
 }
 
 fn move_session_to_new_worktree(s: &mut State, session_id: &str) {
@@ -9897,6 +9944,9 @@ fn tool_code_language(
             }
         }
     }
+    if name.eq_ignore_ascii_case("execute") {
+        return "javascript".to_owned();
+    }
     for key in ["path", "filePath", "file", "filename"] {
         if let Some(path) = input_str(input, key)
             && let Some(language) = lang_for_path(path)
@@ -11051,27 +11101,55 @@ fn toggle_drawer(s: &mut State, key: String) {
     ensure_focused_target_valid(s);
 }
 
+const DRAWER_BODY_INDENT: f32 = 46.0;
+
+fn drawer_color(kind: AgentStepKind, l: Look) -> rune::Color {
+    muted_color(kind.color(l.theme.dark))
+}
+
+fn drawer_surface(key: String, kind: AgentStepKind, l: Look) -> El {
+    let color = drawer_color(kind, l);
+    let fill_alpha = if l.theme.dark { 0.12 } else { 0.14 };
+    let border_alpha = if l.theme.dark { 0.22 } else { 0.28 };
+    col()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .radius(8.0)
+        .fill(color.alpha(fill_alpha))
+        .border(1.0, color.alpha(border_alpha))
+}
+
+fn drawer_divider(kind: AgentStepKind, l: Look) -> El {
+    let color = drawer_color(kind, l);
+    row()
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .child(
+            el().w_full()
+                .h(1.0)
+                .fill(color.alpha(if l.theme.dark { 0.18 } else { 0.22 })),
+        )
+}
+
 fn drawer_header(
     key: &str,
     label: String,
     open: bool,
     kind: AgentStepKind,
     l: Look,
-    focused: bool,
 ) -> El {
     let t = l.theme.t;
     let toggle = key.to_owned();
-    let color = muted_color(kind.color(l.theme.dark));
-    let focus = focused.then(|| focus_ring_overlay(key, 6.0, l));
-    let mut header = row()
+    let color = drawer_color(kind, l);
+    row()
         .key(format!("drawer-{key}"))
         .w_full()
         .min_w(0.0)
         .padding(8.0)
         .gap(8.0)
         .center_y()
-        .radius(6.0)
-        .fill(color.alpha(if l.theme.dark { 0.12 } else { 0.14 }))
         .child(
             text(if open { "▾" } else { "▸" })
                 .font(l.styles.ui_label)
@@ -11091,11 +11169,7 @@ fn drawer_header(
         .on_press_with(Mods::ALT, {
             let target = key.to_owned();
             move |s: &mut State, tx: &mut Tx| set_focused_message(s, tx, target.clone())
-        });
-    if let Some(overlay) = focus {
-        header = header.child(overlay);
-    }
-    header
+        })
 }
 
 fn image_thumbnails(s: &State, l: Look, prefix: &str, keys: &[String], focused: bool) -> El {
@@ -11469,48 +11543,67 @@ fn drawer(
     inspected: Option<&TextEdit>,
     body: impl FnOnce() -> String,
 ) -> El {
-    let t = l.theme.t;
-    let header = drawer_header(&key, label, open || inspected.is_some(), kind, l, focused);
-    let mut block = col()
-        .key(key.clone())
-        .w_full()
-        .min_w(0.0)
-        .gap(4.0)
-        .child(header);
+    let header = drawer_header(&key, label, open || inspected.is_some(), kind, l);
+    let mut block = drawer_surface(key.clone(), kind, l).child(header);
+    let body = if inspected.is_none() && open {
+        Some(body())
+    } else {
+        None
+    };
+    let has_body = inspected.is_some()
+        || body
+            .as_deref()
+            .is_some_and(|body| !body.trim().is_empty());
+    if extra.is_some() || has_body {
+        block = block.child(drawer_divider(kind, l));
+    }
     if let Some(extra) = extra {
-        block = block.child(extra);
+        block = block.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .pl(DRAWER_BODY_INDENT)
+                .pr(8.0)
+                .pt(2.0)
+                .pb(8.0)
+                .child(extra),
+        );
     }
     if let Some(edit) = inspected {
         block = block.child(
             col()
                 .w_full()
                 .min_w(0.0)
-                .padding(12.0)
-                .radius(6.0)
-                .fill(t.card)
+                .pl(DRAWER_BODY_INDENT)
+                .pr(12.0)
+                .pt(2.0)
+                .pb(12.0)
                 .child(inspect_field(edit, l)),
         );
-    } else if open {
-        let body = body();
-        if !body.trim().is_empty() {
-            let body_width = (width - 24.0).max(80.0);
-            block = block.child(
-                col()
-                    .w_full()
-                    .min_w(0.0)
-                    .padding(12.0)
-                    .radius(6.0)
-                    .fill(t.card)
-                    .child(markdown_body(
-                        format!("md-{key}"),
-                        &body,
-                        l,
-                        body_width,
-                        markdown,
-                        markdown_images,
-                    )),
-            );
-        }
+    } else if let Some(body) = body
+        && !body.trim().is_empty()
+    {
+        let body_width = (width - DRAWER_BODY_INDENT - 14.0).max(80.0);
+        block = block.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .pl(DRAWER_BODY_INDENT)
+                .pr(14.0)
+                .pt(2.0)
+                .pb(12.0)
+                .child(markdown_body(
+                    format!("md-{key}"),
+                    &body,
+                    l,
+                    body_width,
+                    markdown,
+                    markdown_images,
+                )),
+        );
+    }
+    if focused {
+        block = block.child(focus_ring_overlay(&key, 8.0, l));
     }
     block
 }
@@ -11570,6 +11663,18 @@ fn flush_pending(
     key: &mut Option<String>,
 ) {
     if pending.is_empty() {
+        return;
+    }
+    if pending.len() == 1 {
+        let part = pending[0];
+        rows.push(ConversationRow {
+            key: key.take().unwrap_or_default(),
+            kind: ConversationRowKind::Step {
+                message: part.message,
+                part: part.part,
+            },
+        });
+        pending.clear();
         return;
     }
     let contents: Vec<&MessageContent> = pending
@@ -12270,6 +12375,10 @@ fn focus_target_body(messages: &[SessionMessage], target: &str) -> Option<String
                     .get(*message)
                     .and_then(|message| message.content.get(*part))
                     .map(assistant_other_body),
+                ConversationRowKind::Step { message, part } => messages
+                    .get(*message)
+                    .and_then(|message| message.content.get(*part))
+                    .and_then(step_part_body),
                 ConversationRowKind::Group { parts, .. } => Some(group_text(messages, parts)),
                 ConversationRowKind::Images { .. } => None,
                 ConversationRowKind::Synthetic { message } => {
@@ -12406,7 +12515,8 @@ fn target_is_collapsible_row(messages: &[SessionMessage], target: &str) -> bool 
         descriptor.key == target
             && matches!(
                 descriptor.kind,
-                ConversationRowKind::Group { .. }
+                ConversationRowKind::Step { .. }
+                    | ConversationRowKind::Group { .. }
                     | ConversationRowKind::Skill { .. }
                     | ConversationRowKind::Shell { .. }
                     | ConversationRowKind::Compaction { .. }
@@ -12475,6 +12585,75 @@ fn event_row(
     block.on_press_with(Mods::ALT, move |s: &mut State, tx: &mut Tx| {
         set_focused_message(s, tx, focus_target.clone());
     })
+}
+
+fn step_part_body(part: &MessageContent) -> Option<String> {
+    match part.kind {
+        ContentKind::Reasoning => Some(part.text.clone().unwrap_or_default()),
+        ContentKind::Tool => Some(tool_markdown(part)),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_drawer(
+    s: &State,
+    key: String,
+    part_ref: PartRef,
+    part: &MessageContent,
+    open: bool,
+    l: Look,
+    width: f32,
+    markdown_images: &MarkdownImageLookup,
+    focused: bool,
+    inspected: Option<&TextEdit>,
+) -> Option<El> {
+    match part.kind {
+        ContentKind::Reasoning => {
+            let body = part.text.clone().unwrap_or_default();
+            Some(drawer(
+                key,
+                "Thinking".to_owned(),
+                open,
+                AgentStepKind::Thinking,
+                l,
+                width,
+                s.settings.markdown,
+                markdown_images,
+                None,
+                focused,
+                inspected,
+                move || body,
+            ))
+        }
+        ContentKind::Tool => {
+            let label = tool_label(part);
+            let kind = part_step_kind(part);
+            let image_keys = read_image_keys(
+                &s.messages[part_ref.message].id,
+                part_ref.part,
+                part,
+            );
+            let extra = (!image_keys.is_empty())
+                .then(|| image_thumbnails(s, l, &key, &image_keys, false));
+            let body = tool_markdown(part);
+            Some(drawer(
+                key,
+                label,
+                open,
+                kind,
+                l,
+                width,
+                s.settings.markdown,
+                markdown_images,
+                extra,
+                focused,
+                inspected,
+                move || body,
+            ))
+        }
+        _ => None,
+    }
 }
 
 fn conversation_row(
@@ -12751,6 +12930,33 @@ fn conversation_row(
                 )
             })
             .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
+        ConversationRowKind::Step {
+            message,
+            part: part_index,
+        } => {
+            let open = s.open_blocks.contains(&descriptor.key) || row_inspected;
+            s.messages
+                .get(*message)
+                .and_then(|message| message.content.get(*part_index))
+                .and_then(|part| {
+                    step_drawer(
+                        s,
+                        descriptor.key.clone(),
+                        PartRef {
+                            message: *message,
+                            part: *part_index,
+                        },
+                        part,
+                        open,
+                        l,
+                        width,
+                        markdown_images,
+                        row_focused,
+                        row_inspected.then_some(&s.inspect_edit),
+                    )
+                })
+                .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key)))
+        }
         ConversationRowKind::Group { parts, label } => {
             let open = s.open_blocks.contains(&descriptor.key) || row_inspected;
             let contents: Vec<&MessageContent> = parts
@@ -12762,26 +12968,33 @@ fn conversation_row(
                 })
                 .collect();
             let group_kind = group_step_kind(&contents);
-            let header = drawer_header(
-                &descriptor.key,
-                label.clone(),
-                open,
-                group_kind,
-                l,
-                row_focused,
-            );
-            let mut block = col().w_full().min_w(0.0).gap(4.0).child(header);
+            let header = drawer_header(&descriptor.key, label.clone(), open, group_kind, l);
+            let mut block =
+                drawer_surface(descriptor.key.clone(), group_kind, l).child(header);
+            if row_inspected || open {
+                block = block.child(drawer_divider(group_kind, l));
+            }
             if row_inspected {
                 block = block.child(
                     col()
                         .w_full()
                         .min_w(0.0)
-                        .padding(8.0)
+                        .pl(DRAWER_BODY_INDENT)
+                        .pr(12.0)
+                        .pt(2.0)
+                        .pb(12.0)
                         .child(inspect_field(&s.inspect_edit, l)),
                 );
             } else if open {
-                let step_width = (width - 16.0).max(100.0);
-                let mut steps = col().w_full().min_w(0.0).gap(4.0).padding(8.0);
+                let step_width = (width - DRAWER_BODY_INDENT - 12.0).max(100.0);
+                let mut steps = col()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(4.0)
+                    .pl(DRAWER_BODY_INDENT)
+                    .pr(12.0)
+                    .pt(2.0)
+                    .pb(10.0);
                 for (index, part_ref) in parts.iter().enumerate() {
                     let Some(part) = s
                         .messages
@@ -12794,53 +13007,25 @@ fn conversation_row(
                     let step_open = s.open_blocks.contains(&step_key);
                     let step_focused = s.focused_target.as_deref() == Some(step_key.as_str());
                     let step_inspected = s.inspect_target.as_deref() == Some(step_key.as_str());
-                    match part.kind {
-                        ContentKind::Reasoning => {
-                            let body = part.text.clone();
-                            steps = steps.child(drawer(
-                                step_key,
-                                "Thinking".to_owned(),
-                                step_open,
-                                AgentStepKind::Thinking,
-                                l,
-                                step_width,
-                                s.settings.markdown,
-                                markdown_images,
-                                None,
-                                step_focused,
-                                step_inspected.then_some(&s.inspect_edit),
-                                move || body.unwrap_or_default(),
-                            ));
-                        }
-                        ContentKind::Tool => {
-                            let label = tool_label(part);
-                            let kind = part_step_kind(part);
-                            let image_keys = read_image_keys(
-                                &s.messages[part_ref.message].id,
-                                part_ref.part,
-                                part,
-                            );
-                            let extra = (!image_keys.is_empty())
-                                .then(|| image_thumbnails(s, l, &step_key, &image_keys, false));
-                            steps = steps.child(drawer(
-                                step_key,
-                                label,
-                                step_open,
-                                kind,
-                                l,
-                                step_width,
-                                s.settings.markdown,
-                                markdown_images,
-                                extra,
-                                step_focused,
-                                step_inspected.then_some(&s.inspect_edit),
-                                || tool_markdown(part),
-                            ));
-                        }
-                        _ => {}
+                    if let Some(step) = step_drawer(
+                        s,
+                        step_key,
+                        *part_ref,
+                        part,
+                        step_open,
+                        l,
+                        step_width,
+                        markdown_images,
+                        step_focused,
+                        step_inspected.then_some(&s.inspect_edit),
+                    ) {
+                        steps = steps.child(step);
                     }
                 }
                 block = block.child(steps);
+            }
+            if row_focused {
+                block = block.child(focus_ring_overlay(&descriptor.key, 8.0, l));
             }
             block
         }
@@ -13128,6 +13313,7 @@ fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             ShortcutAction::FindInSession => open_find_dialog(s, "", tx),
             ShortcutAction::OpenTimeline => open_timeline(s),
             ShortcutAction::OpenSessionMenu => open_session_menu(s),
+            ShortcutAction::InterruptSession => interrupt_current_session(s),
         }
         return true;
     }
@@ -15215,26 +15401,35 @@ fn find_results(messages: &[SessionMessage], query: &str) -> Vec<FindResult> {
             continue;
         }
         let title = match &descriptor.kind {
-            ConversationRowKind::User { .. } => "You",
+            ConversationRowKind::User { .. } => "You".to_owned(),
             ConversationRowKind::AssistantText { .. }
-            | ConversationRowKind::AssistantOther { .. } => "Assistant",
-            ConversationRowKind::Group { label, .. } => label.as_str(),
-            ConversationRowKind::Synthetic { .. } => "Synthetic",
-            ConversationRowKind::System { .. } => "System",
-            ConversationRowKind::Skill { .. } => "Skill",
-            ConversationRowKind::Shell { .. } => "Shell",
-            ConversationRowKind::AgentSwitched { .. } => "Agent",
-            ConversationRowKind::ModelSwitched { .. } => "Model",
-            ConversationRowKind::LocationSwitched { .. } => "Location",
-            ConversationRowKind::Compaction { .. } => "Compaction",
-            ConversationRowKind::Idle { .. } => "Turn",
-            ConversationRowKind::Other { .. } => "Message",
+            | ConversationRowKind::AssistantOther { .. } => "Assistant".to_owned(),
+            ConversationRowKind::Step { message, part } => messages
+                .get(*message)
+                .and_then(|message| message.content.get(*part))
+                .map(|part| match part.kind {
+                    ContentKind::Reasoning => "Thinking".to_owned(),
+                    ContentKind::Tool => tool_label(part),
+                    _ => "Step".to_owned(),
+                })
+                .unwrap_or_else(|| "Step".to_owned()),
+            ConversationRowKind::Group { label, .. } => label.clone(),
+            ConversationRowKind::Synthetic { .. } => "Synthetic".to_owned(),
+            ConversationRowKind::System { .. } => "System".to_owned(),
+            ConversationRowKind::Skill { .. } => "Skill".to_owned(),
+            ConversationRowKind::Shell { .. } => "Shell".to_owned(),
+            ConversationRowKind::AgentSwitched { .. } => "Agent".to_owned(),
+            ConversationRowKind::ModelSwitched { .. } => "Model".to_owned(),
+            ConversationRowKind::LocationSwitched { .. } => "Location".to_owned(),
+            ConversationRowKind::Compaction { .. } => "Compaction".to_owned(),
+            ConversationRowKind::Idle { .. } => "Turn".to_owned(),
+            ConversationRowKind::Other { .. } => "Message".to_owned(),
             ConversationRowKind::Images { .. } => continue,
         };
         let collapsed = collapse_text(&body);
         results.push(FindResult {
             target: descriptor.key,
-            title: title.to_owned(),
+            title,
             snippet: truncate_chars(&collapsed, 180),
         });
         if results.len() >= 100 {
