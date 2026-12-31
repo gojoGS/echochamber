@@ -1295,6 +1295,25 @@ mod tests {
         rt.update(|s, _| s.pending.clear());
         rt.frame(0.0);
         assert!(rt.find("sync-conveyor").is_none());
+
+        // The open conversation also shows a blinking working marker while the agent runs.
+        assert!(rt.find("agent-working").is_none());
+        rt.update(|s, _| s.running.push(test_session("session-1", "Mobile chat")));
+        rt.frame(0.0);
+        assert!(rt.find("agent-working").is_some());
+        let dot = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("agent-working-dot"))
+            .expect("mobile agent working dot");
+        assert!(dot.loop_phase.is_some());
+        let (working, _) = rt
+            .presented("agent-working")
+            .expect("mobile agent working indicator");
+        let (shell, _) = rt
+            .presented("composer-shell")
+            .expect("mobile composer shell");
+        assert!(working[1] + working[3] <= shell[1] + 0.5);
     }
 
     #[test]

@@ -1803,6 +1803,46 @@ fn headless_composer_attachments_send_icon_and_sync_conveyor() {
 }
 
 #[test]
+fn headless_conversation_shows_agent_working_indicator() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1000.0, 1200.0));
+    seed_conversation(&mut rt);
+    rt.update(|s, _| {
+        s.pending.clear();
+        s.running.clear();
+    });
+    rt.frame(0.0);
+    assert!(rt.find("agent-working").is_none());
+
+    rt.update(|s, _| s.running.push(session("s1", "Headless chat")));
+    rt.frame(0.0);
+    assert!(rt.find("agent-working").is_some());
+    let (working, _) = rt.presented("agent-working").expect("agent working indicator");
+    let (messages, _) = rt.presented("messages-scroll").expect("messages view");
+    let (shell, _) = rt.presented("composer-shell").expect("composer shell");
+    assert!(
+        working[1] >= messages[1] + messages[3] - 0.5,
+        "working indicator sits below the conversation"
+    );
+    assert!(
+        working[1] + working[3] <= shell[1] + 0.5,
+        "working indicator sits above the composer"
+    );
+    let dot = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("agent-working-dot"))
+        .expect("agent working dot");
+    assert!(dot.loop_phase.is_some(), "working dot blinks");
+
+    // Another session running does not mark the open conversation as working.
+    rt.update(|s, _| s.running = vec![session("s2", "Other chat")]);
+    rt.frame(0.0);
+    assert!(rt.find("agent-working").is_none());
+}
+
+#[test]
 fn headless_composer_buffers_are_per_session() {
     let _lock = lock();
     let _config = TestConfig::new();

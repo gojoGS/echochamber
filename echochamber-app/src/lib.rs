@@ -8314,6 +8314,32 @@ fn status_dot_spacer() -> El {
     el().size(8.0, 8.0).a11y_hidden()
 }
 
+fn session_is_running(s: &State, session_id: &str) -> bool {
+    s.running.iter().any(|session| session.id == session_id)
+}
+
+fn agent_working_indicator(l: Look, compact: bool) -> El {
+    let t = l.theme.t;
+    row()
+        .key("agent-working")
+        .role("status")
+        .label("Agent is working")
+        .w_full()
+        .min_w(0.0)
+        .px(if compact { 12.0 } else { 24.0 })
+        .pb(6.0)
+        .gap(8.0)
+        .center_y()
+        .child(running_status_dot(l).key("agent-working-dot"))
+        .child(
+            text("Agent is working…")
+                .key("agent-working-label")
+                .font(l.styles.ui_label)
+                .color(t.text_secondary)
+                .max_lines(1),
+        )
+}
+
 fn session_dot(running: bool, l: Look) -> El {
     if running {
         running_status_dot(l)
@@ -15116,8 +15142,11 @@ fn session_view(s: &State, session_id: &str, l: Look, width: f32, compact: bool)
                 .child(close),
         );
     }
-    root.child(messages_view(s, l, width))
-        .child(composer(s, l, compact))
+    root = root.child(messages_view(s, l, width));
+    if session_is_running(s, session_id) {
+        root = root.child(agent_working_indicator(l, compact));
+    }
+    root.child(composer(s, l, compact))
 }
 
 fn settings_kit(l: Look) -> rune_kit::Kit {
