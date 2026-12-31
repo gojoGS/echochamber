@@ -2510,6 +2510,8 @@ struct State {
     theme_files: Vec<ThemeFile>,
     settings_error: Option<String>,
     show_settings: bool,
+    command_palette_open: bool,
+    command_palette_selected: usize,
     popup_menu: Option<PopupMenuRequest>,
     notice: Option<String>,
     session_menu_open: bool,
@@ -2665,6 +2667,8 @@ impl State {
             theme_files: discover_theme_files(),
             settings_error,
             show_settings: false,
+            command_palette_open: false,
+            command_palette_selected: 0,
             popup_menu: None,
             notice: None,
             session_menu_open: false,
@@ -7455,6 +7459,8 @@ fn toggle_project(s: &mut State, project_id: String) {
 }
 
 fn close_session_dialogs(s: &mut State) {
+    s.command_palette_open = false;
+    s.command_palette_selected = 0;
     s.session_menu_open = false;
     s.fork_dialog_open = false;
     s.timeline_open = false;
@@ -7480,7 +7486,8 @@ fn close_session_dialogs(s: &mut State) {
 }
 
 fn session_modal_open(s: &State) -> bool {
-    s.session_menu_open
+    s.command_palette_open
+        || s.session_menu_open
         || s.fork_dialog_open
         || s.timeline_open
         || s.rename_open
@@ -13877,7 +13884,117 @@ fn scroll_messages_half(s: &State, tx: &mut Tx, direction: f32) {
     tx.scroll_to_y("messages-scroll", target);
 }
 
+fn execute_shortcut_action(s: &mut State, action: ShortcutAction, tx: &mut Tx) -> bool {
+    match action {
+        ShortcutAction::SendMessage => send_prompt(s, tx),
+        ShortcutAction::FocusConversation => focus_conversation(s, tx),
+        ShortcutAction::FocusComposer => {
+            clear_inspect(s);
+            s.focused_target = None;
+            tx.focus("composer", true);
+        }
+        ShortcutAction::ScrollHalfDown => scroll_messages_half(s, tx, 1.0),
+        ShortcutAction::ScrollHalfUp => scroll_messages_half(s, tx, -1.0),
+        ShortcutAction::ScrollBottom => tx.scroll_to_bottom_instant("messages-scroll"),
+        ShortcutAction::ScrollTop => tx.scroll_to_y("messages-scroll", 0.0),
+        ShortcutAction::NextMessage => focus_message_by_delta(s, tx, 1),
+        ShortcutAction::PreviousMessage => focus_message_by_delta(s, tx, -1),
+        ShortcutAction::FirstMessage => focus_first_message(s, tx),
+        ShortcutAction::LastMessage => focus_last_message(s, tx),
+        ShortcutAction::ExpandMessage => expand_focused_message(s, tx),
+        ShortcutAction::CollapseMessage => collapse_focused_message(s, tx),
+        ShortcutAction::CopyMessage => {
+            if !copy_focused_message(s, tx) {
+                return false;
+            }
+        }
+        ShortcutAction::InspectMessage => toggle_inspect_focused(s, tx),
+        ShortcutAction::QuoteMessage => quote_selected_or_focused(s, tx),
+        ShortcutAction::NewSession => new_session(s, ""),
+        ShortcutAction::ForkSession => fork_focused_or_session(s),
+        ShortcutAction::UndoMessage => stage_undo(s),
+        ShortcutAction::RedoMessage => clear_redo(s),
+        ShortcutAction::CompactSession => compact_current(s),
+        ShortcutAction::RenameSession => open_rename_dialog(s, tx),
+        ShortcutAction::FindInSession => open_find_dialog(s, "", tx),
+        ShortcutAction::OpenTimeline => open_timeline(s),
+        ShortcutAction::OpenSessionMenu => open_session_menu(s),
+        ShortcutAction::InterruptSession => interrupt_current_session(s),
+    }
+    true
+}
+
+fn close_command_palette(s: &mut State) {
+    s.command_palette_open = false;
+    s.command_palette_selected = 0;
+}
+
+fn open_command_palette(s: &mut State, tx: &mut Tx) {
+    s.autocomplete.close_popup();
+    s.session_options.close_popup();
+    s.attachment_menu_open = false;
+    s.popup_menu = None;
+    clear_inspect(s);
+    s.command_palette_open = true;
+    s.command_palette_selected = 0;
+    tx.focus_when_shown("command-palette-item-0", true);
+}
+
+fn move_command_palette_selection(s: &mut State, tx: &mut Tx, delta: isize) {
+    let count = ShortcutAction::COUNT;
+    let current = s.command_palette_selected.min(count - 1);
+    let next = if delta > 0 {
+        (current + 1) % count
+    } else if current == 0 {
+        count - 1
+    } else {
+        current - 1
+    };
+    s.command_palette_selected = next;
+    let key = format!("command-palette-item-{next}");
+    tx.focus(key.clone(), false);
+    tx.scroll_center_unless_visible_in_instant("command-palette-list", key);
+}
+
+fn activate_command_palette_action(s: &mut State, action: ShortcutAction, tx: &mut Tx) {
+    close_command_palette(s);
+    close_autocomplete(s);
+    if !execute_shortcut_action(s, action, tx) {
+        tx.focus("composer", true);
+    }
+}
+
+fn handle_command_palette_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    let plain = event.mods.is_empty();
+    if plain && event.key == Key::Escape {
+        close_command_palette(s);
+        tx.focus("composer", true);
+        return true;
+    }
+    if is_ctrl_letter(event, 'p') {
+        close_command_palette(s);
+        tx.focus("composer", true);
+        return true;
+    }
+    if plain && (event.key == Key::Down || event.key == Key::Up) {
+        let delta = if event.key == Key::Down { 1 } else { -1 };
+        move_command_palette_selection(s, tx, delta);
+        return true;
+    }
+    if plain && event.key == Key::Enter {
+        let index = s.command_palette_selected.min(ShortcutAction::COUNT - 1);
+        let action = ShortcutAction::ALL[index];
+        activate_command_palette_action(s, action, tx);
+        return true;
+    }
+    // Keep other keys from reaching shortcuts or controls behind the palette.
+    true
+}
+
 fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.command_palette_open {
+        return handle_command_palette_key(s, event, tx);
+    }
     if s.show_settings
         || s.image_overlay.is_some()
         || s.media_grid_open
@@ -13912,6 +14029,10 @@ fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.autocomplete.trigger.is_some() && handle_autocomplete_key(s, event) {
         return true;
     }
+    if is_ctrl_letter(event, 'p') {
+        open_command_palette(s, tx);
+        return true;
+    }
     for action in ShortcutAction::ALL {
         let matched = s.compiled_shortcuts[action.index()]
             .as_ref()
@@ -13922,41 +14043,8 @@ fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         if action != ShortcutAction::SendMessage {
             close_autocomplete(s);
         }
-        match action {
-            ShortcutAction::SendMessage => send_prompt(s, tx),
-            ShortcutAction::FocusConversation => focus_conversation(s, tx),
-            ShortcutAction::FocusComposer => {
-                clear_inspect(s);
-                s.focused_target = None;
-                tx.focus("composer", true);
-            }
-            ShortcutAction::ScrollHalfDown => scroll_messages_half(s, tx, 1.0),
-            ShortcutAction::ScrollHalfUp => scroll_messages_half(s, tx, -1.0),
-            ShortcutAction::ScrollBottom => tx.scroll_to_bottom_instant("messages-scroll"),
-            ShortcutAction::ScrollTop => tx.scroll_to_y("messages-scroll", 0.0),
-            ShortcutAction::NextMessage => focus_message_by_delta(s, tx, 1),
-            ShortcutAction::PreviousMessage => focus_message_by_delta(s, tx, -1),
-            ShortcutAction::FirstMessage => focus_first_message(s, tx),
-            ShortcutAction::LastMessage => focus_last_message(s, tx),
-            ShortcutAction::ExpandMessage => expand_focused_message(s, tx),
-            ShortcutAction::CollapseMessage => collapse_focused_message(s, tx),
-            ShortcutAction::CopyMessage => {
-                if !copy_focused_message(s, tx) {
-                    return false;
-                }
-            }
-            ShortcutAction::InspectMessage => toggle_inspect_focused(s, tx),
-            ShortcutAction::QuoteMessage => quote_selected_or_focused(s, tx),
-            ShortcutAction::NewSession => new_session(s, ""),
-            ShortcutAction::ForkSession => fork_focused_or_session(s),
-            ShortcutAction::UndoMessage => stage_undo(s),
-            ShortcutAction::RedoMessage => clear_redo(s),
-            ShortcutAction::CompactSession => compact_current(s),
-            ShortcutAction::RenameSession => open_rename_dialog(s, tx),
-            ShortcutAction::FindInSession => open_find_dialog(s, "", tx),
-            ShortcutAction::OpenTimeline => open_timeline(s),
-            ShortcutAction::OpenSessionMenu => open_session_menu(s),
-            ShortcutAction::InterruptSession => interrupt_current_session(s),
+        if !execute_shortcut_action(s, action, tx) {
+            return false;
         }
         return true;
     }
@@ -17394,7 +17482,141 @@ fn session_menu_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
     Some(root)
 }
 
+fn command_palette_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
+    if !s.command_palette_open {
+        return None;
+    }
+    let t = l.theme.t;
+    let selected = s
+        .command_palette_selected
+        .min(ShortcutAction::COUNT.saturating_sub(1));
+    let panel_width = (ww - 48.0).max(280.0).min(480.0);
+    let panel_height = (ShortcutAction::COUNT as f32 * 34.0 + 12.0)
+        .min((wh - 120.0).max(160.0))
+        .min(560.0);
+    let x = ((ww - panel_width) * 0.5).max(16.0);
+    let y = (wh * 0.10).max(16.0);
+    let mut root = el()
+        .key("command-palette-overlay")
+        .role("dialog")
+        .label("Command palette")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .focusable(true)
+        .no_focus_ring()
+        .instant_changes()
+        .transition(Transition::none())
+        .modal_tx(true, |s: &mut State, _| close_command_palette(s));
+    root = root.child(
+        el().key("command-palette-backdrop")
+            .absolute(0.0, 0.0)
+            .w(ww)
+            .h(wh)
+            .fill(Color::BLACK.alpha(0.35))
+            .on_background_press(|s: &mut State, tx: &mut Tx| {
+                close_command_palette(s);
+                tx.focus("composer", true);
+            })
+            .transition(Transition::none()),
+    );
+    let mut list = col()
+        .key("command-palette-list")
+        .w_full()
+        .min_w(0.0)
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default());
+    for (index, action) in ShortcutAction::ALL.iter().copied().enumerate() {
+        let keybind = s.compiled_shortcuts[action.index()]
+            .as_ref()
+            .map(Keybind::label)
+            .filter(|label| !label.is_empty());
+        let label = match &keybind {
+            Some(keybind) => format!("{} · {keybind}", action.label()),
+            None => action.label().to_owned(),
+        };
+        let focus_key = format!("command-palette-item-{index}");
+        let mut item = row()
+            .key(focus_key.clone())
+            .role("button")
+            .label(label)
+            .w_full()
+            .min_w(0.0)
+            .min_h(32.0)
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .fill(if index == selected {
+                t.hover
+            } else {
+                Color::TRANSPARENT
+            })
+            .focusable(true)
+            .preserve_focus_on_press(true)
+            .hit()
+            .child(
+                text(action.label())
+                    .font(l.styles.ui_body)
+                    .color(t.text)
+                    .max_lines(1)
+                    .truncate(),
+            )
+            .child(el().grow(1.0));
+        if let Some(keybind) = keybind {
+            item = item.child(
+                text(keybind)
+                    .font(l.styles.ui_label)
+                    .color(t.text_secondary)
+                    .max_lines(1),
+            );
+        }
+        item = item
+            .on_focus_change(move |s: &mut State, focused, _tx| {
+                if focused && s.command_palette_open {
+                    s.command_palette_selected = index;
+                }
+            })
+            .on_hover_change(move |s: &mut State, hovered, tx| {
+                if hovered && s.command_palette_open && s.command_palette_selected != index {
+                    s.command_palette_selected = index;
+                    tx.focus(format!("command-palette-item-{index}"), false);
+                }
+            })
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                activate_command_palette_action(s, action, tx);
+            });
+        list = list.child(item);
+    }
+    let panel = col()
+        .key("command-palette")
+        .role("dialog")
+        .label("Command palette")
+        .absolute(x, y)
+        .w(panel_width)
+        .h(panel_height)
+        .min_w(0.0)
+        .min_h(0.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(10.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(8.0, 24.0, t.shadow)
+        .shadow(0.0, 1.0, t.edge)
+        .preserve_focus_on_press(true)
+        .hit()
+        .on_background_press(|_: &mut State, _: &mut Tx| {})
+        .child(list);
+    root = root.child(panel);
+    Some(root)
+}
+
 fn session_dialog_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
+    if let Some(overlay) = command_palette_overlay(s, l, ww, wh) {
+        return Some(overlay);
+    }
     if let Some(overlay) = rename_overlay(s, l, ww, wh) {
         return Some(overlay);
     }

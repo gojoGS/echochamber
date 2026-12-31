@@ -6365,3 +6365,64 @@ fn headless_code_execution_extracts_and_highlights_code() {
     assert!(!rendered.contains("\"code\""));
 }
 
+
+#[test]
+fn headless_command_palette_lists_actions_navigates_and_executes() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1000.0, 900.0));
+    seed_conversation(&mut rt);
+    rt.update(|s, _| s.pending.clear());
+
+    // Ctrl+P opens the palette focused on the first action.
+    ctrl(&mut rt, Key::Command('p'));
+    assert!(rt.state.command_palette_open);
+    assert!(rt.find("command-palette").is_some());
+    assert_eq!(rt.state.command_palette_selected, 0);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("command-palette-item-0")
+    );
+    assert!(rt.find(&format!("command-palette-item-{}", ShortcutAction::COUNT - 1)).is_some());
+
+    // Arrow keys traverse the list and move focus with the selection.
+    key(&mut rt, Key::Down, Mods::default());
+    assert_eq!(rt.state.command_palette_selected, 1);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("command-palette-item-1")
+    );
+    key(&mut rt, Key::Up, Mods::default());
+    assert_eq!(rt.state.command_palette_selected, 0);
+
+    // Hovering with the mouse selects the hovered action.
+    let (item_rect, _) = rt
+        .presented("command-palette-item-2")
+        .expect("palette item 2");
+    rt.pointer_move(item_rect[0] + 4.0, item_rect[1] + item_rect[3] * 0.5);
+    rt.frame(0.0);
+    assert_eq!(rt.state.command_palette_selected, 2);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("command-palette-item-2")
+    );
+
+    // Enter executes the selected action and closes the palette.
+    key(&mut rt, Key::Up, Mods::default());
+    key(&mut rt, Key::Enter, Mods::default());
+    assert!(!rt.state.command_palette_open);
+    assert_eq!(rt.state.focused_target.as_deref(), Some("a2:0"));
+
+    // Clicking an item also executes it.
+    ctrl(&mut rt, Key::Command('p'));
+    rt.click("command-palette-item-2");
+    rt.frame(0.0);
+    assert!(!rt.state.command_palette_open);
+    assert_eq!(focused_key(&rt).as_deref(), Some("composer"));
+
+    // Escape dismisses without running anything.
+    ctrl(&mut rt, Key::Command('p'));
+    key(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.command_palette_open);
+    assert!(rt.find("command-palette").is_none());
+}
