@@ -377,6 +377,9 @@ fn headless_pair_overlay_shows_qr_and_closes() {
     rt.update(|s, _| s.set_server_credentials(credentials.clone()));
     rt.frame(0.0);
 
+    assert!(rt.find("pair-button").is_none());
+    rt.click("settings-nav");
+    assert!(rt.state.show_settings);
     assert!(rt.find("pair-button").is_some());
     rt.click("pair-button");
     assert!(rt.state.show_pair);
@@ -579,6 +582,252 @@ fn headless_projects_sort_by_activity_and_pin_through_context_menu() {
     let mut reloaded = runtime((900.0, 1000.0));
     reloaded.frame(0.0);
     assert_eq!(reloaded.state.settings.pinned_projects, ["p1"]);
+}
+
+#[test]
+fn headless_project_archive_menu_moves_project_to_archived_section() {
+    let _lock = lock();
+    let config = TestConfig::new();
+    let mut rt = runtime((900.0, 1200.0));
+    let mut session_meta = HashMap::new();
+    session_meta.insert(
+        "s1".to_owned(),
+        SessionMeta {
+            project_id: "p1".to_owned(),
+            title: Some("Alpha chat".to_owned()),
+            idle: Some(100.0),
+            viewed: None,
+            archived: false,
+        },
+    );
+    rt.update(|s, _| {
+        s.projects.clear();
+        s.expanded_projects.clear();
+        s.archived_open = false;
+        s.settings.pinned_projects = vec!["p1".to_owned()];
+        s.settings.archived_projects.clear();
+        s.session_meta.clear();
+        s.unread_projects.clear();
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Alpha chat"));
+        s.composer = TextEdit::new("alpha draft");
+        s.composer_buffers.clear();
+        s.pending.clear();
+    });
+    deliver(
+        &mut rt,
+        Request::Projects,
+        Ok(Payload::Projects {
+            projects: vec![project("p1", "Alpha"), project("p2", "Beta")],
+            latest_finished: HashMap::new(),
+            session_meta,
+        }),
+    );
+    assert!(rt.find("project-p1").is_some());
+    assert!(rt.find("catch-up-session-s1").is_some());
+    assert!(rt.find("archived-section-toggle").is_some());
+    assert!(!rt.state.archived_open);
+    assert!(rt.find("archived-project-p1").is_none());
+
+    right_click(&mut rt, "project-p1");
+    assert!(rt.find("context-menu-item-archive-project").is_some());
+    assert!(rt.find("context-menu-item-delete-project").is_none());
+    rt.click("context-menu-item-archive-project");
+    rt.frame(0.0);
+
+    assert!(rt.find("project-p1").is_none());
+    assert!(rt.find("project-p2").is_some());
+    assert!(rt.find("catch-up-session-s1").is_none());
+    assert_eq!(rt.state.settings.archived_projects, ["p1"]);
+    assert_eq!(
+        config.settings()["archived_projects"],
+        serde_json::json!(["p1"])
+    );
+    assert!(rt.state.settings.pinned_projects.is_empty());
+    assert!(rt.state.open_session.is_none());
+    assert!(rt.state.composer.text.is_empty());
+    assert!(
+        !rt.state
+            .pending
+            .values()
+            .any(|request| matches!(request, Request::DeleteSession { .. })),
+        "project archive must not delete server sessions"
+    );
+    assert!(rt.find("archived-project-p1").is_none());
+
+    // The archived section is closed by default; opening it reveals the archived project.
+    rt.click("archived-section-toggle");
+    rt.frame(0.0);
+    assert!(rt.state.archived_open);
+    assert!(rt.find("archived-project-p1").is_some());
+    assert!(rt.find("project-p2").is_some());
+
+    // Refreshing projects keeps the project in the archived section and out of active Projects.
+    let mut session_meta = HashMap::new();
+    session_meta.insert(
+        "s1".to_owned(),
+        SessionMeta {
+            project_id: "p1".to_owned(),
+            title: Some("Alpha chat".to_owned()),
+            idle: Some(100.0),
+            viewed: None,
+            archived: false,
+        },
+    );
+    deliver(
+        &mut rt,
+        Request::Projects,
+        Ok(Payload::Projects {
+            projects: vec![project("p1", "Alpha"), project("p2", "Beta")],
+            latest_finished: HashMap::new(),
+            session_meta,
+        }),
+    );
+    assert!(rt.find("project-p1").is_none());
+    assert!(rt.find("archived-project-p1").is_some());
+    assert!(rt.find("project-p2").is_some());
+    assert!(rt.find("catch-up-session-s1").is_none());
+
+    // Using the project again brings it back into active Projects.
+    rt.update(|s, _| s.pending.clear());
+    deliver_event(
+        &mut rt,
+        server_event(
+            "evt-project-reuse",
+            "session.created",
+            serde_json::json!({ "sessionID": "s2", "projectID": "p1" }),
+        ),
+    );
+    assert!(rt.state.settings.archived_projects.is_empty());
+    assert_eq!(
+        config.settings()["archived_projects"],
+        serde_json::json!([])
+    );
+    rt.frame(0.0);
+    assert!(rt.find("project-p1").is_some());
+    assert!(rt.find("archived-project-p1").is_none());
+}
+
+#[test]
+fn headless_session_archive_moves_to_archived_section_and_unarchives() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((900.0, 1200.0));
+    rt.update(|s, _| {
+        s.projects = vec![project("p1", "Alpha")];
+        s.expanded_projects.clear();
+        s.expanded_projects.insert("p1".to_owned());
+        s.archived_open = true;
+        s.settings.archived_projects.clear();
+        s.session_meta.clear();
+        s.unread_projects.clear();
+        s.project_sessions.clear();
+        s.project_worktrees.clear();
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Alpha chat"));
+        s.composer = TextEdit::new("draft");
+        s.composer_buffers.clear();
+        s.pending.clear();
+    });
+    let mut session_meta = HashMap::new();
+    session_meta.insert(
+        "s1".to_owned(),
+        SessionMeta {
+            project_id: "p1".to_owned(),
+            title: Some("Alpha chat".to_owned()),
+            idle: Some(100.0),
+            viewed: None,
+            archived: false,
+        },
+    );
+    deliver(
+        &mut rt,
+        Request::Projects,
+        Ok(Payload::Projects {
+            projects: vec![project("p1", "Alpha")],
+            latest_finished: HashMap::new(),
+            session_meta,
+        }),
+    );
+    deliver(
+        &mut rt,
+        Request::ProjectSessions {
+            project_id: "p1".to_owned(),
+            directory: "/tmp/p1".to_owned(),
+        },
+        Ok(Payload::ProjectSessions {
+            project_id: "p1".to_owned(),
+            sessions: vec![ProjectSession {
+                session: session("s1", "Alpha chat"),
+                latest_user: None,
+            }],
+        }),
+    );
+    deliver(
+        &mut rt,
+        Request::ProjectWorktrees {
+            project_id: "p1".to_owned(),
+        },
+        Ok(Payload::ProjectWorktrees {
+            project_id: "p1".to_owned(),
+            worktrees: Vec::new(),
+        }),
+    );
+    assert!(rt.find("project-session-p1-s1").is_some());
+    assert!(rt.find("archived-session-s1").is_none());
+
+    right_click(&mut rt, "project-session-p1-s1");
+    assert!(rt.find("context-menu-item-archive-session").is_some());
+    rt.click("context-menu-item-archive-session");
+    rt.frame(0.0);
+    assert!(rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::SetSessionArchived {
+            session,
+            archived: true
+        } if session == "s1"
+    )));
+    deliver(
+        &mut rt,
+        Request::SetSessionArchived {
+            session: "s1".to_owned(),
+            archived: true,
+        },
+        Ok(Payload::SessionArchiveUpdated {
+            session_id: "s1".to_owned(),
+            archived: true,
+        }),
+    );
+    rt.update(|s, _| s.pending.clear());
+    assert!(rt.find("project-session-p1-s1").is_none());
+    assert!(rt.find("archived-session-s1").is_some());
+    assert!(rt.state.open_session.is_none());
+    assert_eq!(
+        rt.state.composer_buffers.get("s1").map(|b| b.edit.text.as_str()),
+        Some("draft")
+    );
+    assert!(rt.state.session_meta.get("s1").is_some_and(|meta| meta.archived));
+
+    // Unarchive from the archived row puts the session back into its project.
+    right_click(&mut rt, "archived-session-s1");
+    assert!(rt.find("context-menu-item-unarchive-session").is_some());
+    rt.click("context-menu-item-unarchive-session");
+    rt.frame(0.0);
+    deliver(
+        &mut rt,
+        Request::SetSessionArchived {
+            session: "s1".to_owned(),
+            archived: false,
+        },
+        Ok(Payload::SessionArchiveUpdated {
+            session_id: "s1".to_owned(),
+            archived: false,
+        }),
+    );
+    rt.update(|s, _| s.pending.clear());
+    assert!(rt.find("archived-session-s1").is_none());
+    assert!(rt.find("project-session-p1-s1").is_some());
+    assert!(rt.state.session_meta.get("s1").is_some_and(|meta| !meta.archived));
 }
 
 fn paste_text(rt: &mut Runtime<State>, text: &str) {
@@ -3007,6 +3256,7 @@ fn headless_collapsed_project_underlines_unread_sessions() {
             title: Some("Unread chat".to_owned()),
             idle: Some(2.0),
             viewed: Some(1.0),
+            archived: false,
         },
     );
     deliver(
@@ -3087,6 +3337,7 @@ fn headless_catch_up_lists_unread_finished_sessions_between_running_and_projects
                 title: Some(title.to_owned()),
                 idle,
                 viewed,
+                archived: false,
             },
         );
     }
@@ -3147,6 +3398,7 @@ fn headless_catch_up_lists_unread_finished_sessions_between_running_and_projects
                 title: Some("Fresh result".to_owned()),
                 idle: None,
                 viewed: None,
+                archived: false,
             },
         );
     });
@@ -3193,6 +3445,7 @@ fn headless_execution_finish_marks_unread_in_catch_up_and_collapsed_project() {
                 title: Some("Finished chat".to_owned()),
                 idle: Some(100.0),
                 viewed: Some(100.0),
+                archived: false,
             },
         );
     });

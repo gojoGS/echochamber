@@ -640,6 +640,10 @@ enum Request {
     DeleteSession {
         session: String,
     },
+    SetSessionArchived {
+        session: String,
+        archived: bool,
+    },
     RenameSession {
         session: String,
         title: String,
@@ -1242,6 +1246,7 @@ struct AppSettings {
     mono_font: Option<String>,
     shortcuts: Shortcuts,
     pinned_projects: Vec<String>,
+    archived_projects: Vec<String>,
     favorite_models: Vec<String>,
 }
 
@@ -1262,6 +1267,7 @@ impl Default for AppSettings {
             mono_font: None,
             shortcuts: Shortcuts::default(),
             pinned_projects: Vec::new(),
+            archived_projects: Vec::new(),
             favorite_models: Vec::new(),
         }
     }
@@ -1376,6 +1382,22 @@ fn settings_from_value(v: &Value) -> AppSettings {
                     .collect()
             })
             .unwrap_or_default(),
+        archived_projects: v
+            .get("archived_projects")
+            .or_else(|| v.get("hidden_projects"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                let mut seen = HashSet::new();
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .filter(|id| seen.insert((*id).to_owned()))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
         favorite_models: v
             .get("favorite_models")
             .and_then(Value::as_array)
@@ -1410,6 +1432,7 @@ fn settings_to_value(s: &AppSettings) -> Value {
         "mono_font": s.mono_font,
         "shortcuts": s.shortcuts.to_value(),
         "pinned_projects": s.pinned_projects,
+        "archived_projects": s.archived_projects,
         "favorite_models": s.favorite_models,
     })
 }
@@ -2064,6 +2087,10 @@ enum Payload {
     SessionDeleted {
         session_id: String,
     },
+    SessionArchiveUpdated {
+        session_id: String,
+        archived: bool,
+    },
     SessionRenamed(Box<Session>),
     SessionMovedToWorktree {
         worktree: Worktree,
@@ -2200,6 +2227,7 @@ struct SessionMeta {
     title: Option<String>,
     idle: Option<f64>,
     viewed: Option<f64>,
+    archived: bool,
 }
 
 impl SessionMeta {
@@ -2252,6 +2280,7 @@ struct SavedServerView {
     session_meta: HashMap<String, SessionMeta>,
     unread_projects: HashSet<String>,
     expanded_projects: HashSet<String>,
+    archived_open: bool,
     collapsed_session_children: HashSet<String>,
     collapsed_worktree_sessions: HashSet<String>,
     project_sessions: HashMap<String, Vec<ProjectSession>>,
@@ -2352,6 +2381,7 @@ impl SavedServerView {
             session_meta: HashMap::new(),
             unread_projects: HashSet::new(),
             expanded_projects: HashSet::new(),
+            archived_open: false,
             collapsed_session_children: HashSet::new(),
             collapsed_worktree_sessions: HashSet::new(),
             project_sessions: HashMap::new(),
@@ -2439,6 +2469,7 @@ struct State {
     session_meta: HashMap<String, SessionMeta>,
     unread_projects: HashSet<String>,
     expanded_projects: HashSet<String>,
+    archived_open: bool,
     collapsed_session_children: HashSet<String>,
     collapsed_worktree_sessions: HashSet<String>,
     project_sessions: HashMap<String, Vec<ProjectSession>>,
@@ -2593,6 +2624,7 @@ impl State {
             session_meta: HashMap::new(),
             unread_projects: HashSet::new(),
             expanded_projects: HashSet::new(),
+            archived_open: false,
             collapsed_session_children: HashSet::new(),
             collapsed_worktree_sessions: HashSet::new(),
             project_sessions: HashMap::new(),
@@ -2730,6 +2762,7 @@ impl State {
             session_meta: std::mem::take(&mut self.session_meta),
             unread_projects: std::mem::take(&mut self.unread_projects),
             expanded_projects: std::mem::take(&mut self.expanded_projects),
+            archived_open: std::mem::take(&mut self.archived_open),
             collapsed_session_children: std::mem::take(&mut self.collapsed_session_children),
             collapsed_worktree_sessions: std::mem::take(&mut self.collapsed_worktree_sessions),
             project_sessions: std::mem::take(&mut self.project_sessions),
@@ -2817,6 +2850,7 @@ impl State {
             session_meta,
             unread_projects,
             expanded_projects,
+            archived_open,
             collapsed_session_children,
             collapsed_worktree_sessions,
             project_sessions,
@@ -2900,6 +2934,7 @@ impl State {
         self.session_meta = session_meta;
         self.unread_projects = unread_projects;
         self.expanded_projects = expanded_projects;
+        self.archived_open = archived_open;
         self.collapsed_session_children = collapsed_session_children;
         self.collapsed_worktree_sessions = collapsed_worktree_sessions;
         self.project_sessions = project_sessions;
@@ -4730,6 +4765,7 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
                         title: session.title.clone(),
                         idle: session.time.idle,
                         viewed: session.time.viewed,
+                        archived: session.time.archived.is_some(),
                     },
                 );
             }
@@ -4966,6 +5002,13 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
             .delete_session(session)
             .map(|()| Payload::SessionDeleted {
                 session_id: session.clone(),
+            })
+            .map_err(|error| error.to_string()),
+        Request::SetSessionArchived { session, archived } => client
+            .set_session_archived(session, *archived)
+            .map(|()| Payload::SessionArchiveUpdated {
+                session_id: session.clone(),
+                archived: *archived,
             })
             .map_err(|error| error.to_string()),
         Request::RenameSession { session, title } => client
@@ -5856,7 +5899,11 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                 .get("projectID")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            let mut changed = false;
             if let Some(project_id) = project_id {
+                if unarchive_project(s, &project_id) {
+                    changed = true;
+                }
                 if !s.projects.iter().any(|project| project.id == project_id) {
                     s.request(Request::Projects);
                 }
@@ -5870,7 +5917,7 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
             if s.brainstorm.open {
                 s.request(Request::BrainstormSessions);
             }
-            false
+            changed
         }
         "session.renamed" => {
             let Some(session_id) = event_session_id(event) else {
@@ -5987,6 +6034,7 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                         title: session.title.clone(),
                         idle: session.time.idle,
                         viewed: session.time.viewed,
+                        archived: session.time.archived.is_some(),
                     },
                 );
                 meta_changed = true;
@@ -6065,25 +6113,13 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                 return false;
             };
             let archived = event.created.unwrap_or(0.0);
-            patch_session(s, session_id, |session| {
-                if session.time.archived == Some(archived) {
-                    return false;
-                }
-                session.time.archived = Some(archived);
-                true
-            })
+            apply_session_archived_at(s, session_id, Some(archived))
         }
         "session.unarchived" => {
             let Some(session_id) = event_session_id(event) else {
                 return false;
             };
-            patch_session(s, session_id, |session| {
-                if session.time.archived.is_none() {
-                    return false;
-                }
-                session.time.archived = None;
-                true
-            })
+            apply_session_archived_at(s, session_id, None)
         }
         "session.usage.updated" => {
             let Some(session_id) = event_session_id(event) else {
@@ -6745,6 +6781,7 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             }
             Ok(Payload::SessionCreated(session)) => {
                 let session_id = session.id.clone();
+                unarchive_project(s, &session.project_id);
                 remember_session_meta(s, &session);
                 open_session(s, session_id);
                 s.notice = Some("New session created".to_owned());
@@ -6755,6 +6792,7 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 let session = *session;
                 let session_id = session.id.clone();
                 let directory = session.location.directory.clone();
+                unarchive_project(s, &session.project_id);
                 let name = directory_name(&directory);
                 remember_session_meta(s, &session);
                 open_session(s, session_id);
@@ -6793,6 +6831,7 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 worktree,
                 session,
             }) => {
+                unarchive_project(s, &project_id);
                 s.worktree_create_open = false;
                 s.worktree_create_error = None;
                 s.expanded_projects.insert(project_id);
@@ -6860,6 +6899,21 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 if s.brainstorm.open {
                     brainstorm::request_brainstorm_refresh(s);
                 }
+                changed = true;
+            }
+            Ok(Payload::SessionArchiveUpdated {
+                session_id,
+                archived,
+            }) => {
+                apply_session_archived(s, &session_id, archived);
+                s.notice = Some(
+                    if archived {
+                        "Session archived"
+                    } else {
+                        "Session unarchived"
+                    }
+                    .to_owned(),
+                );
                 changed = true;
             }
             Ok(Payload::SessionRenamed(session)) => {
@@ -7125,6 +7179,10 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 }
                 Request::DeleteSession { .. } => {
                     s.notice = Some(format!("Delete failed: {error}"));
+                    changed = true;
+                }
+                Request::SetSessionArchived { .. } => {
+                    s.notice = Some(format!("Archive failed: {error}"));
                     changed = true;
                 }
                 Request::MoveSessionToWorktree { .. } => {
@@ -7984,6 +8042,7 @@ fn running_sessions(running: &[Session], collapsed: &HashSet<String>, l: Look) -
         let toggle_id = session.id.clone();
         let menu_id = session.id.clone();
         let menu_title = session.title.clone().unwrap_or_default();
+        let menu_archived = session_is_archived(session);
         let row_key = format!("session-{}", session.id);
         let expanded = !collapsed.contains(&session.id);
         let mut row_el = row()
@@ -8017,7 +8076,13 @@ fn running_sessions(running: &[Session], collapsed: &HashSet<String>, l: Look) -
             )
             .on_press(move |s: &mut State| open_session(s, id.clone()))
             .on_secondary_press(move |_s: &mut State, press: PointerPress, tx: &mut Tx| {
-                open_session_context_menu(tx, menu_id.clone(), menu_title.clone(), press);
+                open_session_context_menu(
+                    tx,
+                    menu_id.clone(),
+                    menu_title.clone(),
+                    menu_archived,
+                    press,
+                );
             });
         if depth > 0 {
             row_el = row_el.ml(depth as f32 * 24.0);
@@ -8035,7 +8100,12 @@ fn catch_up_sessions(s: &State, l: Look) -> El {
     let mut sessions: Vec<(&String, &SessionMeta)> = s
         .session_meta
         .iter()
-        .filter(|(id, meta)| meta.is_unread() && !is_running(id))
+        .filter(|(id, meta)| {
+            meta.is_unread()
+                && !meta.archived
+                && !is_running(id)
+                && !project_is_archived(s, &meta.project_id)
+        })
         .collect();
     sessions.sort_by(|a, b| {
         b.1.idle
@@ -8092,7 +8162,7 @@ fn rebuild_unread_projects(s: &mut State) -> bool {
     let unread: HashSet<String> = s
         .session_meta
         .values()
-        .filter(|meta| meta.is_unread())
+        .filter(|meta| meta.is_unread() && !meta.archived)
         .map(|meta| meta.project_id.clone())
         .collect();
     if s.unread_projects == unread {
@@ -8108,6 +8178,7 @@ fn remember_session_meta(s: &mut State, session: &Session) -> bool {
         title: session.title.clone(),
         idle: session.time.idle,
         viewed: session.time.viewed,
+        archived: session.time.archived.is_some(),
     };
     let mut changed = if s.session_meta.get(&session.id) == Some(&meta) {
         false
@@ -8150,6 +8221,7 @@ fn mark_session_idle(s: &mut State, session_id: &str, idle: f64) -> bool {
                 title: session.title,
                 idle: session.time.idle,
                 viewed: session.time.viewed,
+                archived: session.time.archived.is_some(),
             },
         );
         changed = true;
@@ -8184,6 +8256,7 @@ fn update_session_meta_viewed(s: &mut State, session_id: &str, idle: f64) -> boo
             title: session.title.clone(),
             idle: session.time.idle,
             viewed: Some(viewed),
+            archived: session.time.archived.is_some(),
         },
     );
     true
@@ -8275,15 +8348,18 @@ fn project_has_unread(s: &State, project_id: &str) -> bool {
     let loaded_unread = s
         .project_sessions
         .get(project_id)
-        .is_some_and(|items| items.iter().any(|item| session_is_unread(&item.session)))
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                session_is_unread(&item.session) && !session_is_archived(&item.session)
+            })
+        })
         || s.project_worktrees
             .get(project_id)
             .is_some_and(|worktrees| {
         worktrees.iter().any(|worktree| {
-            worktree
-                .sessions
-                .iter()
-                .any(|item| session_is_unread(&item.session))
+            worktree.sessions.iter().any(|item| {
+                session_is_unread(&item.session) && !session_is_archived(&item.session)
+            })
         })
     });
     loaded_unread
@@ -8305,6 +8381,169 @@ fn project_label(project: &Project) -> String {
         .unwrap_or_else(|| project.canonical.clone())
 }
 
+fn project_is_archived(s: &State, project_id: &str) -> bool {
+    s.settings
+        .archived_projects
+        .iter()
+        .any(|archived| archived == project_id)
+}
+
+fn save_settings_notice(s: &mut State) {
+    if let Err(error) = save_settings(&s.settings) {
+        s.settings_error = Some(error);
+    }
+}
+
+fn unarchive_project(s: &mut State, project_id: &str) -> bool {
+    let before = s.settings.archived_projects.len();
+    s.settings
+        .archived_projects
+        .retain(|archived| archived != project_id);
+    if s.settings.archived_projects.len() == before {
+        return false;
+    }
+    save_settings_notice(s);
+    true
+}
+
+fn close_open_session_view(s: &mut State) -> bool {
+    let Some(previous) = s.open_session.take() else {
+        return false;
+    };
+    save_composer_buffer(s, &previous);
+    if !s.messages.is_empty() {
+        s.message_cache.insert(
+            previous,
+            CachedMessages {
+                messages: std::mem::take(&mut s.messages),
+                cursor: s.messages_cursor.take(),
+            },
+        );
+    }
+    s.session = None;
+    s.messages.clear();
+    s.messages_cursor = None;
+    s.context_usage = None;
+    s.read_images.clear();
+    s.markdown_image_keys.clear();
+    s.markdown_image_requested.clear();
+    s.image_overlay = None;
+    s.media_grid_open = false;
+    clear_inspect(s);
+    close_session_dialogs(s);
+    s.focused_target = None;
+    s.autocomplete.close_popup();
+    s.autocomplete.last_text.clear();
+    s.autocomplete.last_focus = 0;
+    s.autocomplete.last_directory = None;
+    s.autocomplete.dismissed = None;
+    true
+}
+
+fn open_session_belongs_to_project(s: &State, project_id: &str) -> bool {
+    let Some(open_id) = s.open_session.as_deref() else {
+        return false;
+    };
+    if s.session_meta
+        .get(open_id)
+        .is_some_and(|meta| meta.project_id == project_id)
+    {
+        return true;
+    }
+    s.session
+        .as_ref()
+        .is_some_and(|session| session.id == open_id && session.project_id == project_id)
+        || cached_session(s, open_id).is_some_and(|session| session.project_id == project_id)
+}
+
+fn session_is_archived(session: &Session) -> bool {
+    session.time.archived.is_some()
+}
+
+fn apply_session_archived_at(s: &mut State, session_id: &str, archived: Option<f64>) -> bool {
+    let mut changed = patch_session(s, session_id, |session| {
+        if session.time.archived == archived {
+            return false;
+        }
+        session.time.archived = archived;
+        true
+    });
+    if let Some(meta) = s.session_meta.get_mut(session_id) {
+        let archived_flag = archived.is_some();
+        if meta.archived != archived_flag {
+            meta.archived = archived_flag;
+            changed = true;
+        }
+    } else if let Some(session) = cached_session(s, session_id) {
+        s.session_meta.insert(
+            session_id.to_owned(),
+            SessionMeta {
+                project_id: session.project_id,
+                title: session.title,
+                idle: session.time.idle,
+                viewed: session.time.viewed,
+                archived: archived.is_some(),
+            },
+        );
+        changed = true;
+    }
+    if archived.is_some() && s.open_session.as_deref() == Some(session_id) {
+        if close_open_session_view(s) {
+            changed = true;
+        }
+    }
+    if rebuild_unread_projects(s) {
+        changed = true;
+    }
+    changed
+}
+
+fn apply_session_archived(s: &mut State, session_id: &str, archived: bool) {
+    apply_session_archived_at(s, session_id, archived.then_some(0.0));
+}
+
+fn archive_session(s: &mut State, session_id: &str, archived: bool) {
+    let already_pending = s.pending.values().any(|request| {
+        matches!(
+            request,
+            Request::SetSessionArchived { session, archived: pending_archived }
+                if session == session_id && *pending_archived == archived
+        )
+    });
+    if already_pending {
+        return;
+    }
+    s.notice = Some(
+        if archived {
+            "Archiving session…"
+        } else {
+            "Unarchiving session…"
+        }
+        .to_owned(),
+    );
+    s.enqueue(Request::SetSessionArchived {
+        session: session_id.to_owned(),
+        archived,
+    });
+}
+
+fn archive_project(s: &mut State, project_id: &str) {
+    if !project_is_archived(s, project_id) {
+        s.settings.archived_projects.push(project_id.to_owned());
+    }
+    s.settings
+        .pinned_projects
+        .retain(|pinned| pinned != project_id);
+    save_settings_notice(s);
+    s.expanded_projects.remove(project_id);
+    s.project_sessions.remove(project_id);
+    s.project_worktrees.remove(project_id);
+    if open_session_belongs_to_project(s, project_id) {
+        close_open_session_view(s);
+    }
+    s.notice = Some("Project archived".to_owned());
+}
+
 fn project_is_pinned(s: &State, project_id: &str) -> bool {
     s.settings
         .pinned_projects
@@ -8320,7 +8559,11 @@ fn ordered_projects(s: &State) -> Vec<&Project> {
         .enumerate()
         .map(|(index, id)| (id.as_str(), index))
         .collect();
-    let mut projects: Vec<&Project> = s.projects.iter().collect();
+    let mut projects: Vec<&Project> = s
+        .projects
+        .iter()
+        .filter(|project| !project_is_archived(s, &project.id))
+        .collect();
     projects.sort_by(|a, b| {
         match (
             pinned_order.get(a.id.as_str()),
@@ -8708,21 +8951,35 @@ fn open_worktree_menu(tx: &mut Tx, project_id: String, directory: String, press:
 }
 
 fn open_project_menu(s: &mut State, tx: &mut Tx, project_id: String, press: PointerPress) {
-    let pinned = project_is_pinned(s, &project_id);
-    let menu = PopupMenu::new()
-        .item(PopupItem::new(
-            "toggle-pin",
-            if pinned {
-                "Unpin project"
-            } else {
-                "Pin project"
-            },
-        ))
-        .item(PopupItem::new("new-worktree", "New worktree…"));
+    let archived = project_is_archived(s, &project_id);
+    let menu = if archived {
+        PopupMenu::new().item(PopupItem::new("unarchive-project", "Unarchive project"))
+    } else {
+        let pinned = project_is_pinned(s, &project_id);
+        PopupMenu::new()
+            .item(PopupItem::new(
+                "toggle-pin",
+                if pinned {
+                    "Unpin project"
+                } else {
+                    "Pin project"
+                },
+            ))
+            .item(PopupItem::new("new-worktree", "New worktree…"))
+            .item(PopupItem::new("archive-project", "Archive project"))
+    };
     tx.popup_menu(menu, press, move |s: &mut State, picked, tx| match picked {
         Some("toggle-pin") => toggle_project_pin(s, project_id.clone()),
         Some("new-worktree") => {
             open_worktree_create_dialog(s, project_id.clone(), tx);
+        }
+        Some("archive-project") => {
+            archive_project(s, &project_id);
+        }
+        Some("unarchive-project") => {
+            if unarchive_project(s, &project_id) {
+                s.notice = Some("Project unarchived".to_owned());
+            }
         }
         _ => {}
     });
@@ -8800,13 +9057,20 @@ pub(crate) fn open_session_context_menu(
     tx: &mut Tx,
     session_id: String,
     title: String,
+    archived: bool,
     press: PointerPress,
 ) {
+    let archive_item = if archived {
+        PopupItem::new("unarchive-session", "Unarchive session")
+    } else {
+        PopupItem::new("archive-session", "Archive session")
+    };
     let menu = PopupMenu::new()
         .item(PopupItem::new("rename-session", "Rename session"))
         .item(PopupItem::new("move-to-worktree", "Move to worktree"))
         .item(PopupItem::new("interrupt-session", "Interrupt"))
         .item(PopupItem::new("fork-session", "Fork session"))
+        .item(archive_item)
         .item(PopupItem::new("delete-session", "Delete session").destructive(true));
     tx.popup_menu(menu, press, move |s: &mut State, picked, tx| match picked {
         Some("rename-session") => {
@@ -8815,6 +9079,8 @@ pub(crate) fn open_session_context_menu(
         Some("move-to-worktree") => move_session_to_new_worktree(s, &session_id),
         Some("interrupt-session") => interrupt_session_by_id(s, &session_id),
         Some("fork-session") => fork_session_by_id(s, &session_id),
+        Some("archive-session") => archive_session(s, &session_id, true),
+        Some("unarchive-session") => archive_session(s, &session_id, false),
         Some("delete-session") => delete_session_by_id(s, &session_id),
         _ => {}
     });
@@ -8837,6 +9103,7 @@ fn project_session_row(
     let toggle_id = session.id.clone();
     let menu_id = session.id.clone();
     let menu_title = session.title.clone().unwrap_or_default();
+    let menu_archived = session_is_archived(session);
     let label = session.title.clone().unwrap_or_else(|| session.id.clone());
     let mut row_el = row()
         .key(key.clone())
@@ -8874,7 +9141,13 @@ fn project_session_row(
         .child(label_el)
         .on_press(move |s: &mut State| open_session(s, session_id.clone()))
         .on_secondary_press(move |_s: &mut State, press: PointerPress, tx: &mut Tx| {
-            open_session_context_menu(tx, menu_id.clone(), menu_title.clone(), press);
+            open_session_context_menu(
+                tx,
+                menu_id.clone(),
+                menu_title.clone(),
+                menu_archived,
+                press,
+            );
         })
 }
 
@@ -9016,11 +9289,15 @@ fn projects_list(s: &State, l: Look) -> El {
             .padding(4.0);
         let mut has_content = false;
         if let Some(items) = s.project_sessions.get(&id) {
-            let sessions: Vec<&Session> = items.iter().map(|ps| &ps.session).collect();
+            let visible: Vec<&ProjectSession> = items
+                .iter()
+                .filter(|ps| !session_is_archived(&ps.session))
+                .collect();
+            let sessions: Vec<&Session> = visible.iter().map(|ps| &ps.session).collect();
             let (order, has_children) =
                 session_tree_layout(&sessions, &s.collapsed_session_children);
             for (index, depth) in order {
-                let ps = &items[index];
+                let ps = visible[index];
                 let running = s.running.iter().any(|session| session.id == ps.session.id);
                 let expanded = !s.collapsed_session_children.contains(&ps.session.id);
                 nested = nested.child(
@@ -9044,6 +9321,11 @@ fn projects_list(s: &State, l: Look) -> El {
         if let Some(worktrees) = s.project_worktrees.get(&id) {
             for (index, item) in worktrees.iter().enumerate() {
                 has_content = true;
+                let visible_sessions: Vec<&ProjectSession> = item
+                    .sessions
+                    .iter()
+                    .filter(|ps| !session_is_archived(&ps.session))
+                    .collect();
                 let worktree_dir = item.worktree.directory.clone();
                 let worktree_name = worktree_label(&item.worktree);
                 let menu_project = id.clone();
@@ -9066,7 +9348,7 @@ fn projects_list(s: &State, l: Look) -> El {
                     .gap(4.0)
                     .center_y()
                     .radius(6.0);
-                if !item.sessions.is_empty() {
+                if !visible_sessions.is_empty() {
                     worktree_row = worktree_row.child(
                         fold_button(
                             format!("worktree-toggle-{}-{}", id, index),
@@ -9143,13 +9425,13 @@ fn projects_list(s: &State, l: Look) -> El {
                         open_worktree_menu(tx, menu_project.clone(), menu_directory.clone(), press);
                     });
                 nested = nested.child(worktree_row);
-                if worktree_expanded && !item.sessions.is_empty() {
+                if worktree_expanded && !visible_sessions.is_empty() {
                     let sessions: Vec<&Session> =
-                        item.sessions.iter().map(|ps| &ps.session).collect();
+                        visible_sessions.iter().map(|ps| &ps.session).collect();
                     let (order, has_children) =
                         session_tree_layout(&sessions, &s.collapsed_session_children);
                     for (session_index, depth) in order {
-                        let ps = &item.sessions[session_index];
+                        let ps = visible_sessions[session_index];
                         let running = s.running.iter().any(|session| session.id == ps.session.id);
                         let expanded = !s.collapsed_session_children.contains(&ps.session.id);
                         nested = nested.child(
@@ -9177,6 +9459,212 @@ fn projects_list(s: &State, l: Look) -> El {
         } else {
             root = root.child(note("No sessions", l).key(format!("project-no-sessions-{id}")));
         }
+    }
+    root
+}
+
+fn archived_list(s: &State, l: Look) -> El {
+    let t = l.theme.t;
+    let mut archived_projects: Vec<&Project> = s
+        .projects
+        .iter()
+        .filter(|project| project_is_archived(s, &project.id))
+        .collect();
+    archived_projects.sort_by(|a, b| {
+        project_label(a)
+            .to_lowercase()
+            .cmp(&project_label(b).to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let archived_sessions: Vec<(&String, &SessionMeta)> = s
+        .session_meta
+        .iter()
+        .filter(|(_, meta)| {
+            meta.archived && !project_is_archived(s, &meta.project_id)
+        })
+        .collect();
+    let mut root = col().key("archived-list");
+    let mut header = row()
+        .key("archived-section-toggle")
+        .role("button")
+        .label("Toggle archived")
+        .w_full()
+        .min_w(0.0)
+        .min_h(28.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .radius(6.0)
+        .hover(t.hover)
+        .press(t.press)
+        .focusable(true)
+        .child(
+            text(if s.archived_open { "▾" } else { "▸" })
+                .font(l.styles.ui_label)
+                .color(t.text_secondary),
+        )
+        .child(
+            heading("Archived", l)
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    let count = archived_projects.len() + archived_sessions.len();
+    if count > 0 {
+        header = header.child(
+            text(count.to_string())
+                .font(l.styles.ui_label)
+                .color(t.text_secondary),
+        );
+    }
+    header = header.on_press(|s: &mut State| {
+        s.archived_open = !s.archived_open;
+    });
+    root = root.child(header);
+    if !s.archived_open {
+        return root;
+    }
+    if count == 0 {
+        root = root.child(note("No archived items", l).key("archived-empty"));
+    }
+    for project in archived_projects {
+        let id = project.id.clone();
+        let label = project_label(project);
+        let open = s.expanded_projects.contains(&id);
+        let toggle_id = id.clone();
+        let menu_id = id.clone();
+        let project_running = project_has_running(s, &id);
+        let project_unread = project_has_unread(s, &id);
+        let status_key = format!("archived-project-status-{}", id);
+        let mut project_label_el = text(label.clone())
+            .key(format!("archived-project-name-{id}"))
+            .font(l.styles.ui_body)
+            .color(t.text_secondary)
+            .grow(1.0)
+            .min_w(0.0)
+            .max_lines(1);
+        if project_unread {
+            project_label_el = project_label_el
+                .text_decoration(TextDecoration::underline(0..label.len()).color(l.theme.accent));
+        }
+        let project_row = row()
+            .key(format!("archived-project-{id}"))
+            .min_h(32.0)
+            .px(10.0)
+            .gap(6.0)
+            .center_y()
+            .radius(6.0)
+            .child(
+                text(if open { "▾" } else { "▸" })
+                    .font(l.styles.ui_label)
+                    .color(t.text_secondary),
+            )
+            .child(if project_running {
+                running_status_dot(l).key(status_key)
+            } else {
+                status_dot_spacer().key(status_key)
+            })
+            .child(project_label_el)
+            .on_press(move |s: &mut State| toggle_project(s, toggle_id.clone()))
+            .on_secondary_press(move |s: &mut State, press: PointerPress, tx: &mut Tx| {
+                open_project_menu(s, tx, menu_id.clone(), press);
+            });
+        root = root.child(project_row);
+        if !open {
+            continue;
+        }
+        let base_loaded = s.project_sessions.contains_key(&id);
+        let worktrees_loaded = s.project_worktrees.contains_key(&id);
+        if !base_loaded && !worktrees_loaded {
+            root = root.child(note("Loading…", l).key(format!("archived-project-loading-{id}")));
+            continue;
+        }
+        let mut sessions: Vec<&Session> = Vec::new();
+        if let Some(items) = s.project_sessions.get(&id) {
+            sessions.extend(items.iter().map(|item| &item.session));
+        }
+        if let Some(worktrees) = s.project_worktrees.get(&id) {
+            for worktree in worktrees {
+                sessions.extend(worktree.sessions.iter().map(|item| &item.session));
+            }
+        }
+        if sessions.is_empty() {
+            root = root.child(
+                note("No sessions", l).key(format!("archived-project-empty-{id}")),
+            );
+            continue;
+        }
+        let (order, has_children) =
+            session_tree_layout(&sessions, &s.collapsed_session_children);
+        let mut nested = col()
+            .key(format!("archived-project-nested-{id}"))
+            .w_full()
+            .min_w(0.0)
+            .gap(2.0)
+            .padding(4.0);
+        for (index, depth) in order {
+            let session = sessions[index];
+            let running = s.running.iter().any(|item| item.id == session.id);
+            let expanded = !s.collapsed_session_children.contains(&session.id);
+            nested = nested.child(
+                project_session_row(
+                    format!("archived-project-session-{}-{}", id, session.id),
+                    session,
+                    running,
+                    has_children[index],
+                    expanded,
+                    l,
+                )
+                .ml(12.0 + depth as f32 * 24.0),
+            );
+        }
+        root = root.child(nested);
+    }
+    if archived_sessions.is_empty() {
+        return root;
+    }
+    let mut sorted = archived_sessions;
+    sorted.sort_by(|a, b| {
+        b.1.idle
+            .unwrap_or(f64::NEG_INFINITY)
+            .total_cmp(&a.1.idle.unwrap_or(f64::NEG_INFINITY))
+            .then_with(|| a.0.cmp(b.0))
+    });
+    for (id, meta) in sorted {
+        let label = meta
+            .title
+            .clone()
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| id.clone());
+        let open_id = id.clone();
+        let menu_id = id.clone();
+        let menu_title = meta.title.clone().unwrap_or_default();
+        root = root.child(
+            row()
+                .key(format!("archived-session-{id}"))
+                .min_h(30.0)
+                .px(10.0)
+                .gap(4.0)
+                .center_y()
+                .radius(6.0)
+                .child(
+                    text(label)
+                        .font(l.styles.ui_body)
+                        .color(t.text_secondary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_lines(1),
+                )
+                .on_press(move |s: &mut State| open_session(s, open_id.clone()))
+                .on_secondary_press(move |_s: &mut State, press: PointerPress, tx: &mut Tx| {
+                    open_session_context_menu(
+                        tx,
+                        menu_id.clone(),
+                        menu_title.clone(),
+                        true,
+                        press,
+                    );
+                }),
+        );
     }
     root
 }
@@ -15321,6 +15809,22 @@ fn settings_view(s: &State, l: Look, width: f32, compact: bool, overlays: &mut V
         .child(settings_section("text-size", "Text size", size_rows, l))
         .child(settings_section("fonts", "Fonts", font_rows, l));
     if !compact {
+        let pair_row = settings_row(
+            "pair-device-row",
+            "Pair another device",
+            settings_button("pair-button", "Pair device", false, l, |s, _tx| {
+                close_session_dialogs(s);
+                s.show_pair = true;
+            }),
+            l,
+            compact,
+        );
+        content = content.child(settings_section(
+            "device-pairing",
+            "Device pairing",
+            vec![pair_row],
+            l,
+        ));
         content = content.child(settings_section("shortcuts", "Shortcuts", shortcut_rows, l));
     }
     content = content.child(footer);
@@ -17299,13 +17803,27 @@ fn sidebar_panel(s: &State, l: Look, width: f32, mobile: bool) -> El {
         .min_h(0.0)
         .gap(2.0)
         .scroll(ScrollSpec::default());
+    let visible_running: Vec<Session> = s
+        .running
+        .iter()
+        .filter(|session| {
+            let project_id = s
+                .session_meta
+                .get(&session.id)
+                .map(|meta| meta.project_id.as_str())
+                .unwrap_or(session.project_id.as_str());
+            !project_is_archived(s, project_id) && session.time.archived.is_none()
+        })
+        .cloned()
+        .collect();
     sidebar_scroll = sidebar_scroll.child(running_sessions(
-        &s.running,
+        &visible_running,
         &s.collapsed_session_children,
         l,
     ));
     sidebar_scroll = sidebar_scroll.child(catch_up_sessions(s, l));
     sidebar_scroll = sidebar_scroll.child(projects_list(s, l));
+    sidebar_scroll = sidebar_scroll.child(archived_list(s, l));
     if !s.pending.is_empty() && s.running.is_empty() && s.projects.is_empty() {
         sidebar_scroll = sidebar_scroll.child(note("Loading…", l).key("sidebar-loading"));
     }
@@ -17430,41 +17948,6 @@ fn sidebar_panel(s: &State, l: Look, width: f32, mobile: bool) -> El {
         );
     }
     sidebar = sidebar.child(sidebar_scroll);
-    if !mobile {
-        let pair_button = row()
-            .key("pair-button")
-            .w_full()
-            .min_h(32.0)
-            .px(10.0)
-            .center_y()
-            .radius(6.0)
-            .fill(Color::TRANSPARENT)
-            .hover(t.hover)
-            .press(t.press)
-            .focusable(true)
-            .role("button")
-            .label("Pair device")
-            .child(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(icon(&ICON_QR, 15.0).color(t.text_secondary))
-                    .child(
-                        text("Pair device")
-                            .font(l.styles.ui_body)
-                            .color(t.text)
-                            .grow(1.0)
-                            .min_w(0.0),
-                    ),
-            )
-            .on_press(|s: &mut State| {
-                close_session_dialogs(s);
-                s.show_pair = true;
-            });
-        sidebar = sidebar.child(pair_button);
-    }
     sidebar = sidebar.child(settings_nav);
     if mobile {
         sidebar = sidebar.child(

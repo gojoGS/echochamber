@@ -481,9 +481,10 @@ fn open_brainstorm_node_menu(
     tx: &mut Tx,
     session_id: String,
     title: String,
+    archived: bool,
     press: PointerPress,
 ) {
-    open_session_context_menu(tx, session_id, title, press);
+    open_session_context_menu(tx, session_id, title, archived, press);
 }
 
 fn ghost_card(key: &str, label: &str, position: [f32; 2], l: Look, accent: bool) -> El {
@@ -714,6 +715,7 @@ pub(crate) fn brainstorm_view(s: &State, l: Look, compact: bool) -> El {
         let drag_id = session.id.clone();
         let menu_id = session.id.clone();
         let menu_title = session.title.clone().unwrap_or_default();
+        let menu_archived = session_is_archived(session);
         let card = col()
             .key(format!("brainstorm-node-{}", session.id))
             .role("button")
@@ -812,6 +814,7 @@ pub(crate) fn brainstorm_view(s: &State, l: Look, compact: bool) -> El {
                     tx,
                     menu_id.clone(),
                     menu_title.clone(),
+                    menu_archived,
                     press,
                 );
             });

@@ -1122,6 +1122,45 @@ impl OpencodeClient {
         }
     }
 
+    /// `PATCH /api/session/{sessionID}` (`session.update`): archives or restores the session.
+    /// 204 becomes `()`.
+    pub fn session_update_archived(
+        &self,
+        session_id: &str,
+        archived: bool,
+    ) -> Result<(), Error> {
+        #[derive(Serialize)]
+        struct Body {
+            archived: bool,
+        }
+
+        let mut request = self
+            .agent
+            .patch(format!("{}/api/session/{session_id}", self.base));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request
+            .send_json(&Body { archived })
+            .map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            204 => Ok(()),
+            400 => Err(Error::InvalidRequestError(
+                serde_json::from_str::<InvalidRequestErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            404 => Err(decode_not_found(&body, status)),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
     /// `POST /api/session/{sessionID}/fork` (`session.fork`): creates a child session with the
     /// parent's history before `before`, or the full history when `before` is `None`.
     pub fn session_fork(&self, session_id: &str, before: Option<&str>) -> Result<Session, Error> {

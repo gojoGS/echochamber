@@ -170,6 +170,11 @@ impl EchochamberClient {
         self.oc_client.session_get(session_id)
     }
 
+    pub fn set_session_archived(&self, session_id: &str, archived: bool) -> Result<(), Error> {
+        self.oc_client
+            .session_update_archived(session_id, archived)
+    }
+
     pub fn stage_revert(
         &self,
         session_id: &str,
