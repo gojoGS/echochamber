@@ -119,6 +119,87 @@ pub struct Worktree {
     pub strategy: Option<String>,
 }
 
+/// `Vcs.Branch`: the checked-out branch and the repository default branch, when known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VcsBranch {
+    #[serde(default)]
+    pub current: Option<String>,
+    #[serde(rename = "default", default)]
+    pub default_branch: Option<String>,
+}
+
+/// `GET /api/vcs`'s 200 `data`: the version control provider and branch info.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VcsInfo {
+    #[serde(default)]
+    pub provider: Option<String>,
+    pub branch: VcsBranch,
+}
+
+/// `Vcs.Base`: the review base inferred for a location.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VcsBase {
+    pub name: String,
+    #[serde(rename = "ref")]
+    pub ref_name: String,
+    pub source: String,
+}
+
+/// `Vcs.FileStatus`: one uncommitted working-copy change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VcsFileStatus {
+    pub file: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub status: String,
+}
+
+/// One per-file entry of `GET /api/vcs/diff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDiffInfo {
+    pub file: String,
+    pub patch: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub status: String,
+    #[serde(default)]
+    pub more: Option<bool>,
+}
+
+/// `Vcs.Mode`: which working-copy comparison `vcs.diff` returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VcsMode {
+    Working,
+    Branch,
+    Committed,
+}
+
+impl VcsMode {
+    pub fn as_query(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Branch => "branch",
+            Self::Committed => "committed",
+        }
+    }
+}
+
+/// `Vcs.Untracked`: how untracked files appear in `vcs.diff`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VcsUntracked {
+    Files,
+    Folders,
+}
+
+impl VcsUntracked {
+    pub fn as_query(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Folders => "folders",
+        }
+    }
+}
+
 /// `GET /api/info`'s 400 body: the request was malformed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvalidRequestErrorEncoded {

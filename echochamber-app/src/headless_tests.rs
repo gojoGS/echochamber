@@ -3946,6 +3946,92 @@ fn headless_project_worktrees_listing_creation_and_removal() {
         }),
     );
 
+    // Listing worktrees asks the server for each worktree's VCS status.
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(
+            request,
+            Request::ProjectWorktreeStatuses { canonical, directories }
+                if canonical == "/tmp/p1" && directories == &vec!["/tmp/p1-wt".to_owned()]
+        )
+    }));
+    let look = rt.state.look();
+    let active_icon = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("worktree-icon-p1-0"))
+        .expect("worktree icon defaults to active");
+    assert_eq!(
+        active_icon.label.as_deref(),
+        Some("Worktree p1-wt: active")
+    );
+    assert_eq!(
+        active_icon.text_color,
+        Some(worktree_status_color(look, None))
+    );
+
+    // Merged worktrees turn green; dirty ones use the warning color.
+    let merged = WorktreeStatus {
+        state: WorktreeState::Merged,
+        branch: Some("feature".to_owned()),
+        base: Some("master".to_owned()),
+    };
+    deliver(
+        &mut rt,
+        Request::ProjectWorktreeStatuses {
+            canonical: "/tmp/p1".to_owned(),
+            directories: vec!["/tmp/p1-wt".to_owned()],
+        },
+        Ok(Payload::WorktreeStatuses {
+            statuses: vec![("/tmp/p1-wt".to_owned(), merged.clone())],
+        }),
+    );
+    let merged_icon = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("worktree-icon-p1-0"))
+        .expect("merged worktree icon");
+    assert_eq!(
+        merged_icon.label.as_deref(),
+        Some("Worktree p1-wt: merged into master")
+    );
+    assert_eq!(
+        merged_icon.text_color,
+        Some(worktree_status_color(look, Some(&merged)))
+    );
+    assert_ne!(
+        merged_icon.text_color,
+        Some(worktree_status_color(look, None))
+    );
+
+    let dirty = WorktreeStatus {
+        state: WorktreeState::Dirty,
+        branch: Some("feature".to_owned()),
+        base: Some("master".to_owned()),
+    };
+    deliver(
+        &mut rt,
+        Request::ProjectWorktreeStatuses {
+            canonical: "/tmp/p1".to_owned(),
+            directories: vec!["/tmp/p1-wt".to_owned()],
+        },
+        Ok(Payload::WorktreeStatuses {
+            statuses: vec![("/tmp/p1-wt".to_owned(), dirty.clone())],
+        }),
+    );
+    let dirty_icon = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("worktree-icon-p1-0"))
+        .expect("dirty worktree icon");
+    assert_eq!(
+        dirty_icon.label.as_deref(),
+        Some("Worktree p1-wt: uncommitted changes")
+    );
+    assert_eq!(
+        dirty_icon.text_color,
+        Some(worktree_status_color(look, Some(&dirty)))
+    );
+
     // Base sessions and worktrees sit directly under the project; worktree sessions are nested.
     let base_rect = rt
         .find("project-session-p1-base-session")

@@ -572,6 +572,10 @@ enum Request {
     ProjectWorktrees {
         project_id: String,
     },
+    ProjectWorktreeStatuses {
+        canonical: String,
+        directories: Vec<String>,
+    },
     Session(String),
     BrainstormSessions,
     Messages(String),
@@ -879,6 +883,31 @@ struct ProjectSession {
 struct ProjectWorktree {
     worktree: Worktree,
     sessions: Vec<ProjectSession>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorktreeState {
+    Active,
+    Merged,
+    Dirty,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorktreeStatus {
+    state: WorktreeState,
+    branch: Option<String>,
+    base: Option<String>,
+}
+
+impl WorktreeStatus {
+    fn unknown() -> Self {
+        Self {
+            state: WorktreeState::Unknown,
+            branch: None,
+            base: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2015,6 +2044,9 @@ enum Payload {
         project_id: String,
         worktrees: Vec<ProjectWorktree>,
     },
+    WorktreeStatuses {
+        statuses: Vec<(String, WorktreeStatus)>,
+    },
     Session(Box<Session>),
     BrainstormSessions(Vec<Session>),
     Messages {
@@ -2285,6 +2317,7 @@ struct SavedServerView {
     collapsed_worktree_sessions: HashSet<String>,
     project_sessions: HashMap<String, Vec<ProjectSession>>,
     project_worktrees: HashMap<String, Vec<ProjectWorktree>>,
+    worktree_statuses: HashMap<String, WorktreeStatus>,
     open_session: Option<String>,
     session: Option<Session>,
     messages: Vec<SessionMessage>,
@@ -2386,6 +2419,7 @@ impl SavedServerView {
             collapsed_worktree_sessions: HashSet::new(),
             project_sessions: HashMap::new(),
             project_worktrees: HashMap::new(),
+            worktree_statuses: HashMap::new(),
             open_session: None,
             session: None,
             messages: Vec::new(),
@@ -2474,6 +2508,7 @@ struct State {
     collapsed_worktree_sessions: HashSet<String>,
     project_sessions: HashMap<String, Vec<ProjectSession>>,
     project_worktrees: HashMap<String, Vec<ProjectWorktree>>,
+    worktree_statuses: HashMap<String, WorktreeStatus>,
     open_session: Option<String>,
     session: Option<Session>,
     messages: Vec<SessionMessage>,
@@ -2631,6 +2666,7 @@ impl State {
             collapsed_worktree_sessions: HashSet::new(),
             project_sessions: HashMap::new(),
             project_worktrees: HashMap::new(),
+            worktree_statuses: HashMap::new(),
             open_session: None,
             session: None,
             messages: Vec::new(),
@@ -2771,6 +2807,7 @@ impl State {
             collapsed_worktree_sessions: std::mem::take(&mut self.collapsed_worktree_sessions),
             project_sessions: std::mem::take(&mut self.project_sessions),
             project_worktrees: std::mem::take(&mut self.project_worktrees),
+            worktree_statuses: std::mem::take(&mut self.worktree_statuses),
             open_session: self.open_session.take(),
             session: self.session.take(),
             messages: std::mem::take(&mut self.messages),
@@ -2859,6 +2896,7 @@ impl State {
             collapsed_worktree_sessions,
             project_sessions,
             project_worktrees,
+            worktree_statuses,
             open_session,
             session,
             messages,
@@ -2943,6 +2981,7 @@ impl State {
         self.collapsed_worktree_sessions = collapsed_worktree_sessions;
         self.project_sessions = project_sessions;
         self.project_worktrees = project_worktrees;
+        self.worktree_statuses = worktree_statuses;
         self.open_session = open_session;
         self.session = session;
         self.messages = messages;
@@ -3586,6 +3625,37 @@ impl State {
         self.request(Request::ProjectWorktrees {
             project_id: project_id.to_owned(),
         });
+    }
+
+    fn request_project_worktree_statuses(&mut self, project_id: &str) {
+        let Some(canonical) = self
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .map(|project| project.canonical.clone())
+        else {
+            return;
+        };
+        let Some(worktrees) = self.project_worktrees.get(project_id) else {
+            return;
+        };
+        let directories: Vec<String> = worktrees
+            .iter()
+            .map(|item| item.worktree.directory.clone())
+            .collect();
+        if directories.is_empty() {
+            return;
+        }
+        self.request(Request::ProjectWorktreeStatuses {
+            canonical,
+            directories,
+        });
+    }
+
+    fn refresh_worktree_statuses(&mut self) {
+        for project_id in self.expanded_projects.iter().cloned().collect::<Vec<_>>() {
+            self.request_project_worktree_statuses(&project_id);
+        }
     }
 
     fn enqueue(&mut self, request: Request) {
@@ -4689,6 +4759,49 @@ fn collect_directory_sessions(
     Ok(items)
 }
 
+fn load_worktree_status(
+    client: &EchochamberClient,
+    directory: &str,
+    base: Option<&str>,
+) -> WorktreeStatus {
+    let Ok(info) = client.vcs_info(directory) else {
+        return WorktreeStatus::unknown();
+    };
+    let branch = info.branch.current.clone();
+    let Some(base) = base else {
+        return WorktreeStatus {
+            branch,
+            ..WorktreeStatus::unknown()
+        };
+    };
+    let Ok(status) = client.vcs_status(directory) else {
+        return WorktreeStatus {
+            branch,
+            base: Some(base.to_owned()),
+            ..WorktreeStatus::unknown()
+        };
+    };
+    let Ok(diff) = client.vcs_committed_diff(directory, base) else {
+        return WorktreeStatus {
+            branch,
+            base: Some(base.to_owned()),
+            ..WorktreeStatus::unknown()
+        };
+    };
+    let state = if !status.is_empty() {
+        WorktreeState::Dirty
+    } else if diff.is_empty() {
+        WorktreeState::Merged
+    } else {
+        WorktreeState::Active
+    };
+    WorktreeStatus {
+        state,
+        branch,
+        base: Some(base.to_owned()),
+    }
+}
+
 fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, String> {
     match request {
         Request::Running => client
@@ -4802,6 +4915,25 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
                 project_id: project_id.clone(),
                 worktrees: items,
             })
+        }
+        Request::ProjectWorktreeStatuses {
+            canonical,
+            directories,
+        } => {
+            let base = client
+                .vcs_info(canonical)
+                .ok()
+                .and_then(|info| info.branch.current.or(info.branch.default_branch));
+            let statuses = directories
+                .iter()
+                .map(|directory| {
+                    (
+                        directory.clone(),
+                        load_worktree_status(client, directory, base.as_deref()),
+                    )
+                })
+                .collect();
+            Ok(Payload::WorktreeStatuses { statuses })
         }
         Request::Session(session_id) => client
             .get_session(session_id)
@@ -6259,6 +6391,7 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                 s.request(Request::Session(session_id.clone()));
                 s.request(Request::ContextUsage(session_id));
             }
+            s.refresh_worktree_statuses();
             changed
         }
         "form.created" => {
@@ -6534,9 +6667,20 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                     || (s.share.target_open
                         && s.share.selected_project.as_deref() == Some(project_id.as_str()))
                 {
-                    let entry = s.project_worktrees.entry(project_id).or_default();
+                    let entry = s.project_worktrees.entry(project_id.clone()).or_default();
                     if *entry != worktrees {
                         *entry = worktrees;
+                        changed = true;
+                    }
+                }
+                if s.expanded_projects.contains(&project_id) {
+                    s.request_project_worktree_statuses(&project_id);
+                }
+            }
+            Ok(Payload::WorktreeStatuses { statuses }) => {
+                for (directory, status) in statuses {
+                    if s.worktree_statuses.get(&directory) != Some(&status) {
+                        s.worktree_statuses.insert(directory, status);
                         changed = true;
                     }
                 }
@@ -6855,6 +6999,7 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 if let Some(worktrees) = s.project_worktrees.get_mut(&project_id) {
                     worktrees.retain(|item| item.worktree.directory != directory);
                 }
+                s.worktree_statuses.remove(&directory);
                 s.collapsed_worktree_sessions.remove(&directory);
                 s.worktree_remove_open = false;
                 s.worktree_remove_project = None;
@@ -8645,6 +8790,33 @@ fn toggle_project_pin(s: &mut State, project_id: String) {
     }
 }
 
+fn worktree_status_color(l: Look, status: Option<&WorktreeStatus>) -> Color {
+    match status.map(|status| status.state) {
+        Some(WorktreeState::Merged) => {
+            rune::oklch(if l.theme.dark { 0.78 } else { 0.48 }, 0.14, 145.0)
+        }
+        Some(WorktreeState::Dirty) => warning_color(l.theme.dark),
+        Some(WorktreeState::Active) | Some(WorktreeState::Unknown) | None => {
+            rune::oklch(if l.theme.dark { 0.72 } else { 0.55 }, 0.15, 250.0)
+        }
+    }
+}
+
+fn worktree_status_label(name: &str, status: Option<&WorktreeStatus>) -> String {
+    match status.map(|status| status.state) {
+        Some(WorktreeState::Merged) => {
+            let base = status
+                .and_then(|status| status.base.as_deref())
+                .unwrap_or("the main branch");
+            format!("Worktree {name}: merged into {base}")
+        }
+        Some(WorktreeState::Dirty) => format!("Worktree {name}: uncommitted changes"),
+        Some(WorktreeState::Active) | Some(WorktreeState::Unknown) | None => {
+            format!("Worktree {name}: active")
+        }
+    }
+}
+
 fn worktree_label(worktree: &Worktree) -> String {
     Path::new(&worktree.directory)
         .file_name()
@@ -9369,6 +9541,10 @@ fn projects_list(s: &State, l: Look) -> El {
                 let remove_directory = worktree_dir.clone();
                 let remove_name = worktree_name.clone();
                 let strategy = item.worktree.strategy.clone();
+                let worktree_status = s.worktree_statuses.get(&worktree_dir);
+                let worktree_icon_key = format!("worktree-icon-{}-{}", id, index);
+                let worktree_icon_label = worktree_status_label(&worktree_name, worktree_status);
+                let worktree_icon_color = worktree_status_color(l, worktree_status);
                 let worktree_expanded = !s.collapsed_worktree_sessions.contains(&worktree_dir);
                 let worktree_toggle_dir = worktree_dir.clone();
                 let worktree_row_toggle_dir = worktree_dir.clone();
@@ -9397,7 +9573,12 @@ fn projects_list(s: &State, l: Look) -> El {
                     worktree_row = worktree_row.child(fold_spacer());
                 }
                 let mut worktree_row = worktree_row
-                    .child(icon(&ICON_WORKTREE, 13.0).color(t.text_secondary))
+                    .child(
+                        icon(&ICON_WORKTREE, 13.0)
+                            .key(worktree_icon_key)
+                            .label(worktree_icon_label)
+                            .color(worktree_icon_color),
+                    )
                     .child(
                         text(worktree_name)
                             .font(l.styles.ui_label)

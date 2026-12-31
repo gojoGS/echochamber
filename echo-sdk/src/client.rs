@@ -1,9 +1,10 @@
 use opencode_sdk::{
-    AgentInfo, CommandInfo, CreateSessionInput, CreateWorktreeInput, Error, FileSystemEntry,
-    FileSystemList, McpServer, MessageKind, MessageOrder, MessageQuery, ModelInfo, ModelRef,
-    OpencodeClient, Project, ProviderInfo, ReferenceInfo, RevertInfo, Session, SessionCommandInput,
-    SessionContextUsage, SessionExport, SessionMessage, SessionMessagesPage, SessionPromptInput,
-    SessionQuery, SessionStats, SkillInfo, Worktree,
+    AgentInfo, CommandInfo, CreateSessionInput, CreateWorktreeInput, Error, FileDiffInfo,
+    FileSystemEntry, FileSystemList, McpServer, MessageKind, MessageOrder, MessageQuery, ModelInfo,
+    ModelRef, OpencodeClient, Project, ProviderInfo, ReferenceInfo, RevertInfo, Session,
+    SessionCommandInput, SessionContextUsage, SessionExport, SessionMessage, SessionMessagesPage,
+    SessionPromptInput, SessionQuery, SessionStats, SkillInfo, VcsFileStatus, VcsInfo, VcsMode,
+    Worktree,
 };
 
 /// Messages requested per page when progressively loading a transcript.
@@ -211,6 +212,19 @@ impl EchochamberClient {
 
     pub fn list_worktrees(&self, project_id: &str) -> Result<Vec<Worktree>, Error> {
         self.oc_client.worktree_list(project_id, false)
+    }
+
+    pub fn vcs_info(&self, directory: &str) -> Result<VcsInfo, Error> {
+        self.oc_client.vcs_get(Some(directory))
+    }
+
+    pub fn vcs_status(&self, directory: &str) -> Result<Vec<VcsFileStatus>, Error> {
+        self.oc_client.vcs_status(Some(directory))
+    }
+
+    pub fn vcs_committed_diff(&self, directory: &str, base: &str) -> Result<Vec<FileDiffInfo>, Error> {
+        self.oc_client
+            .vcs_diff(Some(directory), VcsMode::Committed, Some(base), None, None)
     }
 
     pub fn create_worktree(&self, input: &CreateWorktreeInput) -> Result<Worktree, Error> {
