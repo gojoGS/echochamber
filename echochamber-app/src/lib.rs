@@ -16657,7 +16657,7 @@ fn fork_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
             )
             .on_press(|s: &mut State, _tx: &mut Tx| fork_from_dialog(s, None)),
         );
-    for (index, (message_id, snippet)) in user_message_entries(s).into_iter().enumerate() {
+    for (index, (message_id, snippet)) in user_message_entries(s).into_iter().rev().enumerate() {
         list = list.child(
             dialog_list_row(
                 format!("session-fork-message-{index}"),
