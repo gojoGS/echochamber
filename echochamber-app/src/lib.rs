@@ -2512,6 +2512,7 @@ struct State {
     show_settings: bool,
     command_palette_open: bool,
     command_palette_selected: usize,
+    command_palette_search: TextEdit,
     popup_menu: Option<PopupMenuRequest>,
     notice: Option<String>,
     session_menu_open: bool,
@@ -2669,6 +2670,7 @@ impl State {
             show_settings: false,
             command_palette_open: false,
             command_palette_selected: 0,
+            command_palette_search: TextEdit::default(),
             popup_menu: None,
             notice: None,
             session_menu_open: false,
@@ -7461,6 +7463,7 @@ fn toggle_project(s: &mut State, project_id: String) {
 fn close_session_dialogs(s: &mut State) {
     s.command_palette_open = false;
     s.command_palette_selected = 0;
+    s.command_palette_search = TextEdit::default();
     s.session_menu_open = false;
     s.fork_dialog_open = false;
     s.timeline_open = false;
@@ -13953,6 +13956,7 @@ fn execute_shortcut_action(s: &mut State, action: ShortcutAction, tx: &mut Tx) -
 fn close_command_palette(s: &mut State) {
     s.command_palette_open = false;
     s.command_palette_selected = 0;
+    s.command_palette_search = TextEdit::default();
 }
 
 fn open_command_palette(s: &mut State, tx: &mut Tx) {
@@ -13963,11 +13967,74 @@ fn open_command_palette(s: &mut State, tx: &mut Tx) {
     clear_inspect(s);
     s.command_palette_open = true;
     s.command_palette_selected = 0;
-    tx.focus_when_shown("command-palette-item-0", true);
+    s.command_palette_search = TextEdit::default();
+    tx.focus_when_shown("command-palette-search", true);
+}
+
+fn fuzzy_match_score(query: &str, candidate: &str) -> Option<i32> {
+    let query: Vec<char> = query
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if query.is_empty() {
+        return Some(0);
+    }
+    let candidate_lower: Vec<char> = candidate.chars().flat_map(char::to_lowercase).collect();
+    let mut score = 0i32;
+    let mut matched = 0usize;
+    let mut previous: Option<usize> = None;
+    for (index, ch) in candidate_lower.iter().enumerate() {
+        if matched >= query.len() {
+            break;
+        }
+        if *ch != query[matched] {
+            continue;
+        }
+        score += 10;
+        if previous.is_some_and(|prev| prev + 1 == index) {
+            score += 12;
+        }
+        if index == 0 || !candidate_lower[index - 1].is_alphanumeric() {
+            score += 8;
+        }
+        previous = Some(index);
+        matched += 1;
+    }
+    if matched < query.len() {
+        return None;
+    }
+    let query_text: String = query.iter().collect();
+    let candidate_text: String = candidate_lower.iter().collect();
+    if candidate_text.contains(&query_text) {
+        score += 100;
+        if candidate_text.starts_with(&query_text) {
+            score += 60;
+        }
+    }
+    score -= candidate.chars().count() as i32 / 4;
+    Some(score)
+}
+
+fn command_palette_matches(query: &str) -> Vec<ShortcutAction> {
+    let mut scored: Vec<(i32, usize, ShortcutAction)> = ShortcutAction::ALL
+        .iter()
+        .copied()
+        .enumerate()
+        .filter_map(|(index, action)| {
+            fuzzy_match_score(query, action.label()).map(|score| (score, index, action))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, action)| action).collect()
 }
 
 fn move_command_palette_selection(s: &mut State, tx: &mut Tx, delta: isize) {
-    let count = ShortcutAction::COUNT;
+    let count = command_palette_matches(&s.command_palette_search.text).len();
+    if count == 0 {
+        s.command_palette_selected = 0;
+        return;
+    }
     let current = s.command_palette_selected.min(count - 1);
     let next = if delta > 0 {
         (current + 1) % count
@@ -13978,7 +14045,6 @@ fn move_command_palette_selection(s: &mut State, tx: &mut Tx, delta: isize) {
     };
     s.command_palette_selected = next;
     let key = format!("command-palette-item-{next}");
-    tx.focus(key.clone(), false);
     tx.scroll_center_unless_visible_in_instant("command-palette-list", key);
 }
 
@@ -14008,12 +14074,20 @@ fn handle_command_palette_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> b
         return true;
     }
     if plain && event.key == Key::Enter {
-        let index = s.command_palette_selected.min(ShortcutAction::COUNT - 1);
-        let action = ShortcutAction::ALL[index];
-        activate_command_palette_action(s, action, tx);
+        let matches = command_palette_matches(&s.command_palette_search.text);
+        if let Some(action) = matches
+            .get(s.command_palette_selected.min(matches.len().saturating_sub(1)))
+            .copied()
+        {
+            activate_command_palette_action(s, action, tx);
+        }
         return true;
     }
-    // Keep other keys from reaching shortcuts or controls behind the palette.
+    // Let the focused search field handle typing and text editing; block everything else
+    // from reaching controls or shortcuts behind the palette.
+    if tx.text_focused() {
+        return false;
+    }
     true
 }
 
@@ -17516,13 +17590,14 @@ fn command_palette_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
         return None;
     }
     let t = l.theme.t;
+    let matches = command_palette_matches(&s.command_palette_search.text);
     let selected = s
         .command_palette_selected
-        .min(ShortcutAction::COUNT.saturating_sub(1));
+        .min(matches.len().saturating_sub(1));
     let panel_width = (ww - 48.0).max(280.0).min(480.0);
-    let panel_height = (ShortcutAction::COUNT as f32 * 34.0 + 12.0)
+    let panel_height = (matches.len().max(1) as f32 * 34.0 + 56.0)
         .min((wh - 120.0).max(160.0))
-        .min(560.0);
+        .min(600.0);
     let x = ((ww - panel_width) * 0.5).max(16.0);
     let y = (wh * 0.10).max(16.0);
     let mut root = el()
@@ -17549,6 +17624,32 @@ fn command_palette_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
             })
             .transition(Transition::none()),
     );
+    let search = text_input(&s.command_palette_search, l.styles.ui_body)
+        .key("command-palette-search")
+        .label("Search actions")
+        .placeholder("Search actions…", t.text_secondary)
+        .color(t.text)
+        .single_line()
+        .w_full()
+        .min_w(0.0)
+        .h(34.0)
+        .padding(8.0)
+        .radius(6.0)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .on_edit(|s: &mut State| &mut s.command_palette_search)
+        .on_input_change(|s: &mut State, _tx: &mut Tx| {
+            s.command_palette_selected = 0;
+        })
+        .on_submit(|s: &mut State, tx: &mut Tx| {
+            let matches = command_palette_matches(&s.command_palette_search.text);
+            if let Some(action) = matches
+                .get(s.command_palette_selected.min(matches.len().saturating_sub(1)))
+                .copied()
+            {
+                activate_command_palette_action(s, action, tx);
+            }
+        });
     let mut list = col()
         .key("command-palette-list")
         .w_full()
@@ -17556,7 +17657,10 @@ fn command_palette_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default());
-    for (index, action) in ShortcutAction::ALL.iter().copied().enumerate() {
+    if matches.is_empty() {
+        list = list.child(note("No matching actions", l));
+    }
+    for (index, action) in matches.iter().copied().enumerate() {
         let keybind = s.compiled_shortcuts[action.index()]
             .as_ref()
             .map(Keybind::label)
@@ -17607,10 +17711,9 @@ fn command_palette_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
                     s.command_palette_selected = index;
                 }
             })
-            .on_hover_change(move |s: &mut State, hovered, tx| {
+            .on_hover_change(move |s: &mut State, hovered, _tx| {
                 if hovered && s.command_palette_open && s.command_palette_selected != index {
                     s.command_palette_selected = index;
-                    tx.focus(format!("command-palette-item-{index}"), false);
                 }
             })
             .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -17628,7 +17731,7 @@ fn command_palette_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
         .min_w(0.0)
         .min_h(0.0)
         .padding(6.0)
-        .gap(2.0)
+        .gap(6.0)
         .radius(10.0)
         .fill(t.card)
         .border(1.0, t.card_border)
@@ -17637,6 +17740,7 @@ fn command_palette_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
         .preserve_focus_on_press(true)
         .hit()
         .on_background_press(|_: &mut State, _: &mut Tx| {})
+        .child(search)
         .child(list);
     root = root.child(panel);
     Some(root)
