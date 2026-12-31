@@ -16,7 +16,7 @@ pub use client::{EventStream, MessageQuery, OpencodeClient, SessionQuery};
 pub use error::Error;
 pub use types::{
     AgentInfo, CommandInfo, ConflictErrorEncoded, ContentKind, CreateSessionInput, EventDurable,
-    CreateWorktreeInput, FileSystemEntry, FileSystemKind, FileSystemList, InfoResponse,
+    CreateWorktreeInput, FileDiffInfo, FileSystemEntry, FileSystemKind, FileSystemList, InfoResponse,
     InvalidRequestErrorEncoded, LocationNotFoundErrorEncoded, McpServer, McpStatus, MessageContent,
     MessageKind, MessageNotFoundErrorEncoded, MessageOrder,
     MessageTime, ModelInfo, ModelRef, ModelVariant, Project, ProjectCommands, ProjectIcon,
@@ -28,7 +28,8 @@ pub use types::{
     SessionNotFoundErrorEncoded, SessionOutcome, SessionPromptInput, SessionStats,
     SessionStatsActivity, SessionStatsModel, SessionStatsRange,
     ServerEvent, SessionTime, SessionsCursor, SessionsPage, SkillInfo, TokenCache, TokenUsage,
-    UnauthorizedErrorEncoded, Worktree, WorktreeErrorData, WorktreeErrorEncoded,
+    UnauthorizedErrorEncoded, VcsBase, VcsBranch, VcsFileStatus, VcsInfo, VcsMode, VcsUntracked,
+    Worktree, WorktreeErrorData, WorktreeErrorEncoded,
 };
 
 #[derive(Deserialize)]

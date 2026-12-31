@@ -17,11 +17,11 @@ use crate::types::{
     FileSystemEntry, FileSystemKind, FileSystemList, InfoResponse, InvalidRequestErrorEncoded,
     LocationNotFoundErrorEncoded, McpServer, MessageKind, MessageNotFoundErrorEncoded,
     MessageOrder, ModelInfo, ModelRef, Project,
-    ProjectNotFoundErrorEncoded, ProviderInfo, ReferenceInfo, RevertInfo, Session, SessionActive,
-    SessionBusyErrorEncoded, SessionCommandInput, SessionContextUsage, SessionExport,
+    FileDiffInfo, ProjectNotFoundErrorEncoded, ProviderInfo, ReferenceInfo, RevertInfo, Session,
+    SessionActive, SessionBusyErrorEncoded, SessionCommandInput, SessionContextUsage, SessionExport,
     SessionMessage, SessionMessagesPage, SessionNotFoundErrorEncoded, SessionPromptInput,
-    ServerEvent, SessionStats, SessionsPage, SkillInfo, UnauthorizedErrorEncoded, Worktree,
-    WorktreeErrorEncoded,
+    ServerEvent, SessionStats, SessionsPage, SkillInfo, UnauthorizedErrorEncoded, VcsBase,
+    VcsFileStatus, VcsInfo, VcsMode, VcsUntracked, Worktree, WorktreeErrorEncoded,
 };
 
 /// Message pages can be tens of MB for sessions with large tool outputs, above ureq's 10 MiB
@@ -398,6 +398,71 @@ impl OpencodeClient {
             )),
             status => Err(Error::UnexpectedStatus { status, body }),
         }
+    }
+
+    /// `GET /api/vcs?location[directory]=…`: provider and current/default branch info.
+    pub fn vcs_get(&self, directory: Option<&str>) -> Result<VcsInfo, Error> {
+        let envelope: VcsEnvelope<VcsInfo> =
+            self.get_api("/api/vcs", &location_params(directory))?;
+        Ok(envelope.data)
+    }
+
+    /// `GET /api/vcs/base?location[directory]=…`: inferred review base, or `None` when the
+    /// repository has no usable base metadata.
+    pub fn vcs_base(&self, directory: Option<&str>) -> Result<Option<VcsBase>, Error> {
+        let envelope: VcsEnvelope<Option<VcsBase>> =
+            self.get_api("/api/vcs/base", &location_params(directory))?;
+        Ok(envelope.data)
+    }
+
+    /// `GET /api/vcs/status?location[directory]=…`: uncommitted working-copy changes.
+    pub fn vcs_status(&self, directory: Option<&str>) -> Result<Vec<VcsFileStatus>, Error> {
+        let envelope: VcsEnvelope<Vec<VcsFileStatus>> =
+            self.get_api("/api/vcs/status", &location_params(directory))?;
+        Ok(envelope.data)
+    }
+
+    /// `GET /api/vcs/branch?location[directory]=…`: local and remote branch names.
+    pub fn vcs_branches(
+        &self,
+        directory: Option<&str>,
+        search: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<String>, Error> {
+        let mut params = location_params(directory);
+        if let Some(search) = search {
+            params.push(("search", search.to_owned()));
+        }
+        if let Some(limit) = limit {
+            params.push(("limit", limit.to_string()));
+        }
+        let envelope: VcsEnvelope<Vec<String>> = self.get_api("/api/vcs/branch", &params)?;
+        Ok(envelope.data)
+    }
+
+    /// `GET /api/vcs/diff?location[directory]=…&mode=…`: per-file diffs. `base` overrides the
+    /// comparison without saving it.
+    pub fn vcs_diff(
+        &self,
+        directory: Option<&str>,
+        mode: VcsMode,
+        base: Option<&str>,
+        context: Option<&str>,
+        untracked: Option<VcsUntracked>,
+    ) -> Result<Vec<FileDiffInfo>, Error> {
+        let mut params = location_params(directory);
+        params.push(("mode", mode.as_query().to_owned()));
+        if let Some(base) = base {
+            params.push(("base", base.to_owned()));
+        }
+        if let Some(context) = context {
+            params.push(("context", context.to_owned()));
+        }
+        if let Some(untracked) = untracked {
+            params.push(("untracked", untracked.as_query().to_owned()));
+        }
+        let envelope: VcsEnvelope<Vec<FileDiffInfo>> = self.get_api("/api/vcs/diff", &params)?;
+        Ok(envelope.data)
     }
 
     /// `session.list`, following `cursor.next` until the last page. [`session_list`] is the same
@@ -1513,6 +1578,11 @@ fn encode_uri_path(path: &str) -> String {
 #[derive(Deserialize)]
 struct ListEnvelope<T> {
     data: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct VcsEnvelope<T> {
+    data: T,
 }
 
 /// The worktree endpoints return either `WorktreeError` or `InvalidRequestError` on 400; the
