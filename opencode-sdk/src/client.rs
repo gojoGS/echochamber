@@ -20,8 +20,9 @@ use crate::types::{
     FileDiffInfo, ProjectNotFoundErrorEncoded, ProviderInfo, ReferenceInfo, RevertInfo, Session,
     SessionActive, SessionBusyErrorEncoded, SessionCommandInput, SessionContextUsage, SessionExport,
     SessionMessage, SessionMessagesPage, SessionNotFoundErrorEncoded, SessionPromptInput,
-    ServerEvent, SessionStats, SessionsPage, SkillInfo, UnauthorizedErrorEncoded, VcsBase,
-    VcsFileStatus, VcsInfo, VcsMode, VcsUntracked, Worktree, WorktreeErrorEncoded,
+    ServerEvent, SessionStats, SessionsPage, ShellInfo, ShellOutput, SkillInfo,
+    UnauthorizedErrorEncoded, VcsBase, VcsFileStatus, VcsInfo, VcsMode, VcsUntracked, Worktree,
+    WorktreeErrorEncoded,
 };
 
 /// Message pages can be tens of MB for sessions with large tool outputs, above ureq's 10 MiB
@@ -402,7 +403,7 @@ impl OpencodeClient {
 
     /// `GET /api/vcs?location[directory]=…`: provider and current/default branch info.
     pub fn vcs_get(&self, directory: Option<&str>) -> Result<VcsInfo, Error> {
-        let envelope: VcsEnvelope<VcsInfo> =
+        let envelope: DataEnvelope<VcsInfo> =
             self.get_api("/api/vcs", &location_params(directory))?;
         Ok(envelope.data)
     }
@@ -410,14 +411,14 @@ impl OpencodeClient {
     /// `GET /api/vcs/base?location[directory]=…`: inferred review base, or `None` when the
     /// repository has no usable base metadata.
     pub fn vcs_base(&self, directory: Option<&str>) -> Result<Option<VcsBase>, Error> {
-        let envelope: VcsEnvelope<Option<VcsBase>> =
+        let envelope: DataEnvelope<Option<VcsBase>> =
             self.get_api("/api/vcs/base", &location_params(directory))?;
         Ok(envelope.data)
     }
 
     /// `GET /api/vcs/status?location[directory]=…`: uncommitted working-copy changes.
     pub fn vcs_status(&self, directory: Option<&str>) -> Result<Vec<VcsFileStatus>, Error> {
-        let envelope: VcsEnvelope<Vec<VcsFileStatus>> =
+        let envelope: DataEnvelope<Vec<VcsFileStatus>> =
             self.get_api("/api/vcs/status", &location_params(directory))?;
         Ok(envelope.data)
     }
@@ -436,7 +437,7 @@ impl OpencodeClient {
         if let Some(limit) = limit {
             params.push(("limit", limit.to_string()));
         }
-        let envelope: VcsEnvelope<Vec<String>> = self.get_api("/api/vcs/branch", &params)?;
+        let envelope: DataEnvelope<Vec<String>> = self.get_api("/api/vcs/branch", &params)?;
         Ok(envelope.data)
     }
 
@@ -461,8 +462,110 @@ impl OpencodeClient {
         if let Some(untracked) = untracked {
             params.push(("untracked", untracked.as_query().to_owned()));
         }
-        let envelope: VcsEnvelope<Vec<FileDiffInfo>> = self.get_api("/api/vcs/diff", &params)?;
+        let envelope: DataEnvelope<Vec<FileDiffInfo>> = self.get_api("/api/vcs/diff", &params)?;
         Ok(envelope.data)
+    }
+
+    /// `POST /api/shell`: spawn one non-interactive shell command for a location.
+    pub fn shell_create(
+        &self,
+        directory: Option<&str>,
+        command: &str,
+        cwd: Option<&str>,
+        timeout_ms: Option<u64>,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<ShellInfo, Error> {
+        #[derive(Serialize)]
+        struct ShellInput<'a> {
+            command: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            cwd: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            timeout: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            metadata: Option<serde_json::Value>,
+        }
+
+        let input = ShellInput {
+            command,
+            cwd,
+            timeout: timeout_ms,
+            metadata,
+        };
+        let mut request = self.agent.post(format!("{}/api/shell", self.base));
+        for (key, value) in location_params(directory) {
+            request = request.query(key, value);
+        }
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.send_json(&input).map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            200 => serde_json::from_str::<DataEnvelope<ShellInfo>>(&body)
+                .map(|envelope| envelope.data)
+                .map_err(Error::Decode),
+            400 => Err(Error::InvalidRequestError(
+                serde_json::from_str::<InvalidRequestErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `GET /api/shell/{id}`: status and exit code for one shell command.
+    pub fn shell_get(&self, directory: Option<&str>, id: &str) -> Result<ShellInfo, Error> {
+        let envelope: DataEnvelope<ShellInfo> = self.get_api(
+            &format!("/api/shell/{}", encode_uri_path(id)),
+            &location_params(directory),
+        )?;
+        Ok(envelope.data)
+    }
+
+    /// `GET /api/shell/{id}/output`: captured combined output from byte 0 (the default page).
+    pub fn shell_output(&self, directory: Option<&str>, id: &str) -> Result<ShellOutput, Error> {
+        let envelope: DataEnvelope<ShellOutput> = self.get_api(
+            &format!("/api/shell/{}/output", encode_uri_path(id)),
+            &location_params(directory),
+        )?;
+        Ok(envelope.data)
+    }
+
+    /// `DELETE /api/shell/{id}`: terminate and remove a shell command and its output.
+    pub fn shell_remove(&self, directory: Option<&str>, id: &str) -> Result<(), Error> {
+        let mut request = self
+            .agent
+            .delete(format!("{}/api/shell/{}", self.base, encode_uri_path(id)));
+        for (key, value) in location_params(directory) {
+            request = request.query(key, value);
+        }
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.call().map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        if status == 204 {
+            return Ok(());
+        }
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            400 => Err(Error::InvalidRequestError(
+                serde_json::from_str::<InvalidRequestErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
     }
 
     /// `session.list`, following `cursor.next` until the last page. [`session_list`] is the same
@@ -1581,7 +1684,7 @@ struct ListEnvelope<T> {
 }
 
 #[derive(Deserialize)]
-struct VcsEnvelope<T> {
+struct DataEnvelope<T> {
     data: T,
 }
 

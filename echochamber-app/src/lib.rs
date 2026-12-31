@@ -576,6 +576,11 @@ enum Request {
         canonical: String,
         directories: Vec<String>,
     },
+    MergeWorktree {
+        project_id: String,
+        canonical: String,
+        directory: String,
+    },
     Session(String),
     BrainstormSessions,
     Messages(String),
@@ -890,6 +895,7 @@ enum WorktreeState {
     Active,
     Merged,
     Dirty,
+    Conflicts,
     Unknown,
 }
 
@@ -2046,6 +2052,11 @@ enum Payload {
     },
     WorktreeStatuses {
         statuses: Vec<(String, WorktreeStatus)>,
+    },
+    WorktreeMerged {
+        project_id: String,
+        directory: String,
+        base: String,
     },
     Session(Box<Session>),
     BrainstormSessions(Vec<Session>),
@@ -4755,8 +4766,20 @@ fn collect_directory_sessions(
     Ok(items)
 }
 
+fn canonical_base_branch(client: &EchochamberClient, canonical: &str) -> Option<String> {
+    client
+        .vcs_info(canonical)
+        .ok()
+        .and_then(|info| info.branch.current.or(info.branch.default_branch))
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
 fn load_worktree_status(
     client: &EchochamberClient,
+    canonical: &str,
     directory: &str,
     base: Option<&str>,
 ) -> WorktreeStatus {
@@ -4789,7 +4812,25 @@ fn load_worktree_status(
     } else if diff.is_empty() {
         WorktreeState::Merged
     } else {
-        WorktreeState::Active
+        match branch.as_deref() {
+            Some(branch) => {
+                let command = format!(
+                    "git merge-tree --write-tree --no-messages {} {} >/dev/null 2>&1",
+                    shell_quote(base),
+                    shell_quote(branch)
+                );
+                match client.run_shell(canonical, canonical, &command, 30_000) {
+                    Ok(result) if result.status == "exited" && result.exit == Some(0) => {
+                        WorktreeState::Active
+                    }
+                    Ok(result) if result.status == "exited" && result.exit == Some(1) => {
+                        WorktreeState::Conflicts
+                    }
+                    _ => WorktreeState::Unknown,
+                }
+            }
+            None => WorktreeState::Active,
+        }
     };
     WorktreeStatus {
         state,
@@ -4916,20 +4957,61 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
             canonical,
             directories,
         } => {
-            let base = client
-                .vcs_info(canonical)
-                .ok()
-                .and_then(|info| info.branch.current.or(info.branch.default_branch));
+            let base = canonical_base_branch(client, canonical);
             let statuses = directories
                 .iter()
                 .map(|directory| {
                     (
                         directory.clone(),
-                        load_worktree_status(client, directory, base.as_deref()),
+                        load_worktree_status(client, canonical, directory, base.as_deref()),
                     )
                 })
                 .collect();
             Ok(Payload::WorktreeStatuses { statuses })
+        }
+        Request::MergeWorktree {
+            project_id,
+            canonical,
+            directory,
+        } => {
+            let Some(base) = canonical_base_branch(client, canonical) else {
+                return Err("Could not determine the canonical branch".to_owned());
+            };
+            let status = load_worktree_status(client, canonical, directory, Some(&base));
+            if status.state != WorktreeState::Active {
+                return Err(match status.state {
+                    WorktreeState::Dirty => "Worktree has uncommitted changes".to_owned(),
+                    WorktreeState::Merged => "Worktree is already merged".to_owned(),
+                    WorktreeState::Conflicts => {
+                        format!("Worktree conflicts with {base}")
+                    }
+                    WorktreeState::Unknown => {
+                        "Could not determine worktree status".to_owned()
+                    }
+                    WorktreeState::Active => unreachable!(),
+                });
+            }
+            let Some(branch) = status.branch.as_deref() else {
+                return Err("Worktree has no checked-out branch".to_owned());
+            };
+            let command = format!("git merge --no-edit {}", shell_quote(branch));
+            let result = client.run_shell(canonical, canonical, &command, 120_000)?;
+            if result.status != "exited" || result.exit != Some(0) {
+                let detail = result.output.trim();
+                return Err(if detail.is_empty() {
+                    format!("Could not merge {branch} into {base}")
+                } else {
+                    format!("Could not merge {branch} into {base}: {detail}")
+                });
+            }
+            client.remove_worktree(project_id, directory, false).map_err(|error| {
+                format!("Merged {branch} into {base}, but could not remove worktree: {error}")
+            })?;
+            Ok(Payload::WorktreeMerged {
+                project_id: project_id.clone(),
+                directory: directory.clone(),
+                base,
+            })
         }
         Request::Session(session_id) => client
             .get_session(session_id)
@@ -6681,6 +6763,25 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                     }
                 }
             }
+            Ok(Payload::WorktreeMerged {
+                project_id,
+                directory,
+                base,
+            }) => {
+                if let Some(worktrees) = s.project_worktrees.get_mut(&project_id) {
+                    worktrees.retain(|item| item.worktree.directory != directory);
+                }
+                s.worktree_statuses.remove(&directory);
+                s.collapsed_worktree_sessions.remove(&directory);
+                let name = Path::new(&directory)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| directory.clone());
+                s.notice = Some(format!("Merged {name} into {base} and removed worktree"));
+                refresh_after_session_change(s);
+                changed = true;
+            }
             Ok(Payload::Session(session)) => {
                 remember_session_meta(s, &session);
                 if s.open_session.as_deref() == Some(session.id.as_str()) {
@@ -7320,6 +7421,11 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 Request::ForkSession { .. } => {
                     s.brainstorm.pending_fork = None;
                     s.notice = Some(error.clone());
+                    changed = true;
+                }
+                Request::MergeWorktree { .. } => {
+                    s.notice = Some(error.clone());
+                    refresh_after_session_change(s);
                     changed = true;
                 }
                 Request::DeleteSession { .. } => {
@@ -8789,6 +8895,7 @@ fn worktree_status_color(l: Look, status: Option<&WorktreeStatus>) -> Color {
             rune::oklch(if l.theme.dark { 0.78 } else { 0.48 }, 0.14, 145.0)
         }
         Some(WorktreeState::Dirty) => warning_color(l.theme.dark),
+        Some(WorktreeState::Conflicts) => error_color(l.theme.dark),
         Some(WorktreeState::Active) | Some(WorktreeState::Unknown) | None => {
             rune::oklch(if l.theme.dark { 0.72 } else { 0.55 }, 0.15, 250.0)
         }
@@ -8804,10 +8911,27 @@ fn worktree_status_label(name: &str, status: Option<&WorktreeStatus>) -> String 
             format!("Worktree {name}: merged into {base}")
         }
         Some(WorktreeState::Dirty) => format!("Worktree {name}: uncommitted changes"),
+        Some(WorktreeState::Conflicts) => {
+            let base = status
+                .and_then(|status| status.base.as_deref())
+                .unwrap_or("the main branch");
+            format!("Worktree {name}: conflicts with {base}")
+        }
         Some(WorktreeState::Active) | Some(WorktreeState::Unknown) | None => {
             format!("Worktree {name}: active")
         }
     }
+}
+
+fn worktree_is_mergeable(status: Option<&WorktreeStatus>) -> bool {
+    matches!(
+        status,
+        Some(WorktreeStatus {
+            state: WorktreeState::Active,
+            branch: Some(_),
+            base: Some(_),
+        })
+    )
 }
 
 fn worktree_label(worktree: &Worktree) -> String {
@@ -9129,9 +9253,44 @@ fn confirm_remove_worktree(s: &mut State, _tx: &mut Tx) {
     });
 }
 
-fn open_worktree_menu(tx: &mut Tx, project_id: String, directory: String, press: PointerPress) {
+fn merge_worktree_by_id(s: &mut State, project_id: &str, directory: &str) {
+    if s.pending.values().any(|request| {
+        matches!(
+            request,
+            Request::MergeWorktree { directory: pending, .. } if pending == directory
+        )
+    }) {
+        return;
+    }
+    let Some(canonical) = s
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .map(|project| project.canonical.clone())
+    else {
+        return;
+    };
+    s.notice = Some("Merging worktree…".to_owned());
+    s.enqueue(Request::MergeWorktree {
+        project_id: project_id.to_owned(),
+        canonical,
+        directory: directory.to_owned(),
+    });
+}
+
+fn open_worktree_menu(
+    tx: &mut Tx,
+    project_id: String,
+    directory: String,
+    mergeable: bool,
+    press: PointerPress,
+) {
     let menu = PopupMenu::new()
         .item(PopupItem::new("new-session", "New session here"))
+        .item(
+            PopupItem::new("merge-worktree", "Merge and remove")
+                .enabled(mergeable),
+        )
         .item(PopupItem::new("remove-worktree", "Remove worktree…"));
     tx.popup_menu(
         menu,
@@ -9139,6 +9298,9 @@ fn open_worktree_menu(tx: &mut Tx, project_id: String, directory: String, press:
         move |s: &mut State, picked, _tx| match picked {
             Some("new-session") => {
                 create_session_in_directory(s, directory.clone());
+            }
+            Some("merge-worktree") => {
+                merge_worktree_by_id(s, &project_id, &directory);
             }
             Some("remove-worktree") => {
                 open_worktree_remove_dialog(s, project_id.clone(), directory.clone());
@@ -9530,6 +9692,7 @@ fn projects_list(s: &State, l: Look) -> El {
                 let menu_directory = worktree_dir.clone();
                 let new_session_dir = worktree_dir.clone();
                 let new_session_name = worktree_name.clone();
+                let merge_name = worktree_name.clone();
                 let remove_project = id.clone();
                 let remove_directory = worktree_dir.clone();
                 let remove_name = worktree_name.clone();
@@ -9538,6 +9701,7 @@ fn projects_list(s: &State, l: Look) -> El {
                 let worktree_icon_key = format!("worktree-icon-{}-{}", id, index);
                 let worktree_icon_label = worktree_status_label(&worktree_name, worktree_status);
                 let worktree_icon_color = worktree_status_color(l, worktree_status);
+                let mergeable = worktree_is_mergeable(worktree_status);
                 let worktree_expanded = !s.collapsed_worktree_sessions.contains(&worktree_dir);
                 let worktree_toggle_dir = worktree_dir.clone();
                 let worktree_row_toggle_dir = worktree_dir.clone();
@@ -9593,6 +9757,25 @@ fn projects_list(s: &State, l: Look) -> El {
                             .max_lines(1),
                     );
                 }
+                if mergeable {
+                    let merge_project = id.clone();
+                    let merge_directory = worktree_dir.clone();
+                    worktree_row = worktree_row.child(
+                        el().key(format!("worktree-merge-{}-{}", id, index))
+                            .role("button")
+                            .label(format!("Merge and remove worktree {merge_name}"))
+                            .size(22.0, 22.0)
+                            .center()
+                            .radius(5.0)
+                            .hover(t.hover)
+                            .press(t.press)
+                            .focusable(true)
+                            .child(icon(&ICON_CHECK, 13.0).color(worktree_icon_color))
+                            .on_press(move |s: &mut State, _tx: &mut Tx| {
+                                merge_worktree_by_id(s, &merge_project, &merge_directory)
+                            }),
+                    );
+                }
                 worktree_row = worktree_row
                     .child(
                         el().key(format!("worktree-new-session-{}-{}", id, index))
@@ -9629,7 +9812,13 @@ fn projects_list(s: &State, l: Look) -> El {
                             }),
                     )
                     .on_secondary_press(move |_s: &mut State, press: PointerPress, tx: &mut Tx| {
-                        open_worktree_menu(tx, menu_project.clone(), menu_directory.clone(), press);
+                        open_worktree_menu(
+                            tx,
+                            menu_project.clone(),
+                            menu_directory.clone(),
+                            mergeable,
+                            press,
+                        );
                     });
                 nested = nested.child(worktree_row);
                 if worktree_expanded && !visible_sessions.is_empty() {
