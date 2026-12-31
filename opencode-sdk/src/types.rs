@@ -200,6 +200,48 @@ impl VcsUntracked {
     }
 }
 
+/// `Shell.Info`: a server-run shell command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShellInfo {
+    pub id: String,
+    pub status: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u64>,
+    #[serde(default)]
+    pub exit: Option<f64>,
+    #[serde(default)]
+    pub signal: Option<String>,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+    #[serde(default)]
+    pub time: Option<ShellTime>,
+}
+
+/// `Shell.Info.time`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShellTime {
+    pub started: f64,
+    #[serde(default)]
+    pub completed: Option<f64>,
+}
+
+/// `GET /api/shell/{id}/output`'s 200 `data`: a page of captured output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellOutput {
+    pub output: String,
+    pub cursor: u64,
+    pub size: u64,
+    pub truncated: bool,
+}
+
 /// `GET /api/info`'s 400 body: the request was malformed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvalidRequestErrorEncoded {

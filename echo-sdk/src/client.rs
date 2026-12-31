@@ -15,6 +15,13 @@ pub struct EchochamberClient {
     oc_client: OpencodeClient,
 }
 
+#[derive(Clone, Debug)]
+pub struct ShellRunResult {
+    pub status: String,
+    pub exit: Option<i32>,
+    pub output: String,
+}
+
 impl EchochamberClient {
     pub fn new(oc_client: OpencodeClient) -> Self {
         Self { oc_client }
@@ -225,6 +232,46 @@ impl EchochamberClient {
     pub fn vcs_committed_diff(&self, directory: &str, base: &str) -> Result<Vec<FileDiffInfo>, Error> {
         self.oc_client
             .vcs_diff(Some(directory), VcsMode::Committed, Some(base), None, None)
+    }
+
+    /// Runs one non-interactive shell command through the server and waits for it to exit.
+    pub fn run_shell(
+        &self,
+        directory: &str,
+        cwd: &str,
+        command: &str,
+        timeout_ms: u64,
+    ) -> Result<ShellRunResult, String> {
+        let started = self
+            .oc_client
+            .shell_create(Some(directory), command, Some(cwd), Some(timeout_ms), None)
+            .map_err(|error| error.to_string())?;
+        let id = started.id.clone();
+        let mut info = started;
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(timeout_ms.saturating_add(5_000));
+        while info.status == "running" {
+            if std::time::Instant::now() >= deadline {
+                let _ = self.oc_client.shell_remove(Some(directory), &id);
+                return Err("Timed out waiting for server shell command".to_owned());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            info = self
+                .oc_client
+                .shell_get(Some(directory), &id)
+                .map_err(|error| error.to_string())?;
+        }
+        let output = self
+            .oc_client
+            .shell_output(Some(directory), &id)
+            .map(|output| output.output)
+            .unwrap_or_default();
+        let _ = self.oc_client.shell_remove(Some(directory), &id);
+        Ok(ShellRunResult {
+            status: info.status,
+            exit: info.exit.map(|exit| exit as i32),
+            output,
+        })
     }
 
     pub fn create_worktree(&self, input: &CreateWorktreeInput) -> Result<Worktree, Error> {

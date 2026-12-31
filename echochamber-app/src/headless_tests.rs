@@ -3884,6 +3884,83 @@ fn headless_project_session_context_menu_actions() {
 }
 
 #[test]
+fn headless_merge_worktree_success_removes_row_and_refreshes() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1100.0, 1000.0));
+    deliver(
+        &mut rt,
+        Request::Projects,
+        Ok(Payload::Projects {
+            projects: vec![project("p1", "Alpha")],
+            latest_finished: HashMap::new(),
+            session_meta: HashMap::new(),
+        }),
+    );
+    rt.update(|s, _| s.pending.clear());
+    rt.click("project-p1");
+    deliver(
+        &mut rt,
+        Request::ProjectWorktrees {
+            project_id: "p1".to_owned(),
+        },
+        Ok(Payload::ProjectWorktrees {
+            project_id: "p1".to_owned(),
+            worktrees: vec![ProjectWorktree {
+                worktree: Worktree {
+                    directory: "/tmp/p1-wt".to_owned(),
+                    strategy: Some("git".to_owned()),
+                },
+                sessions: Vec::new(),
+            }],
+        }),
+    );
+    deliver(
+        &mut rt,
+        Request::ProjectWorktreeStatuses {
+            canonical: "/tmp/p1".to_owned(),
+            directories: vec!["/tmp/p1-wt".to_owned()],
+        },
+        Ok(Payload::WorktreeStatuses {
+            statuses: vec![(
+                "/tmp/p1-wt".to_owned(),
+                WorktreeStatus {
+                    state: WorktreeState::Active,
+                    branch: Some("feature".to_owned()),
+                    base: Some("master".to_owned()),
+                },
+            )],
+        }),
+    );
+    rt.click("worktree-merge-p1-0");
+    rt.update(|s, _| s.pending.clear());
+    deliver(
+        &mut rt,
+        Request::MergeWorktree {
+            project_id: "p1".to_owned(),
+            canonical: "/tmp/p1".to_owned(),
+            directory: "/tmp/p1-wt".to_owned(),
+        },
+        Ok(Payload::WorktreeMerged {
+            project_id: "p1".to_owned(),
+            directory: "/tmp/p1-wt".to_owned(),
+            base: "master".to_owned(),
+        }),
+    );
+    assert!(rt.find("worktree-p1-0").is_none());
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some("Merged p1-wt into master and removed worktree")
+    );
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(
+            request,
+            Request::ProjectWorktrees { project_id } if project_id == "p1"
+        )
+    }));
+}
+
+#[test]
 fn headless_project_worktrees_listing_creation_and_removal() {
     let _lock = lock();
     let _config = TestConfig::new();
@@ -4031,6 +4108,65 @@ fn headless_project_worktrees_listing_creation_and_removal() {
         dirty_icon.text_color,
         Some(worktree_status_color(look, Some(&dirty)))
     );
+
+    let conflicts = WorktreeStatus {
+        state: WorktreeState::Conflicts,
+        branch: Some("feature".to_owned()),
+        base: Some("master".to_owned()),
+    };
+    deliver(
+        &mut rt,
+        Request::ProjectWorktreeStatuses {
+            canonical: "/tmp/p1".to_owned(),
+            directories: vec!["/tmp/p1-wt".to_owned()],
+        },
+        Ok(Payload::WorktreeStatuses {
+            statuses: vec![("/tmp/p1-wt".to_owned(), conflicts.clone())],
+        }),
+    );
+    let conflict_icon = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("worktree-icon-p1-0"))
+        .expect("conflicting worktree icon");
+    assert_eq!(
+        conflict_icon.label.as_deref(),
+        Some("Worktree p1-wt: conflicts with master")
+    );
+    assert_eq!(
+        conflict_icon.text_color,
+        Some(worktree_status_color(look, Some(&conflicts)))
+    );
+    assert!(rt.find("worktree-merge-p1-0").is_none());
+
+    // Only clean, unmerged, conflict-free worktrees get the merge action.
+    let active = WorktreeStatus {
+        state: WorktreeState::Active,
+        branch: Some("feature".to_owned()),
+        base: Some("master".to_owned()),
+    };
+    deliver(
+        &mut rt,
+        Request::ProjectWorktreeStatuses {
+            canonical: "/tmp/p1".to_owned(),
+            directories: vec!["/tmp/p1-wt".to_owned()],
+        },
+        Ok(Payload::WorktreeStatuses {
+            statuses: vec![("/tmp/p1-wt".to_owned(), active)],
+        }),
+    );
+    assert!(rt.find("worktree-merge-p1-0").is_some());
+    rt.click("worktree-merge-p1-0");
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(
+            request,
+            Request::MergeWorktree { project_id, canonical, directory }
+                if project_id == "p1"
+                    && canonical == "/tmp/p1"
+                    && directory == "/tmp/p1-wt"
+        )
+    }));
+    rt.update(|s, _| s.pending.clear());
 
     // Base sessions and worktrees sit directly under the project; worktree sessions are nested.
     let base_rect = rt

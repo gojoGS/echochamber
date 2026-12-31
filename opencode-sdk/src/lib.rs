@@ -27,9 +27,10 @@ pub use types::{
     SessionForkBoundary, SessionLocation, SessionMessage, SessionMessagesPage,
     SessionNotFoundErrorEncoded, SessionOutcome, SessionPromptInput, SessionStats,
     SessionStatsActivity, SessionStatsModel, SessionStatsRange,
-    ServerEvent, SessionTime, SessionsCursor, SessionsPage, SkillInfo, TokenCache, TokenUsage,
-    UnauthorizedErrorEncoded, VcsBase, VcsBranch, VcsFileStatus, VcsInfo, VcsMode, VcsUntracked,
-    Worktree, WorktreeErrorData, WorktreeErrorEncoded,
+    ServerEvent, SessionTime, SessionsCursor, SessionsPage, ShellInfo, ShellOutput, ShellTime,
+    SkillInfo, TokenCache, TokenUsage, UnauthorizedErrorEncoded, VcsBase, VcsBranch,
+    VcsFileStatus, VcsInfo, VcsMode, VcsUntracked, Worktree, WorktreeErrorData,
+    WorktreeErrorEncoded,
 };
 
 #[derive(Deserialize)]
