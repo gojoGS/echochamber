@@ -6500,28 +6500,29 @@ fn headless_command_palette_lists_actions_navigates_and_executes() {
     seed_conversation(&mut rt);
     rt.update(|s, _| s.pending.clear());
 
-    // Ctrl+P opens the palette focused on the first action.
+    // Ctrl+P opens the palette focused on its search bar with every action listed.
     ctrl(&mut rt, Key::Command('p'));
     assert!(rt.state.command_palette_open);
     assert!(rt.find("command-palette").is_some());
+    assert!(rt.find("command-palette-search").is_some());
     assert_eq!(rt.state.command_palette_selected, 0);
     assert_eq!(
         focused_key(&rt).as_deref(),
-        Some("command-palette-item-0")
+        Some("command-palette-search")
     );
     assert!(rt.find(&format!("command-palette-item-{}", ShortcutAction::COUNT - 1)).is_some());
 
-    // Arrow keys traverse the list and move focus with the selection.
+    // Arrow keys traverse the list while the search bar keeps focus.
     key(&mut rt, Key::Down, Mods::default());
     assert_eq!(rt.state.command_palette_selected, 1);
     assert_eq!(
         focused_key(&rt).as_deref(),
-        Some("command-palette-item-1")
+        Some("command-palette-search")
     );
     key(&mut rt, Key::Up, Mods::default());
     assert_eq!(rt.state.command_palette_selected, 0);
 
-    // Hovering with the mouse selects the hovered action.
+    // Hovering with the mouse selects the hovered action without stealing search focus.
     let (item_rect, _) = rt
         .presented("command-palette-item-2")
         .expect("palette item 2");
@@ -6530,7 +6531,7 @@ fn headless_command_palette_lists_actions_navigates_and_executes() {
     assert_eq!(rt.state.command_palette_selected, 2);
     assert_eq!(
         focused_key(&rt).as_deref(),
-        Some("command-palette-item-2")
+        Some("command-palette-search")
     );
 
     // Enter executes the selected action and closes the palette.
@@ -6545,6 +6546,33 @@ fn headless_command_palette_lists_actions_navigates_and_executes() {
     rt.frame(0.0);
     assert!(!rt.state.command_palette_open);
     assert_eq!(focused_key(&rt).as_deref(), Some("composer"));
+
+    // Typing fuzzy-filters the actions and resets selection to the best match.
+    ctrl(&mut rt, Key::Command('p'));
+    key(&mut rt, Key::Down, Mods::default());
+    paste_text(&mut rt, "rnms");
+    assert_eq!(rt.state.command_palette_search.text, "rnms");
+    assert_eq!(rt.state.command_palette_selected, 0);
+    let matches = command_palette_matches("rnms");
+    assert_eq!(matches.first().copied(), Some(ShortcutAction::RenameSession));
+    assert!(rt.find("command-palette-item-0").is_some());
+    assert!(rt.find("command-palette-item-1").is_none());
+    key(&mut rt, Key::Enter, Mods::default());
+    assert!(!rt.state.command_palette_open);
+    assert!(rt.state.rename_open);
+
+    // Reopening starts with a fresh query; no matches leaves the palette open until Escape.
+    key(&mut rt, Key::Escape, Mods::default());
+    ctrl(&mut rt, Key::Command('p'));
+    assert!(rt.state.command_palette_search.text.is_empty());
+    paste_text(&mut rt, "zzzz");
+    assert!(command_palette_matches("zzzz").is_empty());
+    assert!(rt.find("command-palette-item-0").is_none());
+    key(&mut rt, Key::Enter, Mods::default());
+    assert!(rt.state.command_palette_open);
+    key(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.command_palette_open);
+    assert!(rt.find("command-palette").is_none());
 
     // Escape dismisses without running anything.
     ctrl(&mut rt, Key::Command('p'));
