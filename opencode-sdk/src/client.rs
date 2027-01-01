@@ -21,6 +21,7 @@ use crate::types::{
     SessionActive, SessionBusyErrorEncoded, SessionCommandInput, SessionContextUsage, SessionExport,
     SessionMessage, SessionMessagesPage, SessionNotFoundErrorEncoded, SessionPromptInput,
     ServerEvent, SessionStats, SessionsPage, ShellInfo, ShellOutput, SkillInfo,
+    FormInfo, InboxDelivery, InboxItem, PermissionRequest,
     UnauthorizedErrorEncoded, VcsBase, VcsFileStatus, VcsInfo, VcsMode, VcsUntracked, Worktree,
     WorktreeErrorEncoded,
 };
@@ -1561,6 +1562,241 @@ impl OpencodeClient {
         self.get_list("/api/mcp", &params)
     }
 
+
+    /// `GET /api/session/{sessionID}/inbox`: prompts waiting to be delivered to a running
+    /// session.
+    pub fn session_inbox(&self, session_id: &str) -> Result<Vec<InboxItem>, Error> {
+        self.get_list(
+            &format!("/api/session/{}/inbox", encode_uri_path(session_id)),
+            &[],
+        )
+    }
+
+    /// `DELETE /api/session/{sessionID}/inbox/{inboxID}`: cancels a queued item.
+    pub fn cancel_inbox_item(&self, session_id: &str, inbox_id: &str) -> Result<(), Error> {
+        let mut request = self.agent.delete(format!(
+            "{}/api/session/{}/inbox/{}",
+            self.base,
+            encode_uri_path(session_id),
+            encode_uri_path(inbox_id)
+        ));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.call().map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            204 => Ok(()),
+            _ => Err(unexpected_or_typed(status, &body)),
+        }
+    }
+
+    /// `PATCH /api/session/{sessionID}/inbox/{inboxID}`: changes how a queued item is
+    /// delivered (`steer` or `queue`).
+    pub fn update_inbox_delivery(
+        &self,
+        session_id: &str,
+        inbox_id: &str,
+        delivery: InboxDelivery,
+    ) -> Result<(), Error> {
+        #[derive(Serialize)]
+        struct Body {
+            delivery: InboxDelivery,
+        }
+        let mut request = self.agent.patch(format!(
+            "{}/api/session/{}/inbox/{}",
+            self.base,
+            encode_uri_path(session_id),
+            encode_uri_path(inbox_id)
+        ));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request
+            .send_json(&Body { delivery })
+            .map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            204 => Ok(()),
+            _ => Err(unexpected_or_typed(status, &body)),
+        }
+    }
+
+    /// `GET /api/session/{sessionID}/permission`: pending permission requests for a session.
+    pub fn session_permissions(&self, session_id: &str) -> Result<Vec<PermissionRequest>, Error> {
+        self.get_list(
+            &format!("/api/session/{}/permission", encode_uri_path(session_id)),
+            &[],
+        )
+    }
+
+    /// `POST /api/session/{sessionID}/permission/{requestID}/reply`: answers a pending
+    /// permission request with `once`, `always` or `reject`.
+    pub fn reply_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        decision: &str,
+        message: Option<&str>,
+    ) -> Result<(), Error> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            decision: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            message: Option<&'a str>,
+        }
+        let mut request = self.agent.post(format!(
+            "{}/api/session/{}/permission/{}/reply",
+            self.base,
+            encode_uri_path(session_id),
+            encode_uri_path(request_id)
+        ));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request
+            .send_json(&Body { decision, message })
+            .map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            204 => Ok(()),
+            _ => Err(unexpected_or_typed(status, &body)),
+        }
+    }
+
+    /// `GET /api/session/{sessionID}/form`: pending forms for a session.
+    pub fn session_forms(&self, session_id: &str) -> Result<Vec<FormInfo>, Error> {
+        self.get_list(
+            &format!("/api/session/{}/form", encode_uri_path(session_id)),
+            &[],
+        )
+    }
+
+    /// `POST /api/session/{sessionID}/form/{formID}/reply`: answers a pending form.
+    pub fn reply_form(
+        &self,
+        session_id: &str,
+        form_id: &str,
+        answer: &serde_json::Value,
+    ) -> Result<(), Error> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            answer: &'a serde_json::Value,
+        }
+        let mut request = self.agent.post(format!(
+            "{}/api/session/{}/form/{}/reply",
+            self.base,
+            encode_uri_path(session_id),
+            encode_uri_path(form_id)
+        ));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request
+            .send_json(&Body { answer })
+            .map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            204 => Ok(()),
+            _ => Err(unexpected_or_typed(status, &body)),
+        }
+    }
+
+    /// `DELETE /api/session/{sessionID}/form/{formID}`: cancels a pending form.
+    pub fn cancel_form(&self, session_id: &str, form_id: &str) -> Result<(), Error> {
+        let mut request = self.agent.delete(format!(
+            "{}/api/session/{}/form/{}",
+            self.base,
+            encode_uri_path(session_id),
+            encode_uri_path(form_id)
+        ));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request.call().map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            204 => Ok(()),
+            _ => Err(unexpected_or_typed(status, &body)),
+        }
+    }
+
+    /// `GET /api/session/{sessionID}/diff`: per-file changes made by a session's turns.
+    pub fn session_diff(
+        &self,
+        session_id: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        context: Option<u32>,
+    ) -> Result<Vec<FileDiffInfo>, Error> {
+        let mut params = Vec::new();
+        if let Some(from) = from {
+            params.push(("from", from.to_owned()));
+        }
+        if let Some(to) = to {
+            params.push(("to", to.to_owned()));
+        }
+        if let Some(context) = context {
+            params.push(("context", context.to_string()));
+        }
+        self.get_list(
+            &format!("/api/session/{}/diff", encode_uri_path(session_id)),
+            &params,
+        )
+    }
+
+    /// `POST /api/experimental/fs/write`: writes raw bytes to `path` relative to `directory`.
+    pub fn fs_write(
+        &self,
+        directory: Option<&str>,
+        path: &str,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        let mut request = self
+            .agent
+            .post(format!("{}/api/experimental/fs/write", self.base));
+        for (key, value) in location_params(directory) {
+            request = request.query(key, value);
+        }
+        request = request.query("path", path);
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request
+            .header("content-type", "application/octet-stream")
+            .send(bytes.to_vec())
+            .map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            200 => Ok(()),
+            _ => Err(unexpected_or_typed(status, &body)),
+        }
+    }
+
     fn collect_sessions(
         &self,
         first_query: impl IntoIterator<Item = (&'static str, String)>,
@@ -1604,6 +1840,23 @@ impl OpencodeClient {
             )),
             status => Err(Error::UnexpectedStatus { status, body }),
         }
+    }
+}
+
+
+fn unexpected_or_typed(status: u16, body: &str) -> Error {
+    match status {
+        400 => decode_invalid_request(body),
+        401 => match serde_json::from_str::<UnauthorizedErrorEncoded>(body) {
+            Ok(error) => Error::UnauthorizedError(error),
+            Err(error) => Error::Decode(error),
+        },
+        404 => decode_not_found(body, status),
+        409 => decode_conflict(body),
+        _ => Error::UnexpectedStatus {
+            status,
+            body: body.to_owned(),
+        },
     }
 }
 

@@ -10,28 +10,37 @@ use std::time::Duration;
 
 use echo_sdk::client::EchochamberClient;
 use opencode_sdk::{
-    AgentInfo, CommandInfo, ContentKind, CreateWorktreeInput, FileSystemEntry, FileSystemKind,
-    McpServer, MessageContent, MessageKind, MessageTime, ModelInfo, ModelRef, OpencodeClient,
-    Project, PromptAgentAttachment, PromptFileAttachment, PromptMention, PromptSkillAttachment,
+    AgentInfo, CommandInfo, ContentKind, CreateWorktreeInput, FileDiffInfo, FileSystemEntry,
+    FileSystemKind, FormInfo, InboxDelivery, InboxItem, McpServer, MessageContent,
+    MessageKind, MessageTime, ModelInfo, ModelRef, OpencodeClient, PermissionRequest, Project,
+    PromptAgentAttachment, PromptFileAttachment, PromptMention, PromptSkillAttachment,
     ProviderInfo, ReferenceInfo, RevertInfo, ServerEvent, Session, SessionCommandInput,
     SessionContextUsage, SessionLocation, SessionMessage, SessionOutcome, SessionPromptInput,
-    SessionStats, SkillInfo, TokenUsage, Worktree,
+    SessionStats, SkillInfo, TokenUsage, VcsMode, Worktree,
 };
 use rune::tok::{self, Theme};
 use rune::{
     Align, AppSpec, Color, ColorScheme, Cx, Cycle, Easing, El, Family, FileDialogOptions,
     FileHandle, GrowthSpec, Icon, Image, ImageCache, ImageFilter, ImageLimits, Key, KeyEvent,
     Keybind, Live, LoopSpec, Mods, Pixels, PointerPress, PopupItem, PopupMenu, PopupMenuRequest,
-    ScrollSpec, Side, Span, SurfaceFit, TextDecoration, TextEdit, TextStyle, Transition, Tx, Waker,
+    ScrollSpec, SelectionMenuContext, Side, Span, SurfaceFit, TextCase, TextDecoration, TextEdit,
+    TextStyle, Transition, Tx, Waker,
     auto_grow, col, el, icon, row, text, text_input,
 };
 use rune_kit::syntax::{Highlighter, Syntax, SyntaxTheme, lang_for_path};
 use serde_json::Value;
 
 mod brainstorm;
+mod features;
+mod files;
 mod mobile;
+mod panels;
+mod review;
+mod search;
 mod share;
+mod tabs;
 mod pair;
+mod quote;
 mod servers;
 pub use mobile::run_mobile;
 pub use pair::{PAIR_URI_PREFIX, ServerCredentials, ServerOrigin, decode_pair_qr_luma};
@@ -222,7 +231,15 @@ const EVENT_TYPES: &[&str] = &[
     "session.revert.cleared",
     "session.revert.committed",
     "session.inbox.delivered",
+    "session.inbox.enqueued",
+    "session.inbox.cancelled",
+    "session.inbox.delivery.changed",
     "form.created",
+    "form.replied",
+    "form.cancelled",
+    "permission.asked",
+    "permission.replied",
+    "filesystem.changed",
 ];
 const DEFAULT_FONT_ID: &str = "__default__";
 const DEFAULT_THEME_ID: &str = "__builtin__";
@@ -693,6 +710,59 @@ enum Request {
     McpServers {
         directory: Option<String>,
     },
+    SessionInbox {
+        session: String,
+    },
+    CancelInboxItem {
+        session: String,
+        item: String,
+    },
+    UpdateInboxDelivery {
+        session: String,
+        item: String,
+        delivery: InboxDelivery,
+    },
+    SessionPermissions {
+        session: String,
+    },
+    ReplyPermission {
+        session: String,
+        request: String,
+        decision: String,
+        message: Option<String>,
+    },
+    SessionForms {
+        session: String,
+    },
+    ReplyForm {
+        session: String,
+        form: String,
+        answer: Value,
+    },
+    CancelForm {
+        session: String,
+        form: String,
+    },
+    SessionDiff {
+        session: String,
+    },
+    VcsDiff {
+        directory: String,
+        mode: VcsMode,
+    },
+    FsList {
+        directory: String,
+        path: String,
+    },
+    FsRead {
+        directory: String,
+        path: String,
+    },
+    SearchSessions,
+    FindFiles {
+        directory: Option<String>,
+        query: String,
+    },
     ReadAttachment {
         handle: AttachmentHandle,
         session: Option<String>,
@@ -999,10 +1069,11 @@ enum ShortcutAction {
     OpenTimeline,
     OpenSessionMenu,
     InterruptSession,
+    TogglePromptFold,
 }
 
 impl ShortcutAction {
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 27] = [
         Self::SendMessage,
         Self::FocusConversation,
         Self::FocusComposer,
@@ -1029,6 +1100,7 @@ impl ShortcutAction {
         Self::OpenTimeline,
         Self::OpenSessionMenu,
         Self::InterruptSession,
+        Self::TogglePromptFold,
     ];
     const COUNT: usize = Self::ALL.len();
 
@@ -1060,6 +1132,7 @@ impl ShortcutAction {
             Self::OpenTimeline => 23,
             Self::OpenSessionMenu => 24,
             Self::InterruptSession => 25,
+            Self::TogglePromptFold => 26,
         }
     }
 
@@ -1091,6 +1164,7 @@ impl ShortcutAction {
             Self::OpenTimeline => "open_timeline",
             Self::OpenSessionMenu => "open_session_menu",
             Self::InterruptSession => "interrupt_session",
+            Self::TogglePromptFold => "toggle_prompt_fold",
         }
     }
 
@@ -1122,6 +1196,7 @@ impl ShortcutAction {
             Self::OpenTimeline => "Open timeline",
             Self::OpenSessionMenu => "Open session actions",
             Self::InterruptSession => "Interrupt session",
+            Self::TogglePromptFold => "Toggle long prompt fold",
         }
     }
 
@@ -1153,6 +1228,7 @@ impl ShortcutAction {
             Self::OpenTimeline => "alt+g",
             Self::OpenSessionMenu => "alt+a",
             Self::InterruptSession => "ctrl+escape",
+            Self::TogglePromptFold => "alt+x",
         }
     }
 }
@@ -1283,6 +1359,8 @@ struct AppSettings {
     pinned_projects: Vec<String>,
     archived_projects: Vec<String>,
     favorite_models: Vec<String>,
+    panel_placement: panels::PanelPlacement,
+    panel_width: f32,
 }
 
 impl Default for AppSettings {
@@ -1304,6 +1382,8 @@ impl Default for AppSettings {
             pinned_projects: Vec::new(),
             archived_projects: Vec::new(),
             favorite_models: Vec::new(),
+            panel_placement: panels::PanelPlacement::Sidebar,
+            panel_width: 380.0,
         }
     }
 }
@@ -1448,6 +1528,12 @@ fn settings_from_value(v: &Value) -> AppSettings {
                     .collect()
             })
             .unwrap_or_default(),
+        panel_placement: panels::PanelPlacement::from_value(v.get("panel_placement")),
+        panel_width: v
+            .get("panel_width")
+            .and_then(Value::as_f64)
+            .map(|value| (value as f32).clamp(240.0, 900.0))
+            .unwrap_or(defaults.panel_width),
     }
 }
 
@@ -1469,6 +1555,8 @@ fn settings_to_value(s: &AppSettings) -> Value {
         "pinned_projects": s.pinned_projects,
         "archived_projects": s.archived_projects,
         "favorite_models": s.favorite_models,
+        "panel_placement": s.panel_placement.id(),
+        "panel_width": s.panel_width,
     })
 }
 
@@ -2163,6 +2251,52 @@ enum Payload {
     McpServers {
         servers: Vec<McpServer>,
     },
+    SessionInbox {
+        session_id: String,
+        items: Vec<InboxItem>,
+    },
+    InboxUpdated {
+        session_id: String,
+    },
+    Permissions {
+        session_id: String,
+        requests: Vec<PermissionRequest>,
+    },
+    Forms {
+        session_id: String,
+        forms: Vec<FormInfo>,
+    },
+    PermissionReplied {
+        session_id: String,
+        request_id: String,
+    },
+    FormReplied {
+        session_id: String,
+        form_id: String,
+    },
+    SessionDiff {
+        session_id: String,
+        files: Vec<FileDiffInfo>,
+    },
+    VcsDiff {
+        directory: String,
+        files: Vec<FileDiffInfo>,
+    },
+    FsDirectory {
+        directory: String,
+        path: String,
+        entries: Vec<FileSystemEntry>,
+    },
+    FsFile {
+        directory: String,
+        path: String,
+        bytes: Vec<u8>,
+    },
+    SearchSessions(Vec<Session>),
+    FilesFound {
+        query: String,
+        entries: Vec<FileSystemEntry>,
+    },
     AttachmentReady {
         name: String,
         uri: String,
@@ -2290,6 +2424,7 @@ struct ComposerBuffer {
     edit: TextEdit,
     mentions: Vec<ComposerMention>,
     files: Vec<ComposerAttachment>,
+    comments: Vec<quote::PendingComment>,
     loading: usize,
 }
 
@@ -2298,6 +2433,7 @@ impl ComposerBuffer {
         self.edit.text.is_empty()
             && self.mentions.is_empty()
             && self.files.is_empty()
+            && self.comments.is_empty()
             && self.loading == 0
     }
 }
@@ -2389,6 +2525,7 @@ struct SavedServerView {
     worktree_remove_force: bool,
     worktree_remove_error: Option<String>,
     brainstorm: brainstorm::BrainstormState,
+    features: features::FeatureState,
 }
 
 struct ServerEntry {
@@ -2491,6 +2628,7 @@ impl SavedServerView {
             worktree_remove_force: false,
             worktree_remove_error: None,
             brainstorm: brainstorm::BrainstormState::default(),
+            features: features::FeatureState::default(),
         }
     }
 }
@@ -2627,6 +2765,7 @@ struct State {
     workers_started: bool,
     brainstorm: brainstorm::BrainstormState,
     share: share::ShareState,
+    features: features::FeatureState,
 }
 
 impl State {
@@ -2649,7 +2788,7 @@ impl State {
         let ui_font = css_font(settings.ui_font.as_deref(), "Inter");
         let mono_font = css_font(settings.mono_font.as_deref(), "ui-monospace");
         rune::text::choose_families(&ui_font, &mono_font);
-        Self {
+        let mut state = Self {
             services: Some(Services {
                 client,
                 cmd_rx,
@@ -2789,7 +2928,10 @@ impl State {
             workers_started: false,
             brainstorm: brainstorm::BrainstormState::default(),
             share: share::ShareState::default(),
-        }
+            features: features::FeatureState::default(),
+        };
+        tabs::restore_persisted(&mut state);
+        state
     }
 
     fn capture_view(&mut self) -> SavedServerView {
@@ -2881,6 +3023,7 @@ impl State {
             worktree_remove_force: std::mem::take(&mut self.worktree_remove_force),
             worktree_remove_error: self.worktree_remove_error.take(),
             brainstorm: std::mem::take(&mut self.brainstorm),
+            features: std::mem::take(&mut self.features),
         }
     }
 
@@ -2970,6 +3113,7 @@ impl State {
             worktree_remove_force,
             worktree_remove_error,
             brainstorm,
+            features,
         } = view;
         self.services = services;
         self.cmd_tx = cmd_tx;
@@ -3055,6 +3199,7 @@ impl State {
         self.worktree_remove_force = worktree_remove_force;
         self.worktree_remove_error = worktree_remove_error;
         self.brainstorm = brainstorm;
+        self.features = features;
     }
 
     fn swap_active_view_to(&mut self, index: usize) {
@@ -5330,6 +5475,114 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
             .list_mcp_servers(directory.as_deref())
             .map(|servers| Payload::McpServers { servers })
             .map_err(|error| error.to_string()),
+        Request::SessionInbox { session } => client
+            .session_inbox(session)
+            .map(|items| Payload::SessionInbox {
+                session_id: session.clone(),
+                items,
+            })
+            .map_err(|error| error.to_string()),
+        Request::CancelInboxItem { session, item } => client
+            .cancel_inbox_item(session, item)
+            .map(|()| Payload::InboxUpdated {
+                session_id: session.clone(),
+            })
+            .map_err(|error| error.to_string()),
+        Request::UpdateInboxDelivery {
+            session,
+            item,
+            delivery,
+        } => client
+            .update_inbox_delivery(session, item, *delivery)
+            .map(|()| Payload::InboxUpdated {
+                session_id: session.clone(),
+            })
+            .map_err(|error| error.to_string()),
+        Request::SessionPermissions { session } => client
+            .session_permissions(session)
+            .map(|requests| Payload::Permissions {
+                session_id: session.clone(),
+                requests,
+            })
+            .map_err(|error| error.to_string()),
+        Request::ReplyPermission {
+            session,
+            request,
+            decision,
+            message,
+        } => client
+            .reply_permission(session, request, decision, message.as_deref())
+            .map(|()| Payload::PermissionReplied {
+                session_id: session.clone(),
+                request_id: request.clone(),
+            })
+            .map_err(|error| error.to_string()),
+        Request::SessionForms { session } => client
+            .session_forms(session)
+            .map(|forms| Payload::Forms {
+                session_id: session.clone(),
+                forms,
+            })
+            .map_err(|error| error.to_string()),
+        Request::ReplyForm {
+            session,
+            form,
+            answer,
+        } => client
+            .reply_form(session, form, answer)
+            .map(|()| Payload::FormReplied {
+                session_id: session.clone(),
+                form_id: form.clone(),
+            })
+            .map_err(|error| error.to_string()),
+        Request::CancelForm { session, form } => client
+            .cancel_form(session, form)
+            .map(|()| Payload::FormReplied {
+                session_id: session.clone(),
+                form_id: form.clone(),
+            })
+            .map_err(|error| error.to_string()),
+        Request::SessionDiff { session } => client
+            .session_diff(session)
+            .map(|files| Payload::SessionDiff {
+                session_id: session.clone(),
+                files,
+            })
+            .map_err(|error| error.to_string()),
+        Request::VcsDiff { directory, mode } => client
+            .vcs_diff(directory, *mode)
+            .map(|files| Payload::VcsDiff {
+                directory: directory.clone(),
+                files,
+            })
+            .map_err(|error| error.to_string()),
+        Request::FsList { directory, path } => client
+            .list_fs_directory(Some(directory), (!path.is_empty()).then_some(path.as_str()))
+            .map(|entries| Payload::FsDirectory {
+                directory: directory.clone(),
+                path: path.clone(),
+                entries,
+            })
+            .map_err(|error| error.to_string()),
+        Request::FsRead { directory, path } => client
+            .read_file(path, Some(directory))
+            .map(|bytes| Payload::FsFile {
+                directory: directory.clone(),
+                path: path.clone(),
+                bytes,
+            })
+            .map_err(|error| error.to_string()),
+        Request::SearchSessions => client
+            .list_all_sessions()
+            .map(Payload::SearchSessions)
+            .map_err(|error| error.to_string()),
+        Request::FindFiles { directory, query } => client
+            .find_files(directory.as_deref(), query)
+            .map(|entries| Payload::FilesFound {
+                query: query.clone(),
+                entries,
+            })
+            .map_err(|error| error.to_string()),
         Request::ReadAttachment { handle, .. } => prepare_attachment(&handle.0),
         Request::ReadMarkdownImage {
             session_id,
@@ -5569,6 +5822,16 @@ fn setup(s: &mut State, waker: Waker) {
     }
     if s.active_server != original {
         s.swap_active_view_to(original);
+    }
+    if s.open_session.is_none()
+        && let Some(active) = tabs::active_session_id(s)
+    {
+        tabs::restore_active_session(s, active);
+    }
+    if let Ok(session_id) = std::env::var("ECHOCHAMBER_OPEN_SESSION")
+        && !session_id.trim().is_empty()
+    {
+        open_session(s, session_id);
     }
 }
 
@@ -5812,7 +6075,7 @@ fn remove_session(s: &mut State, session_id: &str) -> bool {
         s.markdown_image_keys.clear();
         s.markdown_image_requested.clear();
         s.image_overlay = None;
-        s.media_grid_open = false;
+        panels::close_panel(s, features::SidePanel::Media);
         clear_inspect(s);
         close_session_dialogs(s);
         changed = true;
@@ -6095,6 +6358,9 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                 | "session.revert.cleared"
                 | "session.revert.committed"
                 | "session.inbox.delivered"
+                | "session.inbox.enqueued"
+                | "session.inbox.cancelled"
+                | "session.inbox.delivery.changed"
                 | "session.deleted"
                 | "session.execution.started"
                 | "session.execution.succeeded"
@@ -6287,6 +6553,9 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                 true
             })
         }
+        "permission.asked" => features::on_permission_asked(s, event),
+        "permission.replied" => features::on_permission_replied(s, event),
+        "form.replied" | "form.cancelled" => features::on_form_settled(s, event),
         "session.permissions" => {
             let Some(session_id) = event_session_id(event) else {
                 return false;
@@ -6438,6 +6707,9 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
             };
             let session_label = session_notification_label(s, &session_id);
             let mut changed = remove_running(s, &session_id);
+            if tabs::reveal_hidden_until_reply(s, &session_id) {
+                changed = true;
+            }
             if patch_session(s, &session_id, |session| {
                 if session.outcome == Some(outcome) {
                     return false;
@@ -6475,7 +6747,23 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                 s.request(Request::Session(session_id.clone()));
                 s.request(Request::ContextUsage(session_id));
             }
+            if matches!(outcome, SessionOutcome::Succeeded) && s.features.review.open {
+                review::refresh(s);
+                changed = true;
+            }
             s.refresh_worktree_statuses();
+            changed
+        }
+        "filesystem.changed" => {
+            let mut changed = false;
+            if s.features.files.open {
+                files::refresh(s);
+                changed = true;
+            }
+            if s.features.review.open {
+                review::refresh(s);
+                changed = true;
+            }
             changed
         }
         "form.created" => {
@@ -6497,7 +6785,7 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                 None => question.to_owned(),
             };
             notify_user("Agent question", &body);
-            false
+            features::on_form_created(s, event)
         }
         "session.message.content.updated" => {
             let Some(session_id) = event_session_id(event) else {
@@ -6559,13 +6847,25 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
         | "session.skill.activated"
         | "session.shell.started"
         | "session.shell.ended"
-        | "session.compaction.started"
-        | "session.inbox.delivered" => {
+        | "session.compaction.started" => {
             let Some(session_id) = event_session_id(event) else {
                 return false;
             };
             if s.open_session.as_deref() == Some(session_id) {
                 s.request(Request::Messages(session_id.to_owned()));
+            }
+            false
+        }
+        "session.inbox.delivered"
+        | "session.inbox.enqueued"
+        | "session.inbox.cancelled"
+        | "session.inbox.delivery.changed" => {
+            let Some(session_id) = event_session_id(event) else {
+                return false;
+            };
+            if s.open_session.as_deref() == Some(session_id) {
+                s.request(Request::Messages(session_id.to_owned()));
+                features::request_session_inbox(s, session_id);
             }
             false
         }
@@ -7198,6 +7498,7 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
             Ok(Payload::RevertStaged { session_id, revert }) => {
+                s.features.dismissed_revert_banner = None;
                 if s.open_session.as_deref() == Some(session_id.as_str())
                     && let Some(session) = s.session.as_mut()
                     && session.id == session_id
@@ -7217,6 +7518,7 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 refresh_after_session_change(s);
             }
             Ok(Payload::RevertCleared { session_id }) => {
+                s.features.dismissed_revert_banner = None;
                 if s.open_session.as_deref() == Some(session_id.as_str()) {
                     if let Some(session) = s.session.as_mut()
                         && session.id == session_id
@@ -7260,6 +7562,63 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 s.mcps_loading = false;
                 s.mcps_error = None;
                 changed = true;
+            }
+            Ok(Payload::SessionInbox { session_id, items }) => {
+                features::handle_inbox_payload(s, session_id, items);
+                changed = true;
+            }
+            Ok(Payload::InboxUpdated { session_id }) => {
+                features::request_session_inbox(s, &session_id);
+                changed = true;
+            }
+            Ok(Payload::Permissions {
+                session_id,
+                requests,
+            }) => {
+                features::handle_permissions(s, session_id, requests);
+                changed = true;
+            }
+            Ok(Payload::Forms { session_id, forms }) => {
+                features::handle_forms(s, session_id, forms);
+                changed = true;
+            }
+            Ok(Payload::PermissionReplied {
+                session_id,
+                request_id,
+            }) => {
+                changed |= features::on_permission_payload(s, &session_id, &request_id);
+            }
+            Ok(Payload::FormReplied {
+                session_id,
+                form_id,
+            }) => {
+                changed |= features::on_form_payload(s, &session_id, &form_id);
+            }
+            Ok(Payload::SessionDiff { session_id, files }) => {
+                changed |= review::handle_session_diff(s, session_id, files);
+            }
+            Ok(Payload::VcsDiff { directory, files }) => {
+                changed |= review::handle_vcs_diff(s, directory, files);
+            }
+            Ok(Payload::FsDirectory {
+                directory,
+                path,
+                entries,
+            }) => {
+                changed |= files::handle_directory(s, directory, path, entries);
+            }
+            Ok(Payload::FsFile {
+                directory,
+                path,
+                bytes,
+            }) => {
+                changed |= files::handle_file(s, directory, path, bytes);
+            }
+            Ok(Payload::SearchSessions(sessions)) => {
+                changed |= search::handle_sessions(s, sessions);
+            }
+            Ok(Payload::FilesFound { query, entries }) => {
+                changed |= search::handle_files(s, query, entries);
             }
             Ok(Payload::AttachmentReady {
                 name,
@@ -7398,6 +7757,44 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                         changed = true;
                     }
                 }
+                Request::SessionInbox { .. } => {
+                    s.features.inbox_loading = false;
+                    changed = true;
+                }
+                Request::ReplyForm { session, form, .. } => {
+                    if s.open_session.as_deref() == Some(session.as_str())
+                        && let Some(draft) = s.features.form_drafts.get_mut(form)
+                    {
+                        draft.error = Some(error.clone());
+                        changed = true;
+                    } else {
+                        s.notice = Some(error.clone());
+                        changed = true;
+                    }
+                }
+                Request::CancelInboxItem { .. }
+                | Request::UpdateInboxDelivery { .. }
+                | Request::ReplyPermission { .. }
+                | Request::CancelForm { .. } => {
+                    s.notice = Some(error.clone());
+                    changed = true;
+                }
+                Request::SessionPermissions { .. } | Request::SessionForms { .. } => {}
+                Request::SessionDiff { .. } | Request::VcsDiff { .. } => {
+                    changed |= review::handle_error(s, error.clone());
+                }
+                Request::FsList { path, .. } => {
+                    changed |= files::handle_dir_error(s, path.clone(), error.clone());
+                }
+                Request::FsRead { path, .. } => {
+                    changed |= files::handle_file_error(s, path.clone(), error.clone());
+                }
+                Request::SearchSessions => {
+                    changed |= search::handle_error(s, error.clone());
+                }
+                Request::FindFiles { .. } => {
+                    changed |= search::handle_files_error(s, error.clone());
+                }
                 Request::CreateProject { .. } => {
                     if s.project_create_open
                         && s.project_create_error.as_deref() != Some(error.as_str())
@@ -7450,12 +7847,26 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                     s.notice = Some(format!("Interrupt failed: {error}"));
                     changed = true;
                 }
+                Request::Prompt { session, input } => {
+                    features::push_outbox_prompt(s, session.clone(), input.clone(), error.clone());
+                    changed = true;
+                }
+                Request::Command { session, input } => {
+                    features::push_outbox_command(s, session.clone(), input.clone(), error.clone());
+                    changed = true;
+                }
+                Request::RevertThenPrompt { session, input } => {
+                    features::push_outbox_prompt(s, session.clone(), input.clone(), error.clone());
+                    changed = true;
+                }
+                Request::RevertThenCommand { session, input } => {
+                    features::push_outbox_command(s, session.clone(), input.clone(), error.clone());
+                    changed = true;
+                }
                 Request::CreateSession { .. }
                 | Request::RenameSession { .. }
                 | Request::StageRevert { .. }
                 | Request::ClearRevert { .. }
-                | Request::RevertThenPrompt { .. }
-                | Request::RevertThenCommand { .. }
                 | Request::CompactSession { .. } => {
                     s.notice = Some(error.clone());
                     changed = true;
@@ -7559,7 +7970,9 @@ fn commit_all_shortcut_edits(s: &mut State) {
 fn open_settings(s: &mut State) {
     s.mobile_drawer_open = false;
     s.show_settings = true;
-    s.media_grid_open = false;
+    if panels::placement(s, features::SidePanel::Media) == panels::PanelPlacement::Overlay {
+        panels::close_panel(s, features::SidePanel::Media);
+    }
     s.autocomplete.close_popup();
     s.session_options.close_popup();
     s.attachment_menu_open = false;
@@ -7621,6 +8034,7 @@ fn save_composer_buffer(s: &mut State, session_id: &str) {
         edit: std::mem::take(&mut s.composer),
         mentions: std::mem::take(&mut s.composer_mentions),
         files: std::mem::take(&mut s.composer_files),
+        comments: std::mem::take(&mut s.features.comments),
         loading: std::mem::take(&mut s.attachment_loading),
     };
     if buffer.is_empty() {
@@ -7635,6 +8049,7 @@ fn load_composer_buffer(s: &mut State, session_id: &str) {
     s.composer = buffer.edit;
     s.composer_mentions = buffer.mentions;
     s.composer_files = buffer.files;
+    s.features.comments = buffer.comments;
     s.attachment_loading = buffer.loading;
 }
 
@@ -7644,6 +8059,9 @@ fn share_draft_pending(s: &State) -> bool {
 
 fn open_session(s: &mut State, session_id: String) {
     let carry_share = share_draft_pending(s);
+    let open_directory = cached_session(s, &session_id)
+        .map(|session| session.location.directory.clone())
+        .or_else(|| current_session_directory(s));
     let previous = s.open_session.take();
     if let Some(previous) = &previous {
         if !s.messages.is_empty() {
@@ -7690,15 +8108,20 @@ fn open_session(s: &mut State, session_id: String) {
     s.markdown_image_keys.clear();
     s.markdown_image_requested.clear();
     s.image_overlay = None;
-    s.media_grid_open = false;
+    if panels::placement(s, features::SidePanel::Media) != panels::PanelPlacement::Tab {
+        panels::close_panel(s, features::SidePanel::Media);
+    }
     clear_inspect(s);
     s.focused_target = None;
     if !s.messages.is_empty() {
         s.sync_read_images();
     }
+    features::on_session_opened(s, &session_id, open_directory);
     s.request(Request::Session(session_id.clone()));
     s.request(Request::Messages(session_id.clone()));
-    s.request(Request::ContextUsage(session_id));
+    s.request(Request::ContextUsage(session_id.clone()));
+    features::request_session_inbox(s, &session_id);
+    features::request_session_prompts(s, &session_id);
 }
 
 fn toggle_project(s: &mut State, project_id: String) {
@@ -7712,15 +8135,21 @@ fn toggle_project(s: &mut State, project_id: String) {
 }
 
 fn close_session_dialogs(s: &mut State) {
+    search::close_search(s);
     s.command_palette_open = false;
     s.command_palette_selected = 0;
     s.command_palette_search = TextEdit::default();
     s.session_menu_open = false;
     s.fork_dialog_open = false;
-    s.timeline_open = false;
+    for kind in features::SidePanel::ALL {
+        if panels::is_open(s, kind)
+            && panels::placement(s, kind) == panels::PanelPlacement::Overlay
+        {
+            panels::close_panel(s, kind);
+        }
+    }
     s.rename_open = false;
     s.rename_target = None;
-    s.find_open = false;
     s.show_stats = false;
     s.show_mcps = false;
     s.show_pair = false;
@@ -7740,12 +8169,15 @@ fn close_session_dialogs(s: &mut State) {
 }
 
 fn session_modal_open(s: &State) -> bool {
-    s.command_palette_open
+    s.features.search.open
+        || s.command_palette_open
         || s.session_menu_open
         || s.fork_dialog_open
-        || s.timeline_open
+        || features::SidePanel::ALL.iter().any(|kind| {
+            panels::is_open(s, *kind)
+                && panels::placement(s, *kind) == panels::PanelPlacement::Overlay
+        })
         || s.rename_open
-        || s.find_open
         || s.show_stats
         || s.show_mcps
         || s.show_pair
@@ -7783,6 +8215,7 @@ fn find_project_by_arg(s: &State, arg: &str) -> Option<Project> {
 }
 
 fn new_session(s: &mut State, arg: &str) {
+    s.features.pending_draft = true;
     let arg = arg.trim();
     let directory = if arg.is_empty() {
         current_session_directory(s).or_else(|| {
@@ -7981,13 +8414,13 @@ fn open_find_dialog(s: &mut State, query: &str, tx: &mut Tx) {
     let end = query.len();
     s.find_edit = TextEdit::new(query);
     s.find_edit.set_caret(end);
-    s.find_open = true;
+    panels::open_panel_default(s, features::SidePanel::Find);
     tx.focus_when_shown("session-find-input", false);
 }
 
 fn open_timeline(s: &mut State) {
     close_session_dialogs(s);
-    s.timeline_open = true;
+    panels::open_panel_default(s, features::SidePanel::Timeline);
 }
 
 fn open_session_menu(s: &mut State) {
@@ -8104,7 +8537,25 @@ fn send_prompt(s: &mut State, tx: &mut Tx) {
                 .iter()
                 .any(|command| command.name == *name)
     });
-    let text = trimmed.to_owned();
+    let pending_comments = if command.is_none() {
+        std::mem::take(&mut s.features.comments)
+    } else {
+        Vec::new()
+    };
+    let metadata = (!pending_comments.is_empty()).then(|| {
+        serde_json::json!({
+            "displayText": trimmed,
+            "comments": pending_comments
+                .iter()
+                .map(quote::PendingComment::json)
+                .collect::<Vec<_>>(),
+        })
+    });
+    let text = if pending_comments.is_empty() {
+        trimmed.to_owned()
+    } else {
+        quote::model_text(trimmed, &pending_comments)
+    };
     s.composer.clear();
     s.composer_mentions.clear();
     s.composer_files.clear();
@@ -8141,6 +8592,9 @@ fn send_prompt(s: &mut State, tx: &mut Tx) {
             files: attachments.files,
             agents: attachments.agents,
             skills: attachments.skills,
+            delivery: (s.features.composer_delivery == InboxDelivery::Queue)
+                .then_some(InboxDelivery::Queue),
+            metadata,
         };
         if commit_revert {
             s.enqueue(Request::RevertThenPrompt {
@@ -8153,6 +8607,7 @@ fn send_prompt(s: &mut State, tx: &mut Tx) {
                 input,
             });
         }
+        features::on_session_prompt_sent(s);
     }
 }
 
@@ -8162,7 +8617,12 @@ fn heading(label: &str, l: Look) -> El {
         .min_h(28.0)
         .px(10.0)
         .center_y()
-        .child(text(label).font(l.styles.ui_title).color(t.text))
+        .child(
+            text(label)
+                .text_case(TextCase::Uppercase)
+                .font(l.styles.ui_section.tracking(0.5))
+                .color(t.text_secondary),
+        )
 }
 
 fn session_tree_layout(
@@ -8287,9 +8747,9 @@ fn fold_spacer() -> El {
     el().size(18.0, 22.0).a11y_hidden()
 }
 
-fn running_sessions(running: &[Session], collapsed: &HashSet<String>, l: Look) -> El {
+fn running_sessions(s: &State, running: &[Session], collapsed: &HashSet<String>, l: Look) -> El {
     let t = l.theme.t;
-    let mut root = col().key("running-sessions");
+    let mut root = col().key("running-sessions").pt(12.0);
     root = root.child(heading("Running", l).key("running-heading"));
     if running.is_empty() {
         root = root.child(note("No running sessions", l).key("running-empty"));
@@ -8304,6 +8764,8 @@ fn running_sessions(running: &[Session], collapsed: &HashSet<String>, l: Look) -
         let menu_id = session.id.clone();
         let menu_title = session.title.clone().unwrap_or_default();
         let menu_archived = session_is_archived(session);
+        let menu_pinned = tabs::is_pinned(s, &session.id);
+        let menu_hidden = tabs::is_hidden(s, &session.id);
         let row_key = format!("session-{}", session.id);
         let expanded = !collapsed.contains(&session.id);
         let mut row_el = row()
@@ -8342,6 +8804,8 @@ fn running_sessions(running: &[Session], collapsed: &HashSet<String>, l: Look) -
                     menu_id.clone(),
                     menu_title.clone(),
                     menu_archived,
+                    menu_pinned,
+                    menu_hidden,
                     press,
                 );
             });
@@ -8355,7 +8819,7 @@ fn running_sessions(running: &[Session], collapsed: &HashSet<String>, l: Look) -
 
 fn catch_up_sessions(s: &State, l: Look) -> El {
     let t = l.theme.t;
-    let mut root = col().key("catch-up-sessions");
+    let mut root = col().key("catch-up-sessions").pt(12.0);
     root = root.child(heading("Catch up", l).key("catch-up-heading"));
     let is_running = |id: &str| s.running.iter().any(|session| session.id == id);
     let mut sessions: Vec<(&String, &SessionMeta)> = s
@@ -8366,6 +8830,7 @@ fn catch_up_sessions(s: &State, l: Look) -> El {
                 && !meta.archived
                 && !is_running(id)
                 && !project_is_archived(s, &meta.project_id)
+                && !tabs::is_hidden(s, id)
         })
         .collect();
     sessions.sort_by(|a, b| {
@@ -8715,7 +9180,7 @@ fn close_open_session_view(s: &mut State) -> bool {
     s.markdown_image_keys.clear();
     s.markdown_image_requested.clear();
     s.image_overlay = None;
-    s.media_grid_open = false;
+    panels::close_panel(s, features::SidePanel::Media);
     clear_inspect(s);
     close_session_dialogs(s);
     s.focused_target = None;
@@ -9428,6 +9893,8 @@ pub(crate) fn open_session_context_menu(
     session_id: String,
     title: String,
     archived: bool,
+    pinned: bool,
+    hidden: bool,
     press: PointerPress,
 ) {
     let archive_item = if archived {
@@ -9436,6 +9903,22 @@ pub(crate) fn open_session_context_menu(
         PopupItem::new("archive-session", "Archive session")
     };
     let menu = PopupMenu::new()
+        .item(PopupItem::new("open-session", "Open"))
+        .item(PopupItem::new(
+            "toggle-pin-session",
+            if pinned { "Unpin session" } else { "Pin session" },
+        ))
+        .item(PopupItem::new(
+            "toggle-hide-session",
+            if hidden { "Unhide session" } else { "Hide session" },
+        ))
+        .item(PopupItem::new("hide-until-reply-session", "Hide until reply"))
+        .item(PopupItem::new("pin-group-session", "Pin in new group"))
+        .item(PopupItem::new("add-section-session", "Add to new section"))
+        .item(PopupItem::new(
+            "remove-section-session",
+            "Remove from section",
+        ))
         .item(PopupItem::new("rename-session", "Rename session"))
         .item(PopupItem::new("move-to-worktree", "Move to worktree"))
         .item(PopupItem::new("interrupt-session", "Interrupt"))
@@ -9443,6 +9926,19 @@ pub(crate) fn open_session_context_menu(
         .item(archive_item)
         .item(PopupItem::new("delete-session", "Delete session").destructive(true));
     tx.popup_menu(menu, press, move |s: &mut State, picked, tx| match picked {
+        Some("open-session") => open_session(s, session_id.clone()),
+        Some("toggle-pin-session") => tabs::toggle_pinned(s, &session_id),
+        Some("toggle-hide-session") => tabs::toggle_hidden(s, &session_id),
+        Some("hide-until-reply-session") => {
+            tabs::toggle_hidden_until_reply(s, &session_id);
+        }
+        Some("pin-group-session") => tabs::add_to_new_pin_group(s, &session_id),
+        Some("add-section-session") => tabs::add_to_new_section(s, &session_id),
+        Some("remove-section-session") => {
+            if !tabs::remove_from_sections(s, &session_id) {
+                s.notice = Some("Session is not in a section".to_owned());
+            }
+        }
         Some("rename-session") => {
             open_rename_dialog_for(s, tx, session_id.clone(), title.clone());
         }
@@ -9466,6 +9962,8 @@ fn project_session_row(
     running: bool,
     has_children: bool,
     expanded: bool,
+    pinned: bool,
+    hidden: bool,
     l: Look,
 ) -> El {
     let t = l.theme.t;
@@ -9516,6 +10014,8 @@ fn project_session_row(
                 menu_id.clone(),
                 menu_title.clone(),
                 menu_archived,
+                pinned,
+                hidden,
                 press,
             );
         })
@@ -9523,7 +10023,7 @@ fn project_session_row(
 
 fn projects_list(s: &State, l: Look) -> El {
     let t = l.theme.t;
-    let mut root = col().key("projects-list");
+    let mut root = col().key("projects-list").pt(12.0);
     root = root.child(
         row()
             .key("projects-header")
@@ -9661,7 +10161,10 @@ fn projects_list(s: &State, l: Look) -> El {
         if let Some(items) = s.project_sessions.get(&id) {
             let visible: Vec<&ProjectSession> = items
                 .iter()
-                .filter(|ps| !session_is_archived(&ps.session))
+                .filter(|ps| {
+                    !session_is_archived(&ps.session)
+                        && !tabs::is_hidden(s, &ps.session.id)
+                })
                 .collect();
             let sessions: Vec<&Session> = visible.iter().map(|ps| &ps.session).collect();
             let (order, has_children) =
@@ -9677,6 +10180,8 @@ fn projects_list(s: &State, l: Look) -> El {
                         running,
                         has_children[index],
                         expanded,
+                        tabs::is_pinned(s, &ps.session.id),
+                        tabs::is_hidden(s, &ps.session.id),
                         l,
                     )
                     .ml(12.0 + depth as f32 * 24.0),
@@ -9694,7 +10199,10 @@ fn projects_list(s: &State, l: Look) -> El {
                 let visible_sessions: Vec<&ProjectSession> = item
                     .sessions
                     .iter()
-                    .filter(|ps| !session_is_archived(&ps.session))
+                    .filter(|ps| {
+                        !session_is_archived(&ps.session)
+                            && !tabs::is_hidden(s, &ps.session.id)
+                    })
                     .collect();
                 let worktree_dir = item.worktree.directory.clone();
                 let worktree_name = worktree_label(&item.worktree);
@@ -9847,6 +10355,8 @@ fn projects_list(s: &State, l: Look) -> El {
                                 running,
                                 has_children[session_index],
                                 expanded,
+                                tabs::is_pinned(s, &ps.session.id),
+                                tabs::is_hidden(s, &ps.session.id),
                                 l,
                             )
                             .ml(28.0 + depth as f32 * 24.0),
@@ -9885,11 +10395,13 @@ fn archived_list(s: &State, l: Look) -> El {
     let archived_sessions: Vec<(&String, &SessionMeta)> = s
         .session_meta
         .iter()
-        .filter(|(_, meta)| {
-            meta.archived && !project_is_archived(s, &meta.project_id)
+        .filter(|(id, meta)| {
+            meta.archived
+                && !project_is_archived(s, &meta.project_id)
+                && !tabs::is_hidden(s, id)
         })
         .collect();
-    let mut root = col().key("archived-list");
+    let mut root = col().key("archived-list").pt(12.0);
     let mut header = row()
         .key("archived-section-toggle")
         .role("button")
@@ -10018,6 +10530,8 @@ fn archived_list(s: &State, l: Look) -> El {
                     running,
                     has_children[index],
                     expanded,
+                    tabs::is_pinned(s, &session.id),
+                    tabs::is_hidden(s, &session.id),
                     l,
                 )
                 .ml(12.0 + depth as f32 * 24.0),
@@ -10044,6 +10558,8 @@ fn archived_list(s: &State, l: Look) -> El {
         let open_id = id.clone();
         let menu_id = id.clone();
         let menu_title = meta.title.clone().unwrap_or_default();
+        let menu_pinned = tabs::is_pinned(s, &id);
+        let menu_hidden = tabs::is_hidden(s, &id);
         root = root.child(
             row()
                 .key(format!("archived-session-{id}"))
@@ -10067,6 +10583,8 @@ fn archived_list(s: &State, l: Look) -> El {
                         menu_id.clone(),
                         menu_title.clone(),
                         true,
+                        menu_pinned,
+                        menu_hidden,
                         press,
                     );
                 }),
@@ -10748,6 +11266,8 @@ fn bubble(
     markdown_images: &MarkdownImageLookup,
     focused: bool,
     inspected: Option<&TextEdit>,
+    fold_clip: Option<f32>,
+    footer: Option<El>,
 ) -> El {
     let accent = match role {
         BubbleRole::User => l.theme.accent,
@@ -10780,7 +11300,19 @@ fn bubble(
     let focus_target = key.clone();
     let body = match inspected {
         Some(edit) => inspect_field(edit, l),
-        None => markdown_body(key, body, l, content_width, markdown, markdown_images),
+        None => {
+            let rendered = markdown_body(key, body, l, content_width, markdown, markdown_images);
+            match fold_clip {
+                Some(max_h) => col()
+                    .key("folded-prompt-clip")
+                    .w_full()
+                    .min_w(0.0)
+                    .max_h(max_h)
+                    .clip_fade(0.0, 0.0, 0.0, 40.0)
+                    .child(rendered),
+                None => rendered,
+            }
+        }
     };
     card = card
         .child(
@@ -10801,6 +11333,9 @@ fn bubble(
                 ),
         )
         .child(body);
+    if let Some(footer) = footer {
+        card = card.child(footer);
+    }
     if let Some(overlay) = focus {
         card = card.child(overlay);
     }
@@ -12135,11 +12670,11 @@ fn open_media_grid(s: &mut State) {
     s.focused_target = None;
     s.autocomplete.close_popup();
     s.session_options.close_popup();
-    s.media_grid_open = true;
+    panels::open_panel_default(s, features::SidePanel::Media);
 }
 
 fn close_media_grid(s: &mut State) {
-    s.media_grid_open = false;
+    panels::close_panel(s, features::SidePanel::Media);
 }
 
 fn toggle_drawer(s: &mut State, key: String) {
@@ -12448,132 +12983,6 @@ fn image_overlay_view(s: &State, l: Look, window_width: f32, window_height: f32)
             .autofocus()
             .on_press(|s: &mut State| close_image_overlay(s)),
     );
-    Some(root)
-}
-
-fn media_grid_view(s: &State, l: Look, window_width: f32, window_height: f32) -> Option<El> {
-    if !s.media_grid_open {
-        return None;
-    }
-    let t = l.theme.t;
-    let mut keys: Vec<String> = session_media_keys(&s.messages)
-        .into_iter()
-        .filter(|key| s.read_images.contains_key(key))
-        .collect();
-    for key in session_markdown_image_keys(s) {
-        if s.read_images.contains_key(&key) && !keys.contains(&key) {
-            keys.push(key);
-        }
-    }
-    let panel_w = (window_width - 64.0).max(240.0).min(920.0);
-    let panel_h = (window_height - 64.0).max(200.0).min(680.0);
-    let panel_x = ((window_width - panel_w) * 0.5).max(0.0);
-    let panel_y = ((window_height - panel_h) * 0.5).max(0.0);
-    let close = el()
-        .key("media-grid-close")
-        .role("button")
-        .label("Close media")
-        .size(32.0, 32.0)
-        .center()
-        .radius(6.0)
-        .fill(Color::TRANSPARENT)
-        .hover(t.hover)
-        .press(t.press)
-        .focusable(true)
-        .autofocus()
-        .child(icon(&ICON_CLOSE, 16.0).color(t.text))
-        .on_press(|s: &mut State| close_media_grid(s));
-    let header = row()
-        .key("media-grid-header")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .child(text("Media").font(l.styles.ui_title).color(t.text))
-        .child(
-            text(format!("{}", keys.len()))
-                .font(l.styles.ui_label)
-                .color(t.text_secondary),
-        )
-        .child(el().grow(1.0))
-        .child(close);
-    let mut scroll = col()
-        .key("media-grid-scroll")
-        .w_full()
-        .min_w(0.0)
-        .shrink()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default());
-    if keys.is_empty() {
-        scroll = scroll.child(note("No media in this session", l));
-    } else {
-        let overlay_keys = Rc::new(keys.clone());
-        let mut grid = row()
-            .key("media-grid-items")
-            .w_full()
-            .min_w(0.0)
-            .gap(10.0)
-            .flex_wrap();
-        for (index, key) in keys.into_iter().enumerate() {
-            let Some(asset) = s.read_images.get(&key) else {
-                continue;
-            };
-            let open_keys = Rc::clone(&overlay_keys);
-            let label = format!("View image {}", asset.name);
-            grid = grid.child(
-                el().key(format!("media-grid-item-{index}"))
-                    .size(MEDIA_TILE_W, MEDIA_TILE_H)
-                    .radius(8.0)
-                    .fill(t.bg)
-                    .pixels_fit(asset.thumb.pixels(), SurfaceFit::Fit)
-                    .label(label)
-                    .on_press(move |s: &mut State| {
-                        close_media_grid(s);
-                        open_image_overlay(s, open_keys.as_ref().clone(), index);
-                    }),
-            );
-        }
-        scroll = scroll.child(grid);
-    }
-    let panel = col()
-        .key("media-grid")
-        .absolute(panel_x, panel_y)
-        .w(panel_w)
-        .h(panel_h)
-        .min_w(0.0)
-        .min_h(0.0)
-        .padding(16.0)
-        .gap(12.0)
-        .radius(12.0)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-        .shadow(8.0, 24.0, t.shadow)
-        .shadow(0.0, 1.0, t.edge)
-        .child(header)
-        .child(scroll);
-    let mut root = el()
-        .key("media-grid-overlay")
-        .role("dialog")
-        .label("Session media")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .focusable(true)
-        .no_focus_ring()
-        .instant_changes()
-        .transition(Transition::none())
-        .modal_tx(true, |s: &mut State, _| close_media_grid(s));
-    root = root.child(
-        el().key("media-grid-backdrop")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .fill(Color::BLACK.alpha(if l.theme.dark { 0.82 } else { 0.72 }))
-            .on_background_press(close_media_grid)
-            .transition(Transition::none()),
-    );
-    root = root.child(panel);
     Some(root)
 }
 
@@ -13413,9 +13822,11 @@ fn focus_target_body(messages: &[SessionMessage], target: &str) -> Option<String
     for descriptor in conversation_descriptors(messages) {
         if descriptor.key == target {
             return match &descriptor.kind {
-                ConversationRowKind::User { message } => messages
-                    .get(*message)
-                    .and_then(|message| message.text.clone()),
+                ConversationRowKind::User { message } => messages.get(*message).and_then(|message| {
+                    quote::message_metadata(message)
+                        .and_then(quote::display_text)
+                        .or_else(|| message.text.clone())
+                }),
                 ConversationRowKind::AssistantText { message, part } => messages
                     .get(*message)
                     .and_then(|message| message.content.get(*part))
@@ -13499,26 +13910,6 @@ fn copy_focused_message(s: &mut State, tx: &mut Tx) -> bool {
     true
 }
 
-fn blockquote_text(text: &str) -> Option<String> {
-    let text = text.trim_matches(|ch| ch == '\n' || ch == '\r');
-    if text.trim().is_empty() {
-        return None;
-    }
-    Some(
-        text.lines()
-            .map(|line| {
-                let line = line.strip_suffix('\r').unwrap_or(line);
-                if line.is_empty() {
-                    ">".to_owned()
-                } else {
-                    format!("> {line}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-}
-
 fn quote_selected_or_focused(s: &mut State, tx: &mut Tx) {
     let selected = if tx.focused() == Some("inspect-field") && s.inspect_target.is_some() {
         let selection = s.inspect_edit.selected();
@@ -13538,19 +13929,47 @@ fn quote_selected_or_focused(s: &mut State, tx: &mut Tx) {
         }
         focus_target_body(&s.messages, target)
     });
-    let Some(block) = text.as_deref().and_then(blockquote_text) else {
+    let Some(text) = text else {
         return;
     };
-    let mut insertion = String::new();
-    if !s.composer.text.is_empty() && !s.composer.text.ends_with('\n') {
-        insertion.push('\n');
+    quote_text(s, tx, &text);
+}
+
+fn quote_text(s: &mut State, tx: &mut Tx, text: &str) {
+    quote_text_with_source(s, tx, text, None);
+}
+
+pub(crate) fn quote_text_with_source(
+    s: &mut State,
+    tx: &mut Tx,
+    text: &str,
+    source: Option<Value>,
+) {
+    let trimmed = text.trim_matches(|ch| ch == '\n' || ch == '\r');
+    if trimmed.trim().is_empty() {
+        return;
     }
-    insertion.push_str(&block);
-    insertion.push('\n');
-    let end = s.composer.text.len();
-    s.composer.set_caret(end);
-    s.composer.insert(&insertion);
+    let (clamped, truncated) = quote::clamp_selection(trimmed);
+    if truncated {
+        s.notice = Some(format!("Quote trimmed to {} characters", quote::MAX_LEN));
+    }
+    s.features
+        .comments
+        .push(quote::PendingComment::quote(clamped, source));
     tx.focus("composer", true);
+}
+
+fn quote_file_comment(s: &mut State, path: &str, line: usize, side: &str, comment: &str) {
+    let side = match side {
+        "old" => Some("deletions".to_owned()),
+        _ => Some("additions".to_owned()),
+    };
+    s.features.comments.push(quote::PendingComment::file(
+        path,
+        line as u32,
+        side,
+        comment,
+    ));
 }
 
 fn target_is_group(messages: &[SessionMessage], target: &str) -> bool {
@@ -13705,6 +14124,150 @@ fn step_drawer(
     }
 }
 
+fn sent_comment_card(index: usize, comment: &quote::SentComment, l: Look) -> El {
+    let t = l.theme.t;
+    let mut card = col()
+        .key(format!("sent-comment-{index}"))
+        .w_full()
+        .min_w(0.0)
+        .pl(8.0)
+        .gap(2.0);
+    match comment {
+        quote::SentComment::Quote {
+            text: quoted,
+            comment,
+            source,
+        } => {
+            let label = source
+                .as_ref()
+                .and_then(|source| source.get("label").or_else(|| source.get("subject")))
+                .and_then(Value::as_str)
+                .unwrap_or("Quote");
+            card = card
+                .child(
+                    text(label)
+                        .font(l.styles.ui_section)
+                        .color(t.text_secondary)
+                        .max_lines(1)
+                        .truncate(),
+                )
+                .child(
+                    text(quoted.clone())
+                        .key(format!("sent-quote-text-{index}"))
+                        .font(l.styles.ui_label)
+                        .color(t.text)
+                        .max_lines(3)
+                        .selectable(true)
+                        .selection_color(selection_highlight(l))
+                        .wrap_anywhere(),
+                );
+            if let Some(comment) = comment.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                card = card.child(
+                    text(comment.to_owned())
+                        .key(format!("sent-quote-comment-{index}"))
+                        .font(l.styles.ui_body)
+                        .color(t.text)
+                        .wrap_anywhere(),
+                );
+            }
+        }
+        quote::SentComment::File {
+            path,
+            lines,
+            comment,
+            ..
+        } => {
+            let location = match lines {
+                Some((start, end)) if start != end => format!("{path}:{start}-{end}"),
+                Some((start, _)) => format!("{path}:{start}"),
+                None => path.clone(),
+            };
+            card = card
+                .child(
+                    text(location)
+                        .font(l.styles.ui_label)
+                        .color(l.theme.accent)
+                        .max_lines(1)
+                        .truncate(),
+                )
+                .child(
+                    text(comment.clone())
+                        .key(format!("sent-file-comment-{index}"))
+                        .font(l.styles.ui_body)
+                        .color(t.text)
+                        .wrap_anywhere(),
+                );
+        }
+        quote::SentComment::Note {
+            label,
+            title,
+            subject,
+            comment,
+            ..
+        } => {
+            card = card
+                .child(
+                    text(title.clone().unwrap_or_else(|| subject.clone()))
+                        .font(l.styles.ui_label)
+                        .color(t.text)
+                        .wrap_anywhere(),
+                )
+                .child(
+                    text(format!("{label}: {comment}"))
+                        .key(format!("sent-note-comment-{index}"))
+                        .font(l.styles.ui_label)
+                        .color(t.text)
+                        .wrap_anywhere(),
+                );
+        }
+    }
+    card.border(1.0, t.card_border).radius(4.0).fill(t.bg)
+}
+
+fn sent_comments_column(
+    s: &State,
+    message_id: &str,
+    has_body: bool,
+    comments: &[quote::SentComment],
+    l: Look,
+) -> Option<El> {
+    if comments.is_empty() {
+        return None;
+    }
+    const BOUNDED: usize = 5;
+    let open = !has_body || comments.len() <= BOUNDED || s.features.sent_quote_more.contains(message_id);
+    let shown = if open { comments } else { &comments[..BOUNDED] };
+    let mut col_el = col()
+        .key("sent-comments")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0);
+    for (index, comment) in shown.iter().enumerate() {
+        col_el = col_el.child(sent_comment_card(index, comment, l));
+    }
+    if !open {
+        let id = message_id.to_owned();
+        let t = l.theme.t;
+        col_el = col_el.child(
+            el().key(format!("sent-quotes-show-more-{message_id}"))
+                .role("button")
+                .label("Show more quotes")
+                .min_h(24.0)
+                .px(9.0)
+                .center()
+                .radius(4.0)
+                .hover(t.hover)
+                .press(t.press)
+                .focusable(true)
+                .child(text("Show more").font(l.styles.ui_label).color(t.text_secondary))
+                .on_press(move |s: &mut State, _tx: &mut Tx| {
+                    s.features.sent_quote_more.insert(id.clone());
+                }),
+        );
+    }
+    Some(col_el)
+}
+
 fn conversation_row(
     s: &State,
     descriptor: &ConversationRow,
@@ -13718,21 +14281,80 @@ fn conversation_row(
         ConversationRowKind::User { message } => s
             .messages
             .get(*message)
-            .and_then(|message| message.text.as_deref())
-            .map(|body| {
-                bubble(
+            .and_then(|message| {
+                let raw_body = message.text.as_deref()?;
+                let metadata = quote::message_metadata(message);
+                let sent_comments = metadata.map(quote::parse_comments).unwrap_or_default();
+                let display_body = metadata
+                    .and_then(quote::display_text)
+                    .unwrap_or_else(|| raw_body.to_owned());
+                let body = display_body.as_str();
+                let message_id = message.id.clone();
+                let content_width = (width - 48.0).max(80.0);
+                let font_size = s.settings.conversation_size.clamp(10.0, 24.0);
+                let is_long = features::prompt_is_long_at(body, content_width, font_size);
+                let expanded = s.features.expanded_prompts.contains(&message_id);
+                let fold_clip = (is_long && !expanded && !row_inspected)
+                    .then(|| l.styles.conversation.line_px() * 8.0);
+                let shown = body.to_owned();
+                let fold_button = (is_long && !row_inspected).then(|| {
+                    let target = descriptor.key.clone();
+                    let t = l.theme.t;
+                    el().key(format!("prompt-fold-{message_id}"))
+                        .role("button")
+                        .label(if expanded {
+                            "Show less"
+                        } else {
+                            "Read more"
+                        })
+                        .min_h(22.0)
+                        .px(6.0)
+                        .center()
+                        .radius(4.0)
+                        .hover(t.hover)
+                        .focusable(true)
+                        .child(
+                            text(if expanded { "Show less" } else { "Read more" })
+                                .font(l.styles.ui_label)
+                                .color(l.theme.accent),
+                        )
+                        .on_press(move |s: &mut State, _tx: &mut Tx| {
+                            features::toggle_prompt_fold(s, &target);
+                        })
+                });
+                let footer = if sent_comments.is_empty() && fold_button.is_none() {
+                    None
+                } else {
+                    let mut footer = col().w_full().min_w(0.0).gap(6.0);
+                    if let Some(comments) = sent_comments_column(
+                        s,
+                        &message_id,
+                        !body.trim().is_empty(),
+                        &sent_comments,
+                        l,
+                    ) {
+                        footer = footer.child(comments);
+                    }
+                    if let Some(button) = fold_button {
+                        footer = footer.child(button);
+                    }
+                    Some(footer)
+                };
+                Some(bubble(
                     descriptor.key.clone(),
                     "You",
                     &ICON_PERSON,
                     BubbleRole::User,
-                    body,
+                    &shown,
                     l,
                     width,
                     s.settings.markdown,
                     markdown_images,
                     row_focused,
                     row_inspected.then_some(&s.inspect_edit),
-                )
+                    fold_clip,
+                    footer,
+                ))
             })
             .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
         ConversationRowKind::AssistantText { message, part } => s
@@ -13753,6 +14375,8 @@ fn conversation_row(
                     markdown_images,
                     row_focused,
                     row_inspected.then_some(&s.inspect_edit),
+                    None,
+                    None,
                 )
             })
             .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
@@ -13774,6 +14398,8 @@ fn conversation_row(
                     markdown_images,
                     row_focused,
                     row_inspected.then_some(&s.inspect_edit),
+                    None,
+                    None,
                 )
             })
             .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
@@ -13976,6 +14602,8 @@ fn conversation_row(
                     markdown_images,
                     row_focused,
                     row_inspected.then_some(&s.inspect_edit),
+                    None,
+                    None,
                 )
             })
             .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
@@ -14319,6 +14947,15 @@ fn execute_shortcut_action(s: &mut State, action: ShortcutAction, tx: &mut Tx) -
         ShortcutAction::OpenTimeline => open_timeline(s),
         ShortcutAction::OpenSessionMenu => open_session_menu(s),
         ShortcutAction::InterruptSession => interrupt_current_session(s),
+        ShortcutAction::TogglePromptFold => {
+            if let Some(target) = s.focused_target.clone() {
+                if !features::toggle_prompt_fold(s, &target) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
     }
     true
 }
@@ -14462,12 +15099,14 @@ fn handle_command_palette_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> b
 }
 
 fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.features.search.open {
+        return search::handle_key(s, event, tx);
+    }
     if s.command_palette_open {
         return handle_command_palette_key(s, event, tx);
     }
     if s.show_settings
         || s.image_overlay.is_some()
-        || s.media_grid_open
         || s.open_session.is_none()
         || session_modal_open(s)
         || project_dialog_open(s)
@@ -14480,6 +15119,26 @@ fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         return false;
+    }
+    if event.key == Key::Escape && event.mods.is_empty() {
+        if let Some(kind) = s.features.floating_panel
+            && panels::is_open(s, kind)
+        {
+            panels::close_panel(s, kind);
+            return true;
+        }
+        for kind in [features::SidePanel::Find, features::SidePanel::Timeline] {
+            if panels::is_open(s, kind)
+                && panels::placement(s, kind) != panels::PanelPlacement::Overlay
+            {
+                panels::close_panel(s, kind);
+                return true;
+            }
+        }
+    }
+    if s.features.inbox_edit.is_some() && event.key == Key::Escape && event.mods.is_empty() {
+        features::cancel_inbox_edit(s, tx);
+        return true;
     }
     if s.inspect_target.is_some() && event.key == Key::Escape {
         clear_inspect(s);
@@ -14585,7 +15244,22 @@ fn messages_view(s: &State, l: Look, width: f32) -> El {
                 None => el(),
             },
         );
-    scroll.child(rows)
+    scroll
+        .selection_menu(
+            |_s: &State, ctx: &SelectionMenuContext, menu: PopupMenu| {
+                if ctx.text().trim().is_empty() {
+                    menu
+                } else {
+                    menu.item(PopupItem::new("quote-selection", "Quote in composer"))
+                }
+            },
+            |s: &mut State, id: &str, ctx: &SelectionMenuContext, tx: &mut Tx| {
+                if id == "quote-selection" {
+                    quote_text(s, tx, ctx.text());
+                }
+            },
+        )
+        .child(rows)
 }
 
 fn autocomplete_popup(s: &State, l: Look, fallback_width: f32) -> Option<El> {
@@ -15084,6 +15758,7 @@ fn composer_options_bar(s: &State, l: Look, compact: bool) -> El {
         },
     )
     .max_w(if compact { 140.0 } else { 180.0 });
+    let delivery = features::delivery_chip(s, l, compact);
     if compact {
         let chips = row()
             .key("composer-options-content")
@@ -15091,7 +15766,8 @@ fn composer_options_bar(s: &State, l: Look, compact: bool) -> El {
             .center_y()
             .child(agent)
             .child(model)
-            .child(thinking);
+            .child(thinking)
+            .child(delivery);
         return row()
             .key("composer-options")
             .w_full()
@@ -15119,6 +15795,7 @@ fn composer_options_bar(s: &State, l: Look, compact: bool) -> El {
         .child(agent)
         .child(model)
         .child(thinking)
+        .child(delivery)
 }
 
 fn composer_attachment_option(
@@ -15206,6 +15883,114 @@ fn composer_attachment_popup(s: &State, l: Look, fallback_width: f32) -> Option<
             |s, tx| open_attachment_picker(s, tx, true),
         ));
     Some(panel)
+}
+
+fn composer_quotes_bar(s: &State, l: Look) -> Option<El> {
+    if s.features.comments.is_empty() {
+        return None;
+    }
+    let t = l.theme.t;
+    let mut cards = Vec::new();
+    for (index, pending) in s.features.comments.iter().enumerate() {
+        let title = match &pending.kind {
+            quote::PendingKind::Quote { text, .. } => text
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(80)
+                .collect::<String>(),
+            quote::PendingKind::File { path, lines, .. } => match lines {
+                Some((start, end)) if start != end => format!("{path}:{start}-{end}"),
+                Some((start, _)) => format!("{path}:{start}"),
+                None => path.clone(),
+            },
+        };
+        let remove = el()
+            .key(format!("composer-quote-remove-{index}"))
+            .role("button")
+            .label(format!("Remove comment {title}"))
+            .size(18.0, 18.0)
+            .center()
+            .radius(4.0)
+            .fill(Color::TRANSPARENT)
+            .hover(t.hover)
+            .press(t.press)
+            .focusable(true)
+            .child(icon(&ICON_CLOSE, 11.0).color(t.text_secondary))
+            .on_press(move |s: &mut State| {
+                if index < s.features.comments.len() {
+                    s.features.comments.remove(index);
+                }
+            });
+        let input = text_input(&pending.comment, l.styles.ui_label)
+            .key(format!("composer-quote-comment-{index}"))
+            .label(format!("Comment on {title}"))
+            .placeholder("Add a comment…", t.text_secondary)
+            .color(t.text)
+            .single_line()
+            .w_full()
+            .min_w(0.0)
+            .min_h(28.0)
+            .padding(6.0)
+            .radius(5.0)
+            .fill(t.bg)
+            .border(1.0, t.card_border)
+            .on_edit(move |s: &mut State| &mut s.features.comments[index].comment);
+        cards.push(
+            col()
+                .key(format!("composer-quote-{index}"))
+                .w_full()
+                .min_w(0.0)
+                .padding(6.0)
+                .gap(4.0)
+                .radius(6.0)
+                .fill(t.control_track)
+                .border(1.0, t.card_border)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text(if pending.is_quote() {
+                                "Quote"
+                            } else {
+                                "File comment"
+                            })
+                            .font(l.styles.ui_label)
+                            .color(l.theme.accent),
+                        )
+                        .child(
+                            text(title)
+                                .font(l.styles.ui_label)
+                                .color(t.text)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .max_lines(1)
+                                .truncate(),
+                        )
+                        .child(remove),
+                )
+                .child(input),
+        );
+    }
+    Some(
+        col()
+            .key("composer-quotes")
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .pt(10.0)
+            .gap(6.0)
+            .child(
+                text(format!("Quoting ({})", s.features.comments.len()))
+                    .font(l.styles.ui_label)
+                    .color(t.text_secondary),
+            )
+            .children(cards),
+    )
 }
 
 fn composer_attachment_bar(s: &State, l: Look) -> Option<El> {
@@ -15404,6 +16189,15 @@ fn composer(s: &State, l: Look, compact: bool) -> El {
         .child(field)
         .child(send);
     let mut shell = col().key("composer-shell").w_full().min_w(0.0).fill(t.card);
+    if let Some(outbox) = features::outbox_strip(s, l) {
+        shell = shell.child(outbox);
+    }
+    if let Some(banner) = features::editing_inbox_banner(s, l) {
+        shell = shell.child(banner);
+    }
+    if let Some(quotes) = composer_quotes_bar(s, l) {
+        shell = shell.child(quotes);
+    }
     if let Some(attachments) = composer_attachment_bar(s, l) {
         shell = shell.child(attachments);
     }
@@ -15520,6 +16314,20 @@ fn session_view(s: &State, session_id: &str, l: Look, width: f32, compact: bool)
         l,
         |s, _tx| open_timeline(s),
     );
+    let files_button = session_header_button(
+        "session-files-button",
+        "Project files",
+        &ICON_FOLDER,
+        l,
+        |s, _tx| features::open_files_panel(s),
+    );
+    let review_button = session_header_button(
+        "session-review-button",
+        "Review changes",
+        &ICON_WRITE,
+        l,
+        |s, _tx| features::open_review_panel(s),
+    );
     let menu_button = session_header_button(
         "session-menu-button",
         "Session actions",
@@ -15582,6 +16390,8 @@ fn session_view(s: &State, session_id: &str, l: Look, width: f32, compact: bool)
             ))
             .child(title_group)
             .child(usage)
+            .child(files_button)
+            .child(review_button)
             .child(brainstorm_button)
             .child(media_button)
             .child(menu_button)
@@ -15597,6 +16407,8 @@ fn session_view(s: &State, session_id: &str, l: Look, width: f32, compact: bool)
             .fill(t.card)
             .child(title_group)
             .child(usage)
+            .child(files_button)
+            .child(review_button)
             .child(brainstorm_button)
             .child(media_button)
             .child(find_button)
@@ -15608,36 +16420,63 @@ fn session_view(s: &State, session_id: &str, l: Look, width: f32, compact: bool)
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .fill(t.bg)
-        .child(header);
+        .fill(t.bg);
+    if let Some(tabs_bar) = tabs::tabs_bar(s, l, width) {
+        root = root.child(tabs_bar);
+    }
+    root = root.child(header);
     if let Some(message_id) = session_revert_message_id(s) {
-        let redo = dialog_button("session-revert-redo", "Redo", false, l, |s, _tx| {
-            clear_redo(s)
-        });
-        root = root.child(
-            row()
-                .key("session-revert-banner")
-                .w_full()
-                .min_w(0.0)
-                .px(24.0)
-                .py(6.0)
-                .gap(10.0)
-                .center_y()
-                .fill(warning_color(l.theme.dark).alpha(0.12))
-                .child(icon(&ICON_CLOCK, 14.0).color(warning_color(l.theme.dark)))
-                .child(
-                    text(format!(
-                        "Undo staged before message {} · /redo restores messages",
-                        truncate_chars(&message_id, 24)
-                    ))
-                    .font(l.styles.ui_label)
-                    .color(t.text)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .max_lines(1),
-                )
-                .child(redo),
+        let banner_key = format!(
+            "{}:{}",
+            s.open_session.as_deref().unwrap_or(""),
+            message_id
         );
+        if s.features.dismissed_revert_banner.as_deref() != Some(banner_key.as_str()) {
+            let redo = dialog_button("session-revert-redo", "Redo", false, l, |s, _tx| {
+                clear_redo(s)
+            });
+            let dismiss_key = banner_key.clone();
+            let dismiss = el()
+                .key("session-revert-dismiss")
+                .role("button")
+                .label("Dismiss undo banner")
+                .size(24.0, 24.0)
+                .center()
+                .radius(5.0)
+                .fill(Color::TRANSPARENT)
+                .hover(t.hover)
+                .press(t.press)
+                .focusable(true)
+                .child(icon(&ICON_CLOSE, 13.0).color(t.text_secondary))
+                .on_press(move |s: &mut State| {
+                    s.features.dismissed_revert_banner = Some(dismiss_key.clone());
+                });
+            root = root.child(
+                row()
+                    .key("session-revert-banner")
+                    .w_full()
+                    .min_w(0.0)
+                    .px(24.0)
+                    .py(6.0)
+                    .gap(10.0)
+                    .center_y()
+                    .fill(warning_color(l.theme.dark).alpha(0.12))
+                    .child(icon(&ICON_CLOCK, 14.0).color(warning_color(l.theme.dark)))
+                    .child(
+                        text(format!(
+                            "Undo staged before message {} · /redo restores messages",
+                            truncate_chars(&message_id, 24)
+                        ))
+                        .font(l.styles.ui_label)
+                        .color(t.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_lines(1),
+                    )
+                    .child(redo)
+                    .child(dismiss),
+            );
+        }
     }
     if let Some(notice) = &s.notice {
         let close = el()
@@ -15677,6 +16516,12 @@ fn session_view(s: &State, session_id: &str, l: Look, width: f32, compact: bool)
     root = root.child(messages_view(s, l, width));
     if session_is_running(s, session_id) {
         root = root.child(agent_working_indicator(l, compact));
+    }
+    if let Some(cards) = features::prompt_cards(s, l, session_id, width) {
+        root = root.child(cards);
+    }
+    if let Some(inbox) = features::inbox_strip(s, l, session_id) {
+        root = root.child(inbox);
     }
     root.child(composer(s, l, compact))
 }
@@ -16355,6 +17200,30 @@ fn settings_view(s: &State, l: Look, width: f32, compact: bool, overlays: &mut V
             .child(saved_path)
     };
 
+    let mut panel_options = row()
+        .key("panel-placement-options")
+        .gap(6.0)
+        .flex_wrap();
+    for mode in panels::PanelPlacement::ALL {
+        let selected = s.settings.panel_placement == mode;
+        panel_options = panel_options.child(settings_button(
+            format!("panel-placement-{}", mode.id()),
+            mode.label(),
+            selected,
+            l,
+            move |s, tx| {
+                s.settings.panel_placement = mode;
+                apply_settings_changes(s, tx);
+            },
+        ));
+    }
+    let panel_rows = vec![settings_row(
+        "panel-placement-row",
+        "Default opening format",
+        panel_options,
+        l,
+        compact,
+    )];
     let mut content = col()
         .key("settings-content")
         .w_full()
@@ -16367,6 +17236,7 @@ fn settings_view(s: &State, l: Look, width: f32, compact: bool, overlays: &mut V
             appearance_rows,
             l,
         ))
+        .child(settings_section("panels", "Panels", panel_rows, l))
         .child(settings_section("text-size", "Text size", size_rows, l))
         .child(settings_section("fonts", "Fonts", font_rows, l));
     if !compact {
@@ -17552,142 +18422,6 @@ fn rename_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
     Some(root)
 }
 
-fn find_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
-    if !s.find_open {
-        return None;
-    }
-    let t = l.theme.t;
-    let mut root = modal_root("session-find-overlay", "Find in session", l, ww, wh);
-    let panel = modal_panel(
-        "session-find-dialog",
-        l,
-        ww,
-        wh,
-        (ww - 100.0).max(340.0).min(660.0),
-        (wh - 100.0).max(260.0).min(620.0),
-    );
-    let header = modal_header(
-        "session-find",
-        "Find in session",
-        l,
-        "session-find-close",
-        |s| s.find_open = false,
-    );
-    let input = text_input(&s.find_edit, l.styles.ui_body)
-        .key("session-find-input")
-        .label("Search messages")
-        .placeholder("Search messages…", t.text_secondary)
-        .color(t.text)
-        .single_line()
-        .w_full()
-        .min_w(0.0)
-        .h(34.0)
-        .padding(8.0)
-        .radius(6.0)
-        .fill(t.bg)
-        .border(1.0, t.card_border)
-        .on_edit(|s: &mut State| &mut s.find_edit)
-        .on_submit(|s: &mut State, tx: &mut Tx| jump_first_find_result(s, tx));
-    let results = find_results(&s.messages, &s.find_edit.text);
-    let mut panel = panel.child(header).child(input);
-    if s.find_edit.text.trim().is_empty() {
-        panel = panel.child(note("Type to search messages", l));
-    } else if results.is_empty() {
-        panel = panel.child(note("No matches", l));
-    } else {
-        let mut list = col()
-            .key("session-find-results")
-            .w_full()
-            .min_w(0.0)
-            .gap(2.0);
-        for (index, result) in results.iter().enumerate() {
-            let target = result.target.clone();
-            list = list.child(
-                dialog_list_row(
-                    format!("session-find-result-{index}"),
-                    result.title.clone(),
-                    result.snippet.clone(),
-                    l,
-                )
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    jump_to_find_result(s, tx, target.clone())
-                }),
-            );
-        }
-        panel = panel.child(
-            col()
-                .key("session-find-scroll")
-                .w_full()
-                .min_w(0.0)
-                .shrink()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(list),
-        );
-    }
-    root = root.child(panel);
-    Some(root)
-}
-
-fn timeline_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
-    if !s.timeline_open {
-        return None;
-    }
-    let mut root = modal_root("session-timeline-overlay", "Timeline", l, ww, wh);
-    let panel = modal_panel(
-        "session-timeline-dialog",
-        l,
-        ww,
-        wh,
-        (ww - 160.0).max(320.0).min(560.0),
-        (wh - 100.0).max(240.0).min(600.0),
-    );
-    let header = modal_header(
-        "session-timeline",
-        "Timeline",
-        l,
-        "session-timeline-close",
-        |s| s.timeline_open = false,
-    );
-    let entries = user_message_entries(s);
-    let mut panel = panel.child(header);
-    if entries.is_empty() {
-        panel = panel.child(note("No user messages yet", l));
-    } else {
-        let mut list = col()
-            .key("session-timeline-list")
-            .w_full()
-            .min_w(0.0)
-            .gap(2.0);
-        for (index, (message_id, snippet)) in entries.into_iter().enumerate() {
-            let target = format!("user-{message_id}");
-            list = list.child(
-                dialog_list_row(
-                    format!("session-timeline-item-{index}"),
-                    format!("{}", index + 1),
-                    snippet,
-                    l,
-                )
-                .on_press(move |s: &mut State, tx: &mut Tx| jump_to_target(s, tx, target.clone())),
-            );
-        }
-        panel = panel.child(
-            col()
-                .key("session-timeline-scroll")
-                .w_full()
-                .min_w(0.0)
-                .shrink()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(list),
-        );
-    }
-    root = root.child(panel);
-    Some(root)
-}
-
 fn fork_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
     if !s.fork_dialog_open {
         return None;
@@ -17933,6 +18667,65 @@ fn session_menu_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
         )
         .on_press(|s: &mut State, _tx: &mut Tx| open_mcps(s)),
     ));
+    items.push((
+        "files",
+        "Project files".to_owned(),
+        dialog_list_row(
+            "session-menu-files".to_owned(),
+            "Project files".to_owned(),
+            "Tree, previews and media".to_owned(),
+            l,
+        )
+        .on_press(|s: &mut State, _tx: &mut Tx| features::open_files_panel(s)),
+    ));
+    items.push((
+        "review",
+        "Review changes".to_owned(),
+        dialog_list_row(
+            "session-menu-review".to_owned(),
+            "Review changes".to_owned(),
+            "Diffs, line comments, apply/revert".to_owned(),
+            l,
+        )
+        .on_press(|s: &mut State, _tx: &mut Tx| features::open_review_panel(s)),
+    ));
+    items.push((
+        "search",
+        "Search sessions and commands".to_owned(),
+        dialog_list_row(
+            "session-menu-search".to_owned(),
+            "Search".to_owned(),
+            "Sessions, commands, projects, archived".to_owned(),
+            l,
+        )
+        .on_press(|s: &mut State, tx: &mut Tx| search::open_search(s, tx)),
+    ));
+    items.push((
+        "reopen-tab",
+        "Reopen closed tab".to_owned(),
+        dialog_list_row(
+            "session-menu-reopen-tab".to_owned(),
+            "Reopen closed tab".to_owned(),
+            String::new(),
+            l,
+        )
+        .on_press(|s: &mut State, _tx: &mut Tx| {
+            let _ = tabs::reopen_closed_tab(s);
+        }),
+    ));
+    items.push((
+        "reopen-window",
+        "Reopen closed window".to_owned(),
+        dialog_list_row(
+            "session-menu-reopen-window".to_owned(),
+            "Reopen closed window".to_owned(),
+            String::new(),
+            l,
+        )
+        .on_press(|s: &mut State, _tx: &mut Tx| {
+            let _ = tabs::reopen_closed_window(s);
+        }),
+    ));
     let _ = (t, &items);
     let list = col()
         .key("session-menu-list")
@@ -18117,16 +18910,13 @@ fn command_palette_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
 }
 
 fn session_dialog_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
+    if let Some(overlay) = search::search_overlay(s, l, ww, wh) {
+        return Some(overlay);
+    }
     if let Some(overlay) = command_palette_overlay(s, l, ww, wh) {
         return Some(overlay);
     }
     if let Some(overlay) = rename_overlay(s, l, ww, wh) {
-        return Some(overlay);
-    }
-    if let Some(overlay) = find_overlay(s, l, ww, wh) {
-        return Some(overlay);
-    }
-    if let Some(overlay) = timeline_overlay(s, l, ww, wh) {
         return Some(overlay);
     }
     if let Some(overlay) = fork_overlay(s, l, ww, wh) {
@@ -18537,18 +19327,33 @@ fn sidebar_panel(s: &State, l: Look, width: f32, mobile: bool) -> El {
                 .get(&session.id)
                 .map(|meta| meta.project_id.as_str())
                 .unwrap_or(session.project_id.as_str());
-            !project_is_archived(s, project_id) && session.time.archived.is_none()
+            !project_is_archived(s, project_id)
+                && session.time.archived.is_none()
+                && !tabs::is_hidden(s, &session.id)
         })
         .cloned()
         .collect();
+    if let Some(pinned) = tabs::pinned_section(s, l) {
+        sidebar_scroll = sidebar_scroll.child(pinned);
+    }
+    if let Some(sections) = tabs::sections_section(s, l) {
+        sidebar_scroll = sidebar_scroll.child(sections);
+    }
     sidebar_scroll = sidebar_scroll.child(running_sessions(
+        s,
         &visible_running,
         &s.collapsed_session_children,
         l,
     ));
     sidebar_scroll = sidebar_scroll.child(catch_up_sessions(s, l));
+    if let Some(recent) = tabs::recent_section(s, l) {
+        sidebar_scroll = sidebar_scroll.child(recent);
+    }
     sidebar_scroll = sidebar_scroll.child(projects_list(s, l));
     sidebar_scroll = sidebar_scroll.child(archived_list(s, l));
+    if let Some(hidden) = tabs::hidden_section(s, l) {
+        sidebar_scroll = sidebar_scroll.child(hidden);
+    }
     if !s.pending.is_empty() && s.running.is_empty() && s.projects.is_empty() {
         sidebar_scroll = sidebar_scroll.child(note("Loading…", l).key("sidebar-loading"));
     }
@@ -18672,6 +19477,69 @@ fn sidebar_panel(s: &State, l: Look, width: f32, mobile: bool) -> El {
                 }),
         );
     }
+    let mut sidebar_actions = row()
+        .key("sidebar-actions")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .px(2.0)
+        .pb(4.0)
+        .child(
+            el().key("sidebar-search")
+                .role("button")
+                .label("Search sessions and commands")
+                .min_h(28.0)
+                .grow(1.0)
+                .center()
+                .radius(5.0)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .hover(t.hover)
+                .focusable(true)
+                .child(
+                    row()
+                        .gap(5.0)
+                        .center_y()
+                        .child(icon(&ICON_SEARCH, 12.0).color(t.text_secondary))
+                        .child(text("Search").font(l.styles.ui_label).color(t.text)),
+                )
+                .on_press(|s: &mut State, tx: &mut Tx| search::open_search(s, tx)),
+        )
+        .child(
+            el().key("sidebar-new-draft")
+                .role("button")
+                .label("New draft tab")
+                .size(28.0, 28.0)
+                .center()
+                .radius(5.0)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .hover(t.hover)
+                .focusable(true)
+                .child(icon(&ICON_PLUS, 13.0).color(t.text_secondary))
+                .on_press(|s: &mut State, _tx: &mut Tx| tabs::new_draft_tab(s)),
+        );
+    if !s.features.tabs.recently_closed.is_empty() || !s.features.tabs.closed_windows.is_empty() {
+        sidebar_actions = sidebar_actions.child(
+            el().key("sidebar-reopen")
+                .role("button")
+                .label("Reopen closed tab or window")
+                .size(28.0, 28.0)
+                .center()
+                .radius(5.0)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .hover(t.hover)
+                .focusable(true)
+                .child(icon(&ICON_REFRESH, 13.0).color(t.text_secondary))
+                .on_press(|s: &mut State, _tx: &mut Tx| {
+                    if !tabs::reopen_closed_tab(s) {
+                        let _ = tabs::reopen_closed_window(s);
+                    }
+                }),
+        );
+    }
+    sidebar = sidebar.child(sidebar_actions);
     sidebar = sidebar.child(sidebar_scroll);
     sidebar = sidebar.child(settings_nav);
     if mobile {
@@ -18715,8 +19583,41 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else if s.brainstorm.open {
         brainstorm::brainstorm_view(s, l, false)
     } else {
+        let side_kind = s.features.side_panel;
+        let panel_open = side_kind != features::SidePanel::None
+            && s.open_session.is_some()
+            && panels::is_open(s, side_kind);
+        let panel_width = if panel_open {
+            panels::sidebar_width(s, window_width)
+        } else {
+            0.0
+        };
         match &s.open_session {
-            Some(session_id) => session_view(s, session_id, l, window_width - 220.0, false),
+            Some(session_id) => {
+                let convo_width = (window_width - 220.0 - panel_width).max(320.0);
+                let active_panel_tab = tabs::active_panel_tab(s);
+                let convo = if let Some(kind) = active_panel_tab {
+                    panels::tab_view(s, l, kind, convo_width)
+                } else {
+                    session_view(s, session_id, l, convo_width, false)
+                };
+                if panel_open {
+                    let panel = panels::sidebar_panel(s, l, side_kind, panel_width);
+                    row()
+                        .key("session-workspace")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h_full()
+                        .child(convo)
+                        .child(panels::resize_handle(
+                            l,
+                            panels::sidebar_max_width(window_width),
+                        ))
+                        .child(panel)
+                } else {
+                    convo
+                }
+            }
             None => el().key("main").grow(1.0).h_full(),
         }
     };
@@ -18748,10 +19649,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     {
         overlays.push(popup);
     }
-    if let Some(overlay) = image_overlay_view(s, l, window_width, window_height) {
-        overlays.push(overlay);
+    if !s.show_settings && !s.brainstorm.open {
+        if let Some(kind) = s.features.floating_panel
+            && let Some(overlay) =
+                panels::floating_view(s, l, window_width, window_height, kind)
+        {
+            overlays.push(overlay);
+        }
+        if let Some(kind) = s.features.overlay_panel
+            && let Some(overlay) = panels::overlay_view(s, l, window_width, window_height, kind)
+        {
+            overlays.push(overlay);
+        }
     }
-    if let Some(overlay) = media_grid_view(s, l, window_width, window_height) {
+    if let Some(overlay) = image_overlay_view(s, l, window_width, window_height) {
         overlays.push(overlay);
     }
     if let Some(overlay) = share::share_target_overlay(s, l, window_width, window_height) {

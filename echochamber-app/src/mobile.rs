@@ -245,6 +245,14 @@ fn mobile_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             s.show_settings = false;
             return true;
         }
+        if let Some(kind) = panels::mobile_overlay_panel(s) {
+            panels::close_panel(s, kind);
+            return true;
+        }
+        if let Some(kind) = tabs::active_panel_tab(s) {
+            panels::close_panel(s, kind);
+            return true;
+        }
     }
     on_key_capture(s, event, tx)
 }
@@ -804,7 +812,13 @@ fn mobile_view(s: &State, cx: &mut Cx<State>) -> El {
         crate::brainstorm::brainstorm_view(s, l, true)
     } else {
         match &s.open_session {
-            Some(session_id) => session_view(s, session_id, l, width, true),
+            Some(session_id) => {
+                if let Some(kind) = tabs::active_panel_tab(s) {
+                    panels::tab_view(s, l, kind, width)
+                } else {
+                    session_view(s, session_id, l, width, true)
+                }
+            }
             None => mobile_home(s, l),
         }
     };
@@ -853,7 +867,7 @@ fn mobile_view(s: &State, cx: &mut Cx<State>) -> El {
         if let Some(overlay) = image_overlay_view(s, l, width, height) {
             overlays.push(overlay);
         }
-        if let Some(overlay) = media_grid_view(s, l, width, height) {
+        if let Some(overlay) = panels::mobile_overlay_view(s, l, width, height) {
             overlays.push(overlay);
         }
     }
@@ -2035,5 +2049,27 @@ mod tests {
         assert_eq!(rt.state.composer.text, "https://example.com/shared");
         assert!(rt.state.share.target_open);
         assert!(rt.find("share-target-overlay").is_some());
+    }
+
+    #[test]
+    fn mobile_media_panel_default_sidebar_renders_as_overlay_and_back_closes() {
+        let _config = ConfigRoot::new();
+        let mut state = mobile_state(false);
+        state.open_session = Some("s1".to_owned());
+        panels::open_panel(
+            &mut state,
+            features::SidePanel::Media,
+            panels::PanelPlacement::Sidebar,
+        );
+        let mut rt = mobile_runtime(state, (393.0, 852.0));
+        assert!(rt.find("media-grid-overlay").is_some());
+        assert!(rt.find("media-grid-close").is_some());
+        rt.key(rune::KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.media_grid_open);
+        assert!(rt.find("media-grid-overlay").is_none());
     }
 }

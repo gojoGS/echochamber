@@ -323,28 +323,43 @@ fn headless_conversation_focus_copy_inspect_quote_and_send() {
     assert!(rt.state.inspect_target.is_none());
     assert!(rt.state.inspect_edit.text.is_empty());
 
-    // Alt+Q quotes the focused multiline message as a markdown blockquote in the composer.
+    // Alt+Q quotes the focused multiline message into a composer quote card.
     alt(&mut rt, 'q');
-    assert_eq!(rt.state.composer.text, "> answer\n> second line\n");
+    assert_eq!(rt.state.composer.text, "");
+    assert_eq!(rt.state.features.comments.len(), 1);
+    assert!(matches!(
+        &rt.state.features.comments[0].kind,
+        crate::quote::PendingKind::Quote { text, .. } if text == "answer\nsecond line"
+    ));
     assert_eq!(focused_key(&rt).as_deref(), Some("composer"));
+    rt.frame(0.0);
+    assert!(rt.find("composer-quote-0").is_some());
 
-    // Enter inserts a newline; Ctrl+Enter sends the trimmed composer and clears it.
+    // Enter inserts a newline; Ctrl+Enter sends the typed words with quote metadata.
     rt.paste("draft");
     rt.frame(0.0);
     key(&mut rt, Key::Enter, Mods::default());
-    assert_eq!(rt.state.composer.text, "> answer\n> second line\ndraft\n");
+    assert_eq!(rt.state.composer.text, "draft\n");
     ctrl(&mut rt, Key::Enter);
     assert!(rt.state.composer.text.is_empty());
+    assert!(rt.state.features.comments.is_empty());
     assert!(
         rt.state.pending.values().any(|request| {
             matches!(
                 request,
                 Request::Prompt { session, input }
                     if session == "s1"
-                        && input.text == "> answer\n> second line\ndraft"
+                        && input.text == "> answer\n> second line\n\ndraft"
+                        && input.metadata.as_ref().is_some_and(|metadata| {
+                            metadata.get("displayText").and_then(Value::as_str) == Some("draft")
+                                && metadata
+                                    .get("comments")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|comments| comments.len() == 1)
+                        })
             )
         }),
-        "ctrl+enter should enqueue the prompt with the multiline blockquote"
+        "ctrl+enter should enqueue the prompt with the quote text and metadata comments"
     );
 
     // Opening the group with alt+right focuses its first step; quoting it uses the step body.
@@ -353,7 +368,11 @@ fn headless_conversation_focus_copy_inspect_quote_and_send() {
     assert!(rt.state.open_blocks.contains("a2:0"));
     assert_eq!(rt.state.focused_target.as_deref(), Some("a2:0/step-0"));
     alt(&mut rt, 'q');
-    assert_eq!(rt.state.composer.text, "> thinking body\n");
+    assert_eq!(rt.state.composer.text, "");
+    assert!(matches!(
+        &rt.state.features.comments.last().map(|c| &c.kind),
+        Some(crate::quote::PendingKind::Quote { text, .. }) if text == "thinking body"
+    ));
 
     // Refocusing the conversation then alt+left on an open step closes the parent group.
     alt(&mut rt, 'c');
@@ -450,8 +469,13 @@ fn headless_settings_toggle_shortcut_rebind_and_use() {
     alt_key(&mut rt, Key::Up);
     alt(&mut rt, 'q');
     assert!(rt.state.composer.text.is_empty());
+    assert!(rt.state.features.comments.is_empty());
     ctrl(&mut rt, Key::Text("q".into()));
-    assert_eq!(rt.state.composer.text, "> answer\n> second line\n");
+    assert_eq!(rt.state.composer.text, "");
+    assert!(matches!(
+        &rt.state.features.comments[0].kind,
+        crate::quote::PendingKind::Quote { text, .. } if text == "answer\nsecond line"
+    ));
 }
 
 #[test]
@@ -2616,11 +2640,13 @@ fn headless_sidebar_bottom_settings_context_usage_and_media_grid() {
         ["user:u1:file:0", "a1:0:0"]
     );
 
-    // The pictures icon opens a grid of every image in the session.
+    // The pictures icon opens a grid of every image in the session in the sidebar by default.
     rt.click("session-media-button");
     rt.frame(0.0);
     assert!(rt.state.media_grid_open);
-    assert!(rt.find("media-grid-overlay").is_some());
+    assert_eq!(rt.state.features.side_panel, features::SidePanel::Media);
+    assert!(rt.find("panel-sidebar-media").is_some());
+    assert!(rt.find("media-grid-overlay").is_none());
     assert!(rt.find("media-grid-item-0").is_some());
     assert!(rt.find("media-grid-item-1").is_some());
     assert!(rt.find("media-grid-item-2").is_none());
@@ -2643,7 +2669,7 @@ fn headless_sidebar_bottom_settings_context_usage_and_media_grid() {
     rt.click("media-grid-close");
     rt.frame(0.0);
     assert!(!rt.state.media_grid_open);
-    assert!(rt.find("media-grid-overlay").is_none());
+    assert!(rt.find("panel-sidebar-media").is_none());
 
     // Opening a session queues its context usage request alongside session and messages.
     rt.update(|s, _| {
@@ -3133,6 +3159,12 @@ fn headless_undo_redo_banner_and_commit_on_prompt() {
     assert_eq!(ids, ["u0", "a0"]);
     assert!(rt.find("session-revert-banner").is_some());
 
+    // Dismissing the undo banner hides it without clearing the staged revert.
+    rt.click("session-revert-dismiss");
+    rt.frame(0.0);
+    assert!(rt.find("session-revert-banner").is_none());
+    assert!(session_revert_message_id(&rt.state).is_some());
+
     // Sending a new prompt commits the staged revert first.
     rt.update(|s, _| s.pending.clear());
     rt.update(|s, _| {
@@ -3208,31 +3240,39 @@ fn headless_find_timeline_menu_and_sidebar_new_session() {
     }
     alt(&mut rt, 'e');
 
-    // Ctrl+F opens find, filters conversation rows, and jumps to the chosen match.
+    // Ctrl+F opens find in the sidebar, filters conversation rows, and jumps to the chosen match.
     ctrl(&mut rt, Key::Command('f'));
     assert!(rt.state.find_open);
-    assert!(rt.find("session-find-overlay").is_some());
+    assert_eq!(rt.state.features.side_panel, features::SidePanel::Find);
+    assert!(rt.find("panel-sidebar-find").is_some());
+    assert!(rt.find("session-find-overlay").is_none());
     paste_text(&mut rt, "second line");
     let results = find_results(&rt.state.messages, &rt.state.find_edit.text);
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].target, "assistant-a1:0");
     assert!(rt.find("session-find-result-0").is_some());
     rt.click("session-find-result-0");
-    assert!(!rt.state.find_open);
+    assert!(rt.state.find_open);
+    assert!(rt.find("panel-sidebar-find").is_some());
     assert_eq!(rt.state.focused_target.as_deref(), Some("assistant-a1:0"));
 
-    // Alt+G opens the user-message timeline and jumps to the selected message.
+    // Alt+G opens the user-message timeline in the sidebar and jumps to the selected message.
     alt(&mut rt, 'g');
+    assert!(!rt.state.find_open, "sidebar slot switches to timeline");
     assert!(rt.state.timeline_open);
-    assert!(rt.find("session-timeline-overlay").is_some());
+    assert_eq!(rt.state.features.side_panel, features::SidePanel::Timeline);
+    assert!(rt.find("panel-sidebar-timeline").is_some());
+    assert!(rt.find("session-timeline-overlay").is_none());
     assert!(rt.find("session-timeline-item-0").is_some());
     rt.click("session-timeline-item-0");
-    assert!(!rt.state.timeline_open);
+    assert!(rt.state.timeline_open);
+    assert!(rt.find("panel-sidebar-timeline").is_some());
     assert_eq!(rt.state.focused_target.as_deref(), Some("user-u1"));
 
     // Header buttons expose find, timeline, and the session action menu.
     rt.click("session-find-button");
     assert!(rt.state.find_open);
+    assert!(!rt.state.timeline_open, "sidebar slot switches to find");
     key(&mut rt, Key::Escape, Mods::default());
     assert!(!rt.state.find_open);
     rt.click("session-timeline-button");
@@ -6715,4 +6755,1356 @@ fn headless_command_palette_lists_actions_navigates_and_executes() {
     key(&mut rt, Key::Escape, Mods::default());
     assert!(!rt.state.command_palette_open);
     assert!(rt.find("command-palette").is_none());
+}
+#[test]
+fn headless_feature_panels_render_and_fold_queue_prompts() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1200.0, 1000.0));
+    let long_prompt = (0..30)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Feature chat"));
+        s.messages.clear();
+        s.pending.clear();
+        s.messages.push(user_message("u1", &long_prompt));
+        features::handle_forms(
+            s,
+            "s1".to_owned(),
+            vec![FormInfo {
+                id: "f1".to_owned(),
+                session_id: "s1".to_owned(),
+                title: "Choose options".to_owned(),
+                metadata: Value::Null,
+                fields: vec![
+                    opencode_sdk::FormField {
+                        key: "name".to_owned(),
+                        kind: "string".to_owned(),
+                        title: Some("Name".to_owned()),
+                        description: None,
+                        required: Some(true),
+                        hidden: None,
+                        options: Vec::new(),
+                        custom: None,
+                        default: Value::String("Ada".to_owned()),
+                        placeholder: None,
+                        url: None,
+                        when: Vec::new(),
+                        format: None,
+                        min_length: None,
+                        max_length: None,
+                        pattern: None,
+                        minimum: None,
+                        maximum: None,
+                        min_items: None,
+                        max_items: None,
+                    },
+                    opencode_sdk::FormField {
+                        key: "confirm".to_owned(),
+                        kind: "boolean".to_owned(),
+                        title: Some("Confirm".to_owned()),
+                        description: None,
+                        required: Some(false),
+                        hidden: None,
+                        options: Vec::new(),
+                        custom: None,
+                        default: Value::Bool(true),
+                        placeholder: None,
+                        url: None,
+                        when: Vec::new(),
+                        format: None,
+                        min_length: None,
+                        max_length: None,
+                        pattern: None,
+                        minimum: None,
+                        maximum: None,
+                        min_items: None,
+                        max_items: None,
+                    },
+                ],
+            }],
+        );
+        s.features.permissions.push(PermissionRequest {
+            id: "p1".to_owned(),
+            session_id: "s1".to_owned(),
+            action: "shell".to_owned(),
+            resources: vec!["ls -la".to_owned()],
+            save: vec!["shell".to_owned()],
+            metadata: serde_json::json!({"command": "ls -la"}),
+            source: Value::Null,
+            message: Some("Run command?".to_owned()),
+        });
+        s.features.inbox.push(InboxItem {
+            id: "i1".to_owned(),
+            session_id: "s1".to_owned(),
+            time: opencode_sdk::InboxTime { created: 0.0 },
+            kind: "user".to_owned(),
+            payload: serde_json::json!({"text": "queued prompt"}),
+            delivery: Some(opencode_sdk::InboxDelivery::Queue),
+        });
+    });
+    rt.frame(0.0);
+    assert!(rt.find("prompt-fold-u1").is_some(), "long prompt folds");
+    alt(&mut rt, 'c');
+    alt(&mut rt, 'x');
+    assert!(rt.state.features.expanded_prompts.contains("u1"));
+    rt.frame(0.0);
+    assert!(rt.find("inbox-item-i1").is_some(), "queued prompt strip renders");
+    assert!(rt.find("permission-p1").is_some(), "permission card renders");
+    assert!(rt.find("form-f1").is_some(), "form card renders");
+    rt.update(|s, _| {
+        features::restore_prompt_payload(
+            s,
+            &serde_json::json!({
+                "text": "edit @a.txt now",
+                "files": [{
+                    "uri": "file://a.txt",
+                    "name": "a.txt",
+                    "mention": { "start": 5, "end": 11, "text": "@a.txt" }
+                }]
+            }),
+        );
+    });
+    assert_eq!(rt.state.composer.text, "edit @a.txt now");
+    assert_eq!(rt.state.composer_mentions.len(), 1, "queued mention restored");
+    assert_eq!(rt.state.composer_mentions[0].start, 5);
+    rt.update(|s, _| {
+        s.composer = TextEdit::default();
+        s.composer_mentions.clear();
+    });
+
+    rt.update(|s, _| {
+        s.features.side_panel = features::SidePanel::Files;
+        s.features.files.open = true;
+        s.features.files.directory = Some("/tmp/p1".to_owned());
+        s.features.files.entries.insert(
+            String::new(),
+            vec![FileSystemEntry {
+                path: "a.txt".to_owned(),
+                kind: FileSystemKind::File,
+            }],
+        );
+    });
+    rt.frame(0.0);
+    assert!(rt.find("files-entry-a.txt").is_some(), "file tree renders");
+    rt.update(|s, _| {
+        s.features.files.selected = Some("a.txt".to_owned());
+        files::handle_file(
+            s,
+            "/tmp/p1".to_owned(),
+            "a.txt".to_owned(),
+            b"hello file".to_vec(),
+        );
+    });
+    rt.frame(0.0);
+    assert!(rt.find("files-viewer-text").is_some(), "file viewer renders");
+
+    rt.update(|s, _| {
+        review::open_review_panel(s);
+        s.features.review.mode = review::ReviewMode::Turn;
+        review::handle_session_diff(
+            s,
+            "s1".to_owned(),
+            vec![FileDiffInfo {
+                file: "a.txt".to_owned(),
+                patch: "@@ -1,1 +1,2 @@\n hello\n+world".to_owned(),
+                additions: 1,
+                deletions: 0,
+                status: "modified".to_owned(),
+                more: None,
+            }],
+        );
+        s.features.review.selected = Some("a.txt".to_owned());
+    });
+    rt.frame(0.0);
+    assert!(rt.find("review-file-a.txt").is_some(), "review file renders");
+    assert!(rt.find("review-line-a.txt-0").is_some(), "diff lines render");
+
+    rt.update(|s, tx| search::open_search(s, tx));
+    deliver(
+        &mut rt,
+        Request::SearchSessions,
+        Ok(Payload::SearchSessions(vec![session("s1", "Feature chat")])),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("unified-search-input").is_some(), "unified search opens");
+    assert!(rt.find("unified-search-result-0").is_some(), "session result renders");
+
+    rt.update(|s, _| {
+        search::close_search(s);
+        open_session(s, "s2".to_owned());
+    });
+    rt.frame(0.0);
+    assert!(rt.find("tab-session:s2").is_some(), "tabs bar renders opened tab");
+}
+
+#[test]
+fn headless_inbox_restore_decodes_server_payload_files_mentions_and_delivery() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1200.0, 900.0));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        features::restore_prompt_payload(
+            s,
+            &serde_json::json!({
+                "text": "inspect @a.txt",
+                "files": [
+                    {
+                        "data": "aGVsbG8=",
+                        "mime": "image/png",
+                        "source": { "type": "uri", "uri": "file:///tmp/pic.png" },
+                        "name": "pic.png"
+                    },
+                    {
+                        "data": "aGVsbG8=",
+                        "mime": "image/png",
+                        "source": { "type": "inline" }
+                    },
+                    {
+                        "data": "",
+                        "mime": "text/plain",
+                        "source": { "type": "uri", "uri": "file:///tmp/a.txt" },
+                        "name": "a.txt",
+                        "mention": { "start": 8, "end": 14, "text": "@a.txt" }
+                    }
+                ],
+                "agents": [
+                    { "name": "plan", "mention": { "start": 0, "end": 1, "text": "@p" } }
+                ],
+                "skills": [
+                    { "id": "sk1", "name": "Review", "mention": { "start": 1, "end": 2, "text": "@s" } }
+                ]
+            }),
+        );
+    });
+    assert_eq!(rt.state.composer.text, "inspect @a.txt");
+    assert!(rt.state.composer_mentions.iter().any(|mention| {
+        matches!(
+            &mention.kind,
+            ComposerMentionKind::File { uri, name }
+                if uri == "file:///tmp/a.txt" && name == "a.txt"
+        )
+    }));
+    assert!(rt.state.composer_mentions.iter().any(|mention| {
+        matches!(&mention.kind, ComposerMentionKind::Agent { name } if name == "plan")
+    }));
+    assert!(rt.state.composer_mentions.iter().any(|mention| {
+        matches!(&mention.kind, ComposerMentionKind::Skill { id } if id == "sk1")
+    }));
+    assert_eq!(rt.state.composer_files.len(), 2);
+    assert!(rt.state.composer_files.iter().any(|attachment| {
+        attachment.file.uri == "data:image/png;base64,aGVsbG8=" && attachment.is_image
+    }));
+    assert!(rt.state.composer_files.iter().any(|attachment| {
+        attachment.file.uri == "file:///tmp/pic.png"
+            && attachment.is_image
+            && attachment.file.name.as_deref() == Some("pic.png")
+    }));
+}
+
+#[test]
+fn headless_form_answers_omit_optional_empties_and_validate_constraints() {
+    fn field(key: &str, kind: &str) -> opencode_sdk::FormField {
+        opencode_sdk::FormField {
+            key: key.to_owned(),
+            kind: kind.to_owned(),
+            title: Some(key.to_owned()),
+            description: None,
+            required: None,
+            hidden: None,
+            options: Vec::new(),
+            custom: None,
+            default: Value::Null,
+            placeholder: None,
+            url: None,
+            when: Vec::new(),
+            format: None,
+            min_length: None,
+            max_length: None,
+            pattern: None,
+            minimum: None,
+            maximum: None,
+            min_items: None,
+            max_items: None,
+        }
+    }
+    let mut req = field("req", "string");
+    req.required = Some(true);
+    req.pattern = Some("^[a-z]+$".to_owned());
+    let mut count = field("count", "number");
+    count.minimum = Some(serde_json::json!(1.0));
+    let mut opt_bool = field("optbool", "boolean");
+    opt_bool.required = Some(false);
+    let form = FormInfo {
+        id: "f1".to_owned(),
+        session_id: "s1".to_owned(),
+        title: "Form".to_owned(),
+        metadata: Value::Null,
+        fields: vec![
+            req.clone(),
+            field("opt", "string"),
+            opt_bool,
+            field("optsel", "multiselect"),
+            count,
+        ],
+    };
+    let mut draft = features::FormDraft::default();
+    draft.texts.insert("req".to_owned(), TextEdit::new("abc"));
+    draft.texts.insert("opt".to_owned(), TextEdit::new(""));
+    draft.bools.insert("optbool".to_owned(), None);
+    draft.selections.insert("optsel".to_owned(), Vec::new());
+    draft.texts.insert("count".to_owned(), TextEdit::new("2"));
+    let answer = features::build_form_answer(&form, &draft).expect("valid answer");
+    assert_eq!(answer.get("req"), Some(&Value::String("abc".to_owned())));
+    assert_eq!(answer.get("count"), Some(&serde_json::json!(2.0)));
+    assert!(!answer.contains_key("opt"));
+    assert!(!answer.contains_key("optbool"));
+    assert!(!answer.contains_key("optsel"));
+
+    draft.bools.insert("optbool".to_owned(), Some(false));
+    let answer = features::build_form_answer(&form, &draft).expect("explicit false");
+    assert_eq!(answer.get("optbool"), Some(&Value::Bool(false)));
+
+    draft.texts.insert("req".to_owned(), TextEdit::new("ABC"));
+    assert!(features::build_form_answer(&form, &draft).is_err());
+    draft.texts.insert("req".to_owned(), TextEdit::new("abc"));
+    draft.texts.insert("count".to_owned(), TextEdit::new("0"));
+    assert!(features::build_form_answer(&form, &draft).is_err());
+    draft.texts.insert("count".to_owned(), TextEdit::new("2"));
+    draft.texts.remove("req");
+    assert!(features::build_form_answer(&form, &draft).is_err());
+
+    let mut required_bool = field("yes", "boolean");
+    required_bool.required = Some(true);
+    let bool_form = FormInfo {
+        id: "f2".to_owned(),
+        session_id: "s1".to_owned(),
+        title: "Bool".to_owned(),
+        metadata: Value::Null,
+        fields: vec![required_bool],
+    };
+    assert!(features::build_form_answer(&bool_form, &features::FormDraft::default()).is_err());
+
+    let mut email = field("email", "string");
+    email.format = Some("email".to_owned());
+    let email_form = FormInfo {
+        id: "f3".to_owned(),
+        session_id: "s1".to_owned(),
+        title: "Email".to_owned(),
+        metadata: Value::Null,
+        fields: vec![email],
+    };
+    let mut email_draft = features::FormDraft::default();
+    email_draft.texts.insert("email".to_owned(), TextEdit::new("not-an-email"));
+    assert!(features::build_form_answer(&email_form, &email_draft).is_err());
+    email_draft.texts.insert("email".to_owned(), TextEdit::new("a@b.co"));
+    assert!(features::build_form_answer(&email_form, &email_draft).is_ok());
+}
+
+#[test]
+fn headless_permission_always_hidden_when_save_empty() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1200.0, 900.0));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Permission chat"));
+        s.messages.clear();
+        s.pending.clear();
+        s.features.permissions = vec![
+            PermissionRequest {
+                id: "p1".to_owned(),
+                session_id: "s1".to_owned(),
+                action: "shell".to_owned(),
+                resources: vec!["ls".to_owned()],
+                save: Vec::new(),
+                metadata: serde_json::json!({"command": "ls"}),
+                source: Value::Null,
+                message: None,
+            },
+            PermissionRequest {
+                id: "p2".to_owned(),
+                session_id: "s1".to_owned(),
+                action: "shell".to_owned(),
+                resources: vec!["ls".to_owned()],
+                save: vec!["shell".to_owned()],
+                metadata: serde_json::json!({"command": "ls"}),
+                source: Value::Null,
+                message: None,
+            },
+        ];
+    });
+    rt.frame(0.0);
+    assert!(rt.find("permission-once-p1").is_some());
+    assert!(rt.find("permission-always-p1").is_none());
+    assert!(rt.find("permission-queue-count-p1").is_some());
+    assert!(rt.find("permission-once-p2").is_none());
+    rt.update(|s, _| {
+        s.features.permissions.retain(|request| request.id != "p1");
+    });
+    rt.frame(0.0);
+    assert!(rt.find("permission-once-p2").is_some());
+    assert!(rt.find("permission-always-p2").is_some());
+}
+
+#[test]
+fn headless_search_archived_restores_and_project_filter_narrows_sessions() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1200.0, 900.0));
+    let mut archived = session("s_arch", "Archived chat");
+    archived.time.archived = Some(1.0);
+    let mut other = session("s2", "Beta chat");
+    other.project_id = "p2".to_owned();
+    other.location.directory = "/tmp/p2".to_owned();
+    rt.update(|s, _| {
+        s.features.search.sessions = vec![session("s1", "Alpha chat"), archived.clone(), other.clone()];
+        s.features.search.open = true;
+        s.features.search.scope = search::SearchScope::Archived;
+        s.pending.clear();
+    });
+    rt.frame(0.0);
+    assert!(rt.find("unified-search-result-0").is_some());
+    rt.click("unified-search-result-0");
+    rt.frame(0.0);
+    assert!(rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::SetSessionArchived { session, archived: false } if session == "s_arch"
+    )));
+
+    rt.update(|s, _| {
+        s.features.search.open = true;
+        s.features.search.scope = search::SearchScope::Sessions;
+        s.features.search.project_filter = Some("p2".to_owned());
+        s.features.search.selected = 0;
+        s.pending.clear();
+    });
+    rt.frame(0.0);
+    rt.click("unified-search-result-0");
+    rt.frame(0.0);
+    assert!(rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::Session(session) if session == "s2"
+    )));
+}
+
+#[test]
+fn headless_quote_cards_preserve_source_comments_and_render_sent_cards() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1200.0, 1200.0));
+    seed_conversation(&mut rt);
+    rt.update(|s, _| {
+        s.composer = TextEdit::new("please fix");
+        s.features.comments.clear();
+        let mut quote = crate::quote::PendingComment::quote(
+            "fn x() {}",
+            Some(serde_json::json!({
+                "label": "src.rs",
+                "icon": "file",
+                "subject": "src.rs"
+            })),
+        );
+        quote.comment = TextEdit::new("rename this");
+        s.features.comments.push(quote);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("composer-quote-0").is_some());
+    assert!(rt.find("composer-quote-comment-0").is_some());
+    ctrl(&mut rt, Key::Enter);
+    let sent = rt
+        .state
+        .pending
+        .values()
+        .find_map(|request| match request {
+            Request::Prompt { session, input } if session == "s1" => Some(input.clone()),
+            _ => None,
+        })
+        .expect("prompt queued");
+    let metadata = sent.metadata.clone().expect("quote metadata");
+    assert_eq!(metadata["displayText"], "please fix");
+    assert_eq!(metadata["comments"][0]["type"], "quote");
+    assert_eq!(metadata["comments"][0]["source"]["label"], "src.rs");
+    assert_eq!(
+        sent.text,
+        "From src.rs:\n> fn x() {}\n\nrename this\n\nplease fix"
+    );
+    assert!(rt.state.features.comments.is_empty());
+
+    let mut bubble = user_message("u2", &sent.text);
+    bubble.extra.insert("metadata".to_owned(), metadata);
+    rt.update(|s, _| {
+        s.messages = vec![bubble];
+        s.pending.clear();
+    });
+    rt.frame(0.0);
+    assert!(rt.find("sent-comment-0").is_some());
+    assert!(rt.find("sent-quote-text-0").is_some());
+    assert!(rt.find("sent-quote-comment-0").is_some());
+
+    // A file comment from the review panel becomes a structured metadata comment.
+    rt.update(|s, _| {
+        crate::quote_file_comment(s, "a.rs", 3, "new", "explain this");
+    });
+    assert!(matches!(
+        &rt.state.features.comments[0].kind,
+        crate::quote::PendingKind::File { path, lines: Some((3, 3)), .. } if path == "a.rs"
+    ));
+}
+
+#[test]
+fn headless_quote_clamps_long_selections() {
+    let long = "x".repeat(quote::MAX_LEN + 50);
+    let (clamped, truncated) = quote::clamp_selection(&long);
+    assert!(truncated);
+    assert_eq!(clamped.chars().count(), quote::MAX_LEN);
+    let comment = quote::PendingComment::quote(clamped, None);
+    assert_eq!(comment.json()["text"].as_str().unwrap().chars().count(), quote::MAX_LEN);
+}
+
+#[test]
+fn headless_queue_edit_stash_escape_and_failed_send_outbox_retry() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1200.0, 1000.0));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Queue chat"));
+        s.messages.clear();
+        s.pending.clear();
+        s.features.inbox = vec![InboxItem {
+            id: "i1".to_owned(),
+            session_id: "s1".to_owned(),
+            time: opencode_sdk::InboxTime { created: 0.0 },
+            kind: "user".to_owned(),
+            payload: serde_json::json!({"text": "queued prompt"}),
+            delivery: Some(InboxDelivery::Queue),
+        }];
+        s.composer = TextEdit::new("current draft");
+    });
+    rt.frame(0.0);
+    rt.click("inbox-edit-i1");
+    rt.frame(0.0);
+    assert_eq!(rt.state.composer.text, "queued prompt");
+    assert!(rt.find("inbox-edit-banner").is_some());
+    assert!(rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::CancelInboxItem { session, item } if session == "s1" && item == "i1"
+    )));
+    key(&mut rt, Key::Escape, Mods::default());
+    assert_eq!(rt.state.composer.text, "current draft");
+    assert!(rt.state.features.inbox_edit.is_none());
+    assert!(rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::Prompt { session, input }
+            if session == "s1"
+                && input.text == "queued prompt"
+                && input.delivery == Some(InboxDelivery::Queue)
+    )));
+
+    rt.update(|s, _| {
+        s.composer = TextEdit::new("will fail");
+        s.pending.clear();
+    });
+    rt.frame(0.0);
+    ctrl(&mut rt, Key::Enter);
+    assert!(rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::Prompt { input, .. } if input.text == "will fail"
+    )));
+    deliver(
+        &mut rt,
+        Request::Prompt {
+            session: "s1".to_owned(),
+            input: SessionPromptInput {
+                text: "will fail".to_owned(),
+                metadata: None,
+                ..Default::default()
+            },
+        },
+        Err("network down".to_owned()),
+    );
+    assert_eq!(rt.state.features.outbox.len(), 1);
+    assert!(rt.find("outbox-item-0").is_some());
+    rt.click("outbox-retry-0");
+    rt.frame(0.0);
+    assert!(rt.state.features.outbox.is_empty());
+    assert!(rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::Prompt { input, .. } if input.text == "will fail"
+    )));
+}
+
+#[test]
+fn headless_files_filter_markdown_csv_tabs_and_pdf_pages() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1300.0, 1100.0));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Files chat"));
+        s.pending.clear();
+        s.features.files.open = true;
+        s.features.side_panel = features::SidePanel::Files;
+        s.features.files.directory = Some("/tmp/p1".to_owned());
+        s.features.files.entries.insert(
+            String::new(),
+            vec![
+                FileSystemEntry { path: "a.txt".to_owned(), kind: FileSystemKind::File },
+                FileSystemEntry { path: "b.md".to_owned(), kind: FileSystemKind::File },
+                FileSystemEntry { path: "data.csv".to_owned(), kind: FileSystemKind::File },
+            ],
+        );
+    });
+    rt.frame(0.0);
+    assert!(rt.find("files-search-input").is_some());
+    assert!(rt.find("files-entry-a.txt").is_some());
+    rt.update(|s, _| {
+        s.features.files.search = TextEdit::new("b.md");
+    });
+    rt.frame(0.0);
+    assert!(rt.find("files-entry-b.md").is_some());
+    assert!(rt.find("files-entry-a.txt").is_none());
+    rt.update(|s, _| {
+        s.features.files.search = TextEdit::default();
+    });
+
+    rt.update(|s, _| files::request_file(s, "/tmp/p1", "b.md"));
+    deliver(
+        &mut rt,
+        Request::FsRead { directory: "/tmp/p1".to_owned(), path: "b.md".to_owned() },
+        Ok(Payload::FsFile {
+            directory: "/tmp/p1".to_owned(),
+            path: "b.md".to_owned(),
+            bytes: b"# Hello\n\nworld".to_vec(),
+        }),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("files-md-preview-btn").is_some());
+    assert!(rt.find("files-markdown-preview").is_some());
+    assert!(rt.find("files-tab-b.md").is_some());
+    rt.click("files-md-source-btn");
+    rt.frame(0.0);
+    assert!(rt.find("files-viewer-text").is_some());
+
+    rt.update(|s, _| files::request_file(s, "/tmp/p1", "data.csv"));
+    deliver(
+        &mut rt,
+        Request::FsRead { directory: "/tmp/p1".to_owned(), path: "data.csv".to_owned() },
+        Ok(Payload::FsFile {
+            directory: "/tmp/p1".to_owned(),
+            path: "data.csv".to_owned(),
+            bytes: b"name,age\nAda,36\n".to_vec(),
+        }),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("files-csv-table").is_some());
+    assert!(rt.find("files-csv-cell-0-0").is_some());
+    rt.click("files-csv-source-btn");
+    rt.frame(0.0);
+    assert!(rt.find("files-viewer-text").is_some());
+    rt.click("files-tab-close-b.md");
+    rt.frame(0.0);
+    assert!(rt.find("files-tab-b.md").is_none());
+
+    let pdf = b"%PDF-1.4\n/Type /Page\n/Type /Page\n".to_vec();
+    rt.update(|s, _| files::request_file(s, "/tmp/p1", "doc.pdf"));
+    deliver(
+        &mut rt,
+        Request::FsRead { directory: "/tmp/p1".to_owned(), path: "doc.pdf".to_owned() },
+        Ok(Payload::FsFile {
+            directory: "/tmp/p1".to_owned(),
+            path: "doc.pdf".to_owned(),
+            bytes: pdf,
+        }),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("files-pdf-controls").is_some());
+    assert!(rt.find("files-pdf-page-label").is_some());
+    rt.click("files-pdf-next");
+    rt.frame(0.0);
+    assert_eq!(rt.state.features.files.pdf_page, 2);
+}
+
+#[test]
+fn headless_review_modes_split_folders_and_comment_metadata() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1300.0, 1100.0));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Review chat"));
+        s.pending.clear();
+        s.features.review.open = true;
+        s.features.side_panel = features::SidePanel::Review;
+        s.features.review.mode = review::ReviewMode::Turn;
+        s.features.review.split = false;
+        s.features.review.selected = Some("src/a.rs".to_owned());
+        s.features.review.files = vec![
+            FileDiffInfo {
+                file: "src/a.rs".to_owned(),
+                patch: "@@ -1,2 +1,3 @@\n keep\n-old\n+new\n+extra".to_owned(),
+                additions: 2,
+                deletions: 1,
+                status: "modified".to_owned(),
+                more: None,
+            },
+            FileDiffInfo {
+                file: "docs/b.md".to_owned(),
+                patch: "@@ -1 +1 @@\n-a\n+b".to_owned(),
+                additions: 1,
+                deletions: 1,
+                status: "modified".to_owned(),
+                more: None,
+            },
+        ];
+    });
+    rt.frame(0.0);
+    assert!(rt.find("review-mode-turn").is_some());
+    assert!(rt.find("review-mode-git").is_some());
+    assert!(rt.find("review-mode-branch").is_some());
+    assert!(rt.find("review-mode-committed").is_none());
+    assert!(rt.find("review-folder-src").is_some());
+    assert!(rt.find("review-folder-docs").is_some());
+    rt.click("review-layout-split");
+    rt.frame(0.0);
+    assert!(rt.find("review-split-line-src/a.rs-old-1").is_some());
+    rt.click("review-layout-unified");
+    rt.frame(0.0);
+    assert!(rt.find("review-line-src/a.rs-0").is_some());
+
+    rt.update(|s, _| {
+        s.features.review.comments.push(review::ReviewComment {
+            file: "src/a.rs".to_owned(),
+            line: 2,
+            side: "new".to_owned(),
+            text: "explain".to_owned(),
+        });
+        s.composer = TextEdit::new("please address");
+    });
+    rt.frame(0.0);
+    rt.click("review-comments-quote-all");
+    rt.frame(0.0);
+    assert!(rt.state.features.review.comments.is_empty());
+    assert!(matches!(
+        &rt.state.features.comments.last().unwrap().kind,
+        quote::PendingKind::File { path, .. } if path == "src/a.rs"
+    ));
+    ctrl(&mut rt, Key::Enter);
+    let sent = rt
+        .state
+        .pending
+        .values()
+        .find_map(|request| match request {
+            Request::Prompt { session, input } if session == "s1" => Some(input.clone()),
+            _ => None,
+        })
+        .expect("prompt queued");
+    let metadata = sent.metadata.expect("file comment metadata");
+    assert_eq!(metadata["comments"][0]["path"], "src/a.rs");
+    assert_eq!(metadata["comments"][0]["selection"]["startLine"], 2);
+    assert!(sent.text.contains("The user made the following comment regarding line 2 (new) in src/a.rs: explain"));
+}
+
+#[test]
+fn headless_search_transcript_files_settings_and_tab_scopes() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1200.0, 1000.0));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Search chat"));
+        s.messages = vec![user_message("u1", "needle in transcript")];
+        s.pending.clear();
+    });
+    rt.frame(0.0);
+    rt.update(|s, tx| search::open_search(s, tx));
+    rt.update(|s, _| {
+        s.features.search.query = TextEdit::new("needle");
+    });
+    rt.frame(0.0);
+    assert!(rt.find("unified-search-result-0").is_some());
+    rt.click("unified-search-result-0");
+    rt.frame(0.0);
+    assert_eq!(rt.state.focused_target.as_deref(), Some("user-u1"));
+    assert!(!rt.state.features.search.open);
+
+    rt.update(|s, tx| search::open_search(s, tx));
+    rt.frame(0.0);
+    key(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(rt.state.features.search.scope, search::SearchScope::Sessions);
+
+    rt.update(|s, _| {
+        s.features.search.open = true;
+        s.features.search.query = TextEdit::new("csv");
+        s.features.search.scope = search::SearchScope::Files;
+        s.features.search.files.clear();
+        s.features.search.files_query.clear();
+        search::request_files(s);
+    });
+    assert!(rt.state.pending.values().any(|request| matches!(
+        request,
+        Request::FindFiles { query, .. } if query == "csv"
+    )));
+    deliver(
+        &mut rt,
+        Request::FindFiles {
+            directory: Some("/tmp/p1".to_owned()),
+            query: "csv".to_owned(),
+        },
+        Ok(Payload::FilesFound {
+            query: "csv".to_owned(),
+            entries: vec![FileSystemEntry {
+                path: "data.csv".to_owned(),
+                kind: FileSystemKind::File,
+            }],
+        }),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("unified-search-result-0").is_some());
+    rt.click("unified-search-result-0");
+    rt.frame(0.0);
+    assert!(rt.state.features.files.open);
+    assert_eq!(rt.state.features.files.selected.as_deref(), Some("data.csv"));
+
+    rt.update(|s, tx| search::open_search(s, tx));
+    rt.update(|s, _| {
+        s.features.search.query = TextEdit::new("appearance");
+        s.features.search.scope = search::SearchScope::All;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("unified-search-result-0").is_some(), "settings result rendered");
+    rt.click("unified-search-result-0");
+    rt.frame(0.0);
+    assert!(rt.state.show_settings, "settings opened");
+}
+
+#[test]
+fn headless_tabs_persist_sections_pin_groups_and_hide_until_reply() {
+    let _lock = lock();
+    let config = TestConfig::new();
+    let mut rt = runtime((1200.0, 900.0));
+    rt.update(|s, _| {
+        s.projects = vec![project("p1", "Project One")];
+        s.session_meta.insert(
+            "s1".to_owned(),
+            SessionMeta {
+                project_id: "p1".to_owned(),
+                title: Some("Alpha".to_owned()),
+                idle: Some(1.0),
+                viewed: Some(1.0),
+                archived: false,
+            },
+        );
+        s.session_meta.insert(
+            "s2".to_owned(),
+            SessionMeta {
+                project_id: "p1".to_owned(),
+                title: Some("Beta".to_owned()),
+                idle: Some(2.0),
+                viewed: Some(1.0),
+                archived: false,
+            },
+        );
+        s.pending.clear();
+    });
+    rt.update(|s, _| {
+        open_session(s, "s2".to_owned());
+        tabs::toggle_pinned(s, "s1");
+        tabs::add_to_new_pin_group(s, "s2");
+        tabs::add_to_new_section(s, "s1");
+        tabs::toggle_hidden_until_reply(s, "s1");
+    });
+    rt.frame(0.0);
+    assert!(rt.find("pin-group-heading-pin-group-1").is_some());
+    assert!(rt.find("section-heading-section-2").is_some());
+    rt.update(|s, _| {
+        s.features.tabs.hidden_open = true;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("hidden-session-s1").is_some());
+    let mut finished = server_event(
+        "evt-reply-s1",
+        "session.execution.succeeded",
+        serde_json::json!({ "sessionID": "s1" }),
+    );
+    finished.created = Some(500.0);
+    deliver_event(&mut rt, finished);
+    assert!(!tabs::is_hidden_until_reply(&rt.state, "s1"));
+    assert!(!tabs::is_hidden(&rt.state, "s1"));
+
+    rt.update(|s, _| {
+        tabs::toggle_hidden_until_reply(s, "s2");
+        tabs::move_tab(s, "session:s2", -1);
+    });
+    let path = config.root.join("echochamber").join("tabs.json");
+    let value: Value = serde_json::from_str(&fs::read_to_string(&path).expect("tabs file"))
+        .expect("valid tabs json");
+    assert!(value["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tab| tab["session_id"] == "s2"));
+    assert!(value["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|section| section["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == "s1")));
+    assert!(!value["pin_groups"].as_array().unwrap().is_empty());
+    assert!(value["hidden_until_reply"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|id| id == "s2"));
+    drop(rt);
+
+    let rt2 = runtime((1200.0, 900.0));
+    assert!(rt2
+        .state
+        .features
+        .tabs
+        .tabs
+        .iter()
+        .any(|tab| tab.session_id.as_deref() == Some("s2")));
+    assert!(rt2
+        .state
+        .features
+        .tabs
+        .sections
+        .iter()
+        .any(|section| section.sessions.iter().any(|id| id == "s1")));
+    assert!(rt2
+        .state
+        .features
+        .tabs
+        .pin_groups
+        .iter()
+        .any(|group| group.sessions.iter().any(|id| id == "s2")));
+    assert!(rt2
+        .state
+        .features
+        .tabs
+        .hidden_until_reply
+        .iter()
+        .any(|id| id == "s2"));
+}
+
+
+#[test]
+fn headless_review_split_cell_creates_line_comment() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1300.0, 1100.0));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Split chat"));
+        s.pending.clear();
+        s.features.review.open = true;
+        s.features.side_panel = features::SidePanel::Review;
+        s.features.review.split = true;
+        s.features.review.selected = Some("src/a.rs".to_owned());
+        s.features.review.files = vec![FileDiffInfo {
+            file: "src/a.rs".to_owned(),
+            patch: "@@ -1,2 +1,3 @@\n keep\n-old\n+new\n+extra".to_owned(),
+            additions: 2,
+            deletions: 1,
+            status: "modified".to_owned(),
+            more: None,
+        }];
+    });
+    rt.frame(0.0);
+    assert!(rt.find("review-split-line-src/a.rs-new-2").is_some());
+    rt.click("review-split-line-src/a.rs-new-2");
+    rt.frame(0.0);
+    assert!(rt.find("review-comment-input-src/a.rs-3").is_some());
+    rt.update(|s, _| {
+        s.features.review.comment_edit = TextEdit::new("split note");
+    });
+    rt.frame(0.0);
+    rt.click("review-comment-add-src/a.rs-3");
+    rt.frame(0.0);
+    assert_eq!(rt.state.features.review.comments.len(), 1);
+    let comment = &rt.state.features.review.comments[0];
+    assert_eq!(comment.file, "src/a.rs");
+    assert_eq!(comment.line, 2);
+    assert_eq!(comment.side, "new");
+    assert_eq!(comment.text, "split note");
+
+    rt.click("review-split-line-src/a.rs-old-2");
+    rt.frame(0.0);
+    assert!(rt.find("review-comment-input-src/a.rs-2").is_some());
+}
+
+#[test]
+fn headless_sent_quotes_show_more_after_five() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1200.0, 1200.0));
+    let comments: Vec<Value> = (0..6)
+        .map(|index| {
+            serde_json::json!({
+                "type": "quote",
+                "text": format!("quoted {index}"),
+                "comment": format!("note {index}")
+            })
+        })
+        .collect();
+    let mut message = user_message("u1", "body");
+    message.extra.insert(
+        "metadata".to_owned(),
+        serde_json::json!({
+            "displayText": "body",
+            "comments": comments
+        }),
+    );
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Quotes chat"));
+        s.messages = vec![message];
+        s.pending.clear();
+        s.features.sent_quote_more.clear();
+    });
+    rt.frame(0.0);
+    assert!(rt.find("sent-comment-0").is_some());
+    assert!(rt.find("sent-comment-4").is_some());
+    assert!(rt.find("sent-comment-5").is_none());
+    assert!(rt.find("sent-quotes-show-more-u1").is_some());
+    rt.click("sent-quotes-show-more-u1");
+    rt.frame(0.0);
+    assert!(rt.find("sent-comment-5").is_some());
+    assert!(rt.find("sent-quotes-show-more-u1").is_none());
+}
+
+#[test]
+fn headless_files_mermaid_markdown_and_mmd_preview() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1300.0, 1100.0));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Mermaid chat"));
+        s.pending.clear();
+        s.features.files.open = true;
+        s.features.side_panel = features::SidePanel::Files;
+        s.features.files.directory = Some("/tmp/p1".to_owned());
+    });
+    let markdown = format!(
+        "# Diagram\n\n```mermaid\nflowchart TD\nA[Start] --> B[Finish]\n```\n\nAfter"
+    );
+    rt.update(|s, _| files::request_file(s, "/tmp/p1", "doc.md"));
+    deliver(
+        &mut rt,
+        Request::FsRead {
+            directory: "/tmp/p1".to_owned(),
+            path: "doc.md".to_owned(),
+        },
+        Ok(Payload::FsFile {
+            directory: "/tmp/p1".to_owned(),
+            path: "doc.md".to_owned(),
+            bytes: markdown.into_bytes(),
+        }),
+    );
+    rt.frame(0.0);
+    let frame = rt.frame_snapshot(0.0);
+    let painted: String = frame
+        .snapshot
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            rune::PaintCommand::Text(run) => Some(run.display.as_ref()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(painted.contains("Start") && painted.contains("Finish"));
+
+    rt.update(|s, _| files::request_file(s, "/tmp/p1", "flow.mmd"));
+    deliver(
+        &mut rt,
+        Request::FsRead {
+            directory: "/tmp/p1".to_owned(),
+            path: "flow.mmd".to_owned(),
+        },
+        Ok(Payload::FsFile {
+            directory: "/tmp/p1".to_owned(),
+            path: "flow.mmd".to_owned(),
+            bytes: b"flowchart LR\nA[One] --> B[Two]\n".to_vec(),
+        }),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("files-mermaid-controls").is_some());
+    assert!(rt.find("files-mermaid-diagram").is_some());
+    rt.click("files-mermaid-source-btn");
+    rt.frame(0.0);
+    assert!(rt.find("files-viewer-text").is_some());
+    assert!(rt.find("files-mermaid-diagram").is_none());
+}
+
+
+#[test]
+fn headless_files_tree_shows_directory_names_and_expands_when_idle() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1200.0, 900.0));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Files chat"));
+        s.pending.clear();
+        s.features.files.open = true;
+        s.features.side_panel = features::SidePanel::Files;
+        s.features.files.directory = Some("/tmp/p1".to_owned());
+        s.features.files.selected = None;
+        s.features.files.file = None;
+        s.features.files.entries.insert(
+            String::new(),
+            vec![
+                FileSystemEntry {
+                    path: "src/".to_owned(),
+                    kind: FileSystemKind::Directory,
+                },
+                FileSystemEntry {
+                    path: "readme.md".to_owned(),
+                    kind: FileSystemKind::File,
+                },
+            ],
+        );
+    });
+    rt.frame(0.0);
+    let frame = rt.frame_snapshot(0.0);
+    let painted: Vec<String> = frame
+        .snapshot
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            rune::PaintCommand::Text(run) => Some(run.display.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(painted.iter().any(|text| text == "src"), "directory name paints");
+    assert!(
+        !painted
+            .iter()
+            .any(|text| text.contains("Choose a file to preview")),
+        "empty preview label removed"
+    );
+    assert!(rt.find("files-preview-scroll").is_none());
+
+    rt.update(|s, _| files::request_file(s, "/tmp/p1", "readme.md"));
+    deliver(
+        &mut rt,
+        Request::FsRead {
+            directory: "/tmp/p1".to_owned(),
+            path: "readme.md".to_owned(),
+        },
+        Ok(Payload::FsFile {
+            directory: "/tmp/p1".to_owned(),
+            path: "readme.md".to_owned(),
+            bytes: b"hello".to_vec(),
+        }),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("files-preview-scroll").is_some());
+    assert!(rt.find("files-tree-scroll").is_some());
+}
+
+
+#[test]
+fn headless_panels_resize_and_open_in_sidebar_tab_floating_overlay() {
+    let _lock = lock();
+    let config = TestConfig::new();
+    let mut rt = runtime((1300.0, 900.0));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Panels chat"));
+        s.messages = vec![user_message("u1", "panel message")];
+        s.pending.clear();
+        s.settings.panel_placement = panels::PanelPlacement::Sidebar;
+    });
+    for _ in 0..2 {
+        rt.frame(0.0);
+    }
+
+    // Timeline opens in the resizable sidebar by default.
+    rt.click("session-timeline-button");
+    rt.frame(0.0);
+    assert!(rt.state.timeline_open);
+    assert_eq!(rt.state.features.side_panel, features::SidePanel::Timeline);
+    assert!(rt.find("panel-sidebar-timeline").is_some());
+    assert!(rt.find("panel-mode-tab-timeline").is_some());
+    assert!(rt.find("panel-mode-floating-timeline").is_some());
+    assert!(rt.find("panel-mode-overlay-timeline").is_some());
+
+    let (handle, _) = rt.presented("panel-resize-handle").expect("resize handle");
+    let x = handle[0] + handle[2] * 0.5;
+    let y = handle[1] + handle[3] * 0.5;
+    let before = rt.state.settings.panel_width;
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x - 80.0, y);
+    rt.frame(0.0);
+    rt.pointer_up(x - 80.0, y);
+    rt.frame(0.0);
+    assert!(
+        (rt.state.settings.panel_width - (before + 80.0)).abs() < 2.0,
+        "dragging the handle left widens the panel: {} -> {}",
+        before,
+        rt.state.settings.panel_width
+    );
+
+    // The header icons move the same panel into a tab, floating card, overlay and back.
+    rt.click("panel-mode-tab-timeline");
+    rt.frame(0.0);
+    assert_eq!(
+        panels::placement(&rt.state, features::SidePanel::Timeline),
+        panels::PanelPlacement::Tab
+    );
+    assert_eq!(
+        tabs::active_panel_tab(&rt.state),
+        Some(features::SidePanel::Timeline)
+    );
+    assert!(rt.find("panel-tab-view-timeline").is_some());
+    assert!(rt.find("tab-panel:timeline").is_some());
+
+    rt.click("panel-mode-floating-timeline");
+    rt.frame(0.0);
+    assert_eq!(
+        panels::placement(&rt.state, features::SidePanel::Timeline),
+        panels::PanelPlacement::Floating
+    );
+    assert!(rt.find("panel-floating-timeline").is_some());
+    assert!(rt.state.timeline_open);
+
+    rt.click("panel-mode-overlay-timeline");
+    rt.frame(0.0);
+    assert_eq!(
+        panels::placement(&rt.state, features::SidePanel::Timeline),
+        panels::PanelPlacement::Overlay
+    );
+    assert!(rt.find("session-timeline-overlay").is_some());
+
+    rt.click("panel-mode-sidebar-timeline");
+    rt.frame(0.0);
+    assert_eq!(
+        panels::placement(&rt.state, features::SidePanel::Timeline),
+        panels::PanelPlacement::Sidebar
+    );
+    assert_eq!(rt.state.features.side_panel, features::SidePanel::Timeline);
+    assert!(rt.find("panel-sidebar-timeline").is_some());
+    rt.click("session-timeline-close");
+    rt.frame(0.0);
+    assert!(!rt.state.timeline_open);
+    assert_eq!(rt.state.features.side_panel, features::SidePanel::None);
+
+    // The settings default chooses where new panels open.
+    rt.update(|s, _| s.show_settings = true);
+    rt.frame(0.0);
+    assert!(rt.find("panel-placement-floating").is_some());
+    rt.click("panel-placement-tab");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.settings.panel_placement,
+        panels::PanelPlacement::Tab
+    );
+    rt.update(|s, _| s.show_settings = false);
+    rt.frame(0.0);
+    rt.click("session-timeline-button");
+    rt.frame(0.0);
+    assert_eq!(
+        panels::placement(&rt.state, features::SidePanel::Timeline),
+        panels::PanelPlacement::Tab
+    );
+    assert!(rt.find("panel-tab-view-timeline").is_some());
+
+    // Closing a panel tab closes the panel and returns to the session tab.
+    rt.click("tab-close-panel:timeline");
+    rt.frame(0.0);
+    assert!(!rt.state.timeline_open);
+    assert!(tabs::active_panel_tab(&rt.state).is_none());
+
+    // The chosen default is persisted to settings.json.
+    let saved: Value = serde_json::from_str(
+        &fs::read_to_string(config.settings_path()).expect("settings saved"),
+    )
+    .expect("valid settings json");
+    assert_eq!(saved["panel_placement"], "tab");
+    assert_eq!(saved["panel_width"], before + 80.0);
+}
+
+
+#[test]
+fn headless_restored_panel_tab_keeps_underlying_session_and_reopen() {
+    let _lock = lock();
+    let config = TestConfig::new();
+    let app_dir = config.root.join("echochamber");
+    fs::create_dir_all(&app_dir).expect("config dir");
+    fs::write(
+        app_dir.join("tabs.json"),
+        serde_json::json!({
+            "tabs": [
+                {
+                    "id": "session:s1",
+                    "session_id": "s1",
+                    "title": "Restored chat",
+                    "directory": "/tmp/p1",
+                    "draft": false,
+                    "panel": null,
+                },
+                {
+                    "id": "panel:media",
+                    "title": "Media",
+                    "directory": null,
+                    "draft": false,
+                    "panel": "media",
+                }
+            ],
+            "active": "panel:media",
+        })
+        .to_string(),
+    )
+    .expect("write tabs.json");
+    let mut rt = runtime((1300.0, 900.0));
+    assert!(rt.state.media_grid_open);
+    assert_eq!(
+        panels::placement(&rt.state, features::SidePanel::Media),
+        panels::PanelPlacement::Tab
+    );
+    assert_eq!(
+        tabs::active_panel_tab(&rt.state),
+        Some(features::SidePanel::Media)
+    );
+    assert_eq!(tabs::active_session_id(&rt.state).as_deref(), Some("s1"));
+
+    // The app setup opens the underlying session without dismissing the restored panel tab.
+    rt.update(|s, _| {
+        tabs::restore_active_session(s, "s1".to_owned());
+        s.session = Some(session("s1", "Restored chat"));
+        s.messages = vec![user_message("u1", "hello")];
+        s.pending.clear();
+    });
+    rt.frame(0.0);
+    assert!(rt.state.media_grid_open);
+    assert!(rt.find("panel-tab-view-media").is_some());
+    assert!(rt.find("tab-panel:media").is_some());
+
+    // Closing the active panel tab returns to the underlying session, and Reopen restores it.
+    rt.click("tab-close-panel:media");
+    rt.frame(0.0);
+    assert!(!rt.state.media_grid_open);
+    assert!(tabs::active_panel_tab(&rt.state).is_none());
+    rt.click("tab-reopen");
+    rt.frame(0.0);
+    assert!(rt.state.media_grid_open);
+    assert_eq!(
+        panels::placement(&rt.state, features::SidePanel::Media),
+        panels::PanelPlacement::Tab
+    );
+    assert!(rt.find("panel-tab-view-media").is_some());
 }

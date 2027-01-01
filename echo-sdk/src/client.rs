@@ -1,10 +1,10 @@
 use opencode_sdk::{
     AgentInfo, CommandInfo, CreateSessionInput, CreateWorktreeInput, Error, FileDiffInfo,
-    FileSystemEntry, FileSystemList, McpServer, MessageKind, MessageOrder, MessageQuery, ModelInfo,
-    ModelRef, OpencodeClient, Project, ProviderInfo, ReferenceInfo, RevertInfo, Session,
-    SessionCommandInput, SessionContextUsage, SessionExport, SessionMessage, SessionMessagesPage,
-    SessionPromptInput, SessionQuery, SessionStats, SkillInfo, VcsFileStatus, VcsInfo, VcsMode,
-    Worktree,
+    FileSystemEntry, FileSystemList, FormInfo, InboxDelivery, InboxItem, McpServer, MessageKind,
+    MessageOrder, MessageQuery, ModelInfo, ModelRef, OpencodeClient, PermissionRequest, Project,
+    ProviderInfo, ReferenceInfo, RevertInfo, Session, SessionCommandInput, SessionContextUsage,
+    SessionExport, SessionMessage, SessionMessagesPage, SessionPromptInput, SessionQuery,
+    SessionStats, SkillInfo, VcsFileStatus, VcsInfo, VcsMode, Worktree,
 };
 
 /// Messages requested per page when progressively loading a transcript.
@@ -327,6 +327,87 @@ impl EchochamberClient {
             }
         }
         Ok(sessions)
+    }
+
+
+    pub fn session_inbox(&self, session_id: &str) -> Result<Vec<InboxItem>, Error> {
+        self.oc_client.session_inbox(session_id)
+    }
+
+    pub fn cancel_inbox_item(&self, session_id: &str, inbox_id: &str) -> Result<(), Error> {
+        self.oc_client.cancel_inbox_item(session_id, inbox_id)
+    }
+
+    pub fn update_inbox_delivery(
+        &self,
+        session_id: &str,
+        inbox_id: &str,
+        delivery: InboxDelivery,
+    ) -> Result<(), Error> {
+        self.oc_client
+            .update_inbox_delivery(session_id, inbox_id, delivery)
+    }
+
+    pub fn session_permissions(&self, session_id: &str) -> Result<Vec<PermissionRequest>, Error> {
+        self.oc_client.session_permissions(session_id)
+    }
+
+    pub fn reply_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        decision: &str,
+        message: Option<&str>,
+    ) -> Result<(), Error> {
+        self.oc_client
+            .reply_permission(session_id, request_id, decision, message)
+    }
+
+    pub fn session_forms(&self, session_id: &str) -> Result<Vec<FormInfo>, Error> {
+        self.oc_client.session_forms(session_id)
+    }
+
+    pub fn reply_form(
+        &self,
+        session_id: &str,
+        form_id: &str,
+        answer: &serde_json::Value,
+    ) -> Result<(), Error> {
+        self.oc_client.reply_form(session_id, form_id, answer)
+    }
+
+    pub fn cancel_form(&self, session_id: &str, form_id: &str) -> Result<(), Error> {
+        self.oc_client.cancel_form(session_id, form_id)
+    }
+
+    pub fn session_diff(&self, session_id: &str) -> Result<Vec<FileDiffInfo>, Error> {
+        self.oc_client.session_diff(session_id, None, None, None)
+    }
+
+    pub fn vcs_diff(&self, directory: &str, mode: VcsMode) -> Result<Vec<FileDiffInfo>, Error> {
+        self.oc_client
+            .vcs_diff(Some(directory), mode, None, None, None)
+    }
+
+    pub fn list_fs_directory(
+        &self,
+        directory: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<Vec<FileSystemEntry>, Error> {
+        self.oc_client.fs_list(directory, path).map(|list| list.data)
+    }
+
+    pub fn write_file(
+        &self,
+        directory: Option<&str>,
+        path: &str,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        self.oc_client.fs_write(directory, path, bytes)
+    }
+
+    pub fn list_all_sessions(&self) -> Result<Vec<Session>, Error> {
+        self.oc_client.session_list_all(&SessionQuery::default())
     }
 
     pub fn list_unread(&self) -> Result<Vec<Session>, Error> {

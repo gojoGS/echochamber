@@ -16,6 +16,7 @@ pub use client::{EventStream, MessageQuery, OpencodeClient, SessionQuery};
 pub use error::Error;
 pub use types::{
     AgentInfo, CommandInfo, ConflictErrorEncoded, ContentKind, CreateSessionInput, EventDurable,
+    FormField, FormInfo, FormOption, FormWhen, InboxDelivery, InboxItem, InboxTime, PermissionRequest,
     CreateWorktreeInput, FileDiffInfo, FileSystemEntry, FileSystemKind, FileSystemList, InfoResponse,
     InvalidRequestErrorEncoded, LocationNotFoundErrorEncoded, McpServer, McpStatus, MessageContent,
     MessageKind, MessageNotFoundErrorEncoded, MessageOrder,

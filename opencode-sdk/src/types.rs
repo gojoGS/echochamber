@@ -756,6 +756,11 @@ pub struct SessionPromptInput {
     pub agents: Vec<PromptAgentAttachment>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<PromptSkillAttachment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<InboxDelivery>,
+    /// Prompt metadata: displayText and comments for quotes and file comments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
 }
 
 /// Body of `POST /api/session/{sessionID}/command`.
@@ -889,4 +894,139 @@ pub struct ConflictErrorEncoded {
     pub message: String,
     #[serde(default)]
     pub resource: Option<String>,
+}
+/// How the server delivers a prompt sent while a session is running
+/// (`Session.Inbox.Delivery`). Sending defaults to `Steer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum InboxDelivery {
+    #[default]
+    Steer,
+    Queue,
+}
+
+impl InboxDelivery {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Steer => "steer",
+            Self::Queue => "queue",
+        }
+    }
+}
+
+/// Creation time of a queued inbox item.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct InboxTime {
+    #[serde(default)]
+    pub created: f64,
+}
+
+/// One item of `GET /api/session/{sessionID}/inbox` (`Session.Inbox.Info`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InboxItem {
+    pub id: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    #[serde(default)]
+    pub time: InboxTime,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub delivery: Option<InboxDelivery>,
+}
+
+/// A pending permission request (`Permission.Request`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionRequest {
+    pub id: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub action: String,
+    #[serde(default)]
+    pub resources: Vec<String>,
+    #[serde(default)]
+    pub save: Vec<String>,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+    #[serde(default)]
+    pub source: serde_json::Value,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// One option of a form field (`Form.Option`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormOption {
+    pub value: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Conditional visibility rule of a form field (`Form.When`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormWhen {
+    pub key: String,
+    pub op: String,
+    pub value: serde_json::Value,
+}
+
+/// One field of a form (`Form.Field`). All field kinds share this shape; unused fields are
+/// ignored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormField {
+    pub key: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub required: Option<bool>,
+    #[serde(default)]
+    pub hidden: Option<bool>,
+    #[serde(default)]
+    pub options: Vec<FormOption>,
+    #[serde(default)]
+    pub custom: Option<bool>,
+    #[serde(default)]
+    pub default: serde_json::Value,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub when: Vec<FormWhen>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default, rename = "minLength")]
+    pub min_length: Option<usize>,
+    #[serde(default, rename = "maxLength")]
+    pub max_length: Option<usize>,
+    #[serde(default)]
+    pub pattern: Option<String>,
+    #[serde(default)]
+    pub minimum: Option<serde_json::Value>,
+    #[serde(default)]
+    pub maximum: Option<serde_json::Value>,
+    #[serde(default, rename = "minItems")]
+    pub min_items: Option<usize>,
+    #[serde(default, rename = "maxItems")]
+    pub max_items: Option<usize>,
+}
+
+/// A pending server form (`Form.Info`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormInfo {
+    pub id: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+    #[serde(default)]
+    pub fields: Vec<FormField>,
 }

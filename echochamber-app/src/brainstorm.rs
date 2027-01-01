@@ -484,7 +484,7 @@ fn open_brainstorm_node_menu(
     archived: bool,
     press: PointerPress,
 ) {
-    open_session_context_menu(tx, session_id, title, archived, press);
+    open_session_context_menu(tx, session_id, title, archived, false, false, press);
 }
 
 fn ghost_card(key: &str, label: &str, position: [f32; 2], l: Look, accent: bool) -> El {
