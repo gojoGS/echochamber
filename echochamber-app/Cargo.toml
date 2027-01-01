@@ -20,4 +20,4 @@ if-addrs = "0.16"
 rune = { git = "https://github.com/anomalyco/rune", rev = "8ea656151f38618c92757b7af6f4abb5cc0244a5", default-features = true, features = ["native-file-dialog"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "8ea656151f38618c92757b7af6f4abb5cc0244a5", default-features = false, features = ["accessibility", "bmp", "cpu-boot", "embedded-fonts", "gif", "gles", "icc", "ico", "jpeg", "json", "png", "svg", "svg-raster", "webp"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "8ea656151f38618c92757b7af6f4abb5cc0244a5", default-features = false, features = ["accessibility", "bmp", "cpu-boot", "embedded-fonts", "gif", "gles", "icc", "ico", "jpeg", "json", "media", "png", "svg", "svg-raster", "webp"] }
