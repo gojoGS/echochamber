@@ -21,8 +21,9 @@ use opencode_sdk::{
 use rune::tok::{self, Theme};
 use rune::{
     Align, AppSpec, Color, ColorScheme, Cx, Cycle, Easing, El, Family, FileDialogOptions,
-    FileHandle, GrowthSpec, Icon, Image, ImageCache, ImageFilter, ImageLimits, Key, KeyEvent,
-    Keybind, Live, LoopSpec, Mods, Pixels, PointerPress, PopupItem, PopupMenu, PopupMenuRequest,
+    Chord, ChordKey, ChordMod, FileHandle, GrowthSpec, Icon, Image, ImageCache, ImageFilter,
+    ImageLimits, Key, KeyEvent, KeyPlatform, Keybind, Live, LoopSpec, Mods, Pixels, PointerPress,
+    PopupItem, PopupMenu, PopupMenuRequest,
     ScrollSpec, SelectionMenuContext, Side, Span, SurfaceFit, TextCase, TextDecoration, TextEdit,
     TextStyle, Transition, Tx, Waker,
     auto_grow, col, el, icon, row, text, text_input,
@@ -392,6 +393,12 @@ static ICON_CPU: Icon = Icon {
     name: "echochamber-cpu",
     view: 24.0,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v2"/><path d="M15 2v2"/><path d="M9 20v2"/><path d="M15 20v2"/><path d="M20 9h2"/><path d="M20 14h2"/><path d="M2 9h2"/><path d="M2 14h2"/></g>"#,
+};
+
+static ICON_FILE: Icon = Icon {
+    name: "echochamber-file",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></g>"#,
 };
 
 static ICON_FOLDER: Icon = Icon {
@@ -1070,10 +1077,36 @@ enum ShortcutAction {
     OpenSessionMenu,
     InterruptSession,
     TogglePromptFold,
+    NextTab,
+    PreviousTab,
+    NextRecentTab,
+    PreviousRecentTab,
+    CloseTab,
+    OpenCommandPalette,
+    OpenSearch,
+    OpenFilesPanel,
+    OpenReviewPanel,
+    OpenMediaPanel,
+    OpenBrainstorm,
+    OpenSettings,
+    NewDraftTab,
+    ReopenClosedTab,
+    ReopenClosedWindow,
+    CloseActivePanel,
+    MoveTabLeft,
+    MoveTabRight,
+    ExportSession,
+    UsageStatistics,
+    McpServers,
+    OpenForkDialog,
+    TogglePinCurrentSession,
+    ToggleHideCurrentSession,
+    ToggleArchiveCurrentSession,
+    CyclePanelPlacement,
 }
 
 impl ShortcutAction {
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 53] = [
         Self::SendMessage,
         Self::FocusConversation,
         Self::FocusComposer,
@@ -1101,6 +1134,32 @@ impl ShortcutAction {
         Self::OpenSessionMenu,
         Self::InterruptSession,
         Self::TogglePromptFold,
+        Self::NextTab,
+        Self::PreviousTab,
+        Self::NextRecentTab,
+        Self::PreviousRecentTab,
+        Self::CloseTab,
+        Self::OpenCommandPalette,
+        Self::OpenSearch,
+        Self::OpenFilesPanel,
+        Self::OpenReviewPanel,
+        Self::OpenMediaPanel,
+        Self::OpenBrainstorm,
+        Self::OpenSettings,
+        Self::NewDraftTab,
+        Self::ReopenClosedTab,
+        Self::ReopenClosedWindow,
+        Self::CloseActivePanel,
+        Self::MoveTabLeft,
+        Self::MoveTabRight,
+        Self::ExportSession,
+        Self::UsageStatistics,
+        Self::McpServers,
+        Self::OpenForkDialog,
+        Self::TogglePinCurrentSession,
+        Self::ToggleHideCurrentSession,
+        Self::ToggleArchiveCurrentSession,
+        Self::CyclePanelPlacement,
     ];
     const COUNT: usize = Self::ALL.len();
 
@@ -1133,6 +1192,32 @@ impl ShortcutAction {
             Self::OpenSessionMenu => 24,
             Self::InterruptSession => 25,
             Self::TogglePromptFold => 26,
+            Self::NextTab => 27,
+            Self::PreviousTab => 28,
+            Self::NextRecentTab => 29,
+            Self::PreviousRecentTab => 30,
+            Self::CloseTab => 31,
+            Self::OpenCommandPalette => 32,
+            Self::OpenSearch => 33,
+            Self::OpenFilesPanel => 34,
+            Self::OpenReviewPanel => 35,
+            Self::OpenMediaPanel => 36,
+            Self::OpenBrainstorm => 37,
+            Self::OpenSettings => 38,
+            Self::NewDraftTab => 39,
+            Self::ReopenClosedTab => 40,
+            Self::ReopenClosedWindow => 41,
+            Self::CloseActivePanel => 42,
+            Self::MoveTabLeft => 43,
+            Self::MoveTabRight => 44,
+            Self::ExportSession => 45,
+            Self::UsageStatistics => 46,
+            Self::McpServers => 47,
+            Self::OpenForkDialog => 48,
+            Self::TogglePinCurrentSession => 49,
+            Self::ToggleHideCurrentSession => 50,
+            Self::ToggleArchiveCurrentSession => 51,
+            Self::CyclePanelPlacement => 52,
         }
     }
 
@@ -1165,6 +1250,32 @@ impl ShortcutAction {
             Self::OpenSessionMenu => "open_session_menu",
             Self::InterruptSession => "interrupt_session",
             Self::TogglePromptFold => "toggle_prompt_fold",
+            Self::NextTab => "next_tab",
+            Self::PreviousTab => "previous_tab",
+            Self::NextRecentTab => "next_recent_tab",
+            Self::PreviousRecentTab => "previous_recent_tab",
+            Self::CloseTab => "close_tab",
+            Self::OpenCommandPalette => "open_command_palette",
+            Self::OpenSearch => "open_search",
+            Self::OpenFilesPanel => "open_files_panel",
+            Self::OpenReviewPanel => "open_review_panel",
+            Self::OpenMediaPanel => "open_media_panel",
+            Self::OpenBrainstorm => "open_brainstorm",
+            Self::OpenSettings => "open_settings",
+            Self::NewDraftTab => "new_draft_tab",
+            Self::ReopenClosedTab => "reopen_closed_tab",
+            Self::ReopenClosedWindow => "reopen_closed_window",
+            Self::CloseActivePanel => "close_active_panel",
+            Self::MoveTabLeft => "move_tab_left",
+            Self::MoveTabRight => "move_tab_right",
+            Self::ExportSession => "export_session",
+            Self::UsageStatistics => "usage_statistics",
+            Self::McpServers => "mcp_servers",
+            Self::OpenForkDialog => "open_fork_dialog",
+            Self::TogglePinCurrentSession => "toggle_pin_current_session",
+            Self::ToggleHideCurrentSession => "toggle_hide_current_session",
+            Self::ToggleArchiveCurrentSession => "toggle_archive_current_session",
+            Self::CyclePanelPlacement => "cycle_panel_placement",
         }
     }
 
@@ -1197,6 +1308,32 @@ impl ShortcutAction {
             Self::OpenSessionMenu => "Open session actions",
             Self::InterruptSession => "Interrupt session",
             Self::TogglePromptFold => "Toggle long prompt fold",
+            Self::NextTab => "Next tab",
+            Self::PreviousTab => "Previous tab",
+            Self::NextRecentTab => "Next recently used tab",
+            Self::PreviousRecentTab => "Previous recently used tab",
+            Self::CloseTab => "Close tab",
+            Self::OpenCommandPalette => "Open command palette",
+            Self::OpenSearch => "Open search",
+            Self::OpenFilesPanel => "Open project files",
+            Self::OpenReviewPanel => "Open review changes",
+            Self::OpenMediaPanel => "Open session media",
+            Self::OpenBrainstorm => "Open brainstorming workspace",
+            Self::OpenSettings => "Open settings",
+            Self::NewDraftTab => "New draft tab",
+            Self::ReopenClosedTab => "Reopen closed tab",
+            Self::ReopenClosedWindow => "Reopen closed window",
+            Self::CloseActivePanel => "Close active panel",
+            Self::MoveTabLeft => "Move tab left",
+            Self::MoveTabRight => "Move tab right",
+            Self::ExportSession => "Export session",
+            Self::UsageStatistics => "Usage statistics",
+            Self::McpServers => "MCP servers",
+            Self::OpenForkDialog => "Open fork session dialog",
+            Self::TogglePinCurrentSession => "Pin/unpin current session",
+            Self::ToggleHideCurrentSession => "Hide/unhide current session",
+            Self::ToggleArchiveCurrentSession => "Archive/unarchive current session",
+            Self::CyclePanelPlacement => "Cycle active panel placement",
         }
     }
 
@@ -1229,6 +1366,32 @@ impl ShortcutAction {
             Self::OpenSessionMenu => "alt+a",
             Self::InterruptSession => "ctrl+escape",
             Self::TogglePromptFold => "alt+x",
+            Self::NextTab => "alt+shift+right",
+            Self::PreviousTab => "alt+shift+left",
+            Self::NextRecentTab => "ctrl+tab",
+            Self::PreviousRecentTab => "ctrl+shift+tab",
+            Self::CloseTab => "ctrl+q",
+            Self::OpenCommandPalette
+            | Self::OpenSearch
+            | Self::OpenFilesPanel
+            | Self::OpenReviewPanel
+            | Self::OpenMediaPanel
+            | Self::OpenBrainstorm
+            | Self::OpenSettings
+            | Self::NewDraftTab
+            | Self::ReopenClosedTab
+            | Self::ReopenClosedWindow
+            | Self::CloseActivePanel
+            | Self::MoveTabLeft
+            | Self::MoveTabRight
+            | Self::ExportSession
+            | Self::UsageStatistics
+            | Self::McpServers
+            | Self::OpenForkDialog
+            | Self::TogglePinCurrentSession
+            | Self::ToggleHideCurrentSession
+            | Self::ToggleArchiveCurrentSession
+            | Self::CyclePanelPlacement => "none",
         }
     }
 }
@@ -1282,15 +1445,407 @@ impl Shortcuts {
     }
 }
 
-fn compile_shortcuts(shortcuts: &Shortcuts) -> [Option<Keybind>; ShortcutAction::COUNT] {
+fn split_shortcut_alternatives(spec: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (index, ch) in spec.char_indices() {
+        if ch != ',' {
+            continue;
+        }
+        let prefix = spec[start..index].trim_end();
+        if let Some(before) = prefix.strip_suffix('+') {
+            let before = before.trim_end();
+            if !before.is_empty() && !before.ends_with('+') {
+                // A comma directly after a modifier plus is the comma key ("ctrl+,").
+                continue;
+            }
+        }
+        parts.push(&spec[start..index]);
+        start = index + 1;
+    }
+    parts.push(&spec[start..]);
+    parts
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShortcutBinding {
+    /// Comma-separated alternatives, each a space-separated chord sequence.
+    sequences: Vec<Vec<Chord>>,
+}
+
+impl ShortcutBinding {
+    fn parse(spec: &str) -> Result<Self, String> {
+        let spec = spec.trim();
+        if spec.is_empty() || spec.eq_ignore_ascii_case("none") {
+            return Ok(Self {
+                sequences: Vec::new(),
+            });
+        }
+        // Rune's parser covers single chords and comma alternatives, including literal
+        // punctuation keys. Multi-chord sequences fall through to the sequence parser.
+        if let Ok(binding) = spec.parse::<Keybind>() {
+            return Ok(Self {
+                sequences: binding.chords().iter().map(|chord| vec![*chord]).collect(),
+            });
+        }
+        let mut sequences = Vec::new();
+        for part in split_shortcut_alternatives(spec) {
+            let part = part.trim();
+            if part.is_empty() {
+                return Err("invalid key chord: empty alternative".to_owned());
+            }
+            let mut chords = Vec::new();
+            let mut pending = String::new();
+            for token in part.split_whitespace() {
+                if !pending.is_empty() {
+                    pending.push(' ');
+                }
+                pending.push_str(token);
+                if let Ok(chord) = pending.parse::<Chord>() {
+                    chords.push(chord);
+                    pending.clear();
+                }
+            }
+            if !pending.is_empty() {
+                return Err(format!("invalid key chord: {pending}"));
+            }
+            if chords.is_empty() {
+                return Err(format!("invalid key chord: {part}"));
+            }
+            sequences.push(chords);
+        }
+        if sequences.is_empty() {
+            return Err(format!("invalid key chord: {spec}"));
+        }
+        Ok(Self { sequences })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.sequences.is_empty()
+    }
+
+    fn from_sequence(sequence: Vec<Chord>) -> Self {
+        Self {
+            sequences: vec![sequence],
+        }
+    }
+
+    fn spec(&self) -> String {
+        self.sequences
+            .iter()
+            .map(|sequence| {
+                sequence
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn label(&self) -> String {
+        self.sequences
+            .iter()
+            .map(|sequence| {
+                sequence
+                    .iter()
+                    .map(Chord::label)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn chords_match_platform(a: &Chord, b: &Chord) -> bool {
+    a.same_keys(b, KeyPlatform::current())
+}
+
+/// Two bindings collide when any sequence is an exact copy or a prefix of another.
+fn shortcuts_conflict(a: &ShortcutBinding, b: &ShortcutBinding) -> bool {
+    a.sequences.iter().any(|left| {
+        b.sequences.iter().any(|right| {
+            let common = left.len().min(right.len());
+            common > 0
+                && (0..common).all(|index| chords_match_platform(&left[index], &right[index]))
+        })
+    })
+}
+
+fn shortcut_conflicts_for(
+    s: &State,
+    action: ShortcutAction,
+    binding: &ShortcutBinding,
+) -> Vec<ShortcutAction> {
+    ShortcutAction::ALL
+        .iter()
+        .copied()
+        .filter(|other| *other != action)
+        .filter(|other| {
+            s.compiled_shortcuts[other.index()]
+                .as_ref()
+                .is_some_and(|other_binding| shortcuts_conflict(binding, other_binding))
+        })
+        .collect()
+}
+
+fn conflict_names(conflicts: &[ShortcutAction]) -> String {
+    conflicts
+        .iter()
+        .map(|action| action.label())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn chord_from_event(event: &KeyEvent) -> Option<Chord> {
+    let key = match &event.key {
+        Key::Text(text) => {
+            let mut chars = text.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            ChordKey::Char(ch)
+        }
+        Key::Command(ch) => ChordKey::Char(*ch),
+        Key::Enter => ChordKey::Enter,
+        Key::Backspace => ChordKey::Backspace,
+        Key::Delete => ChordKey::Delete,
+        Key::Left => ChordKey::Left,
+        Key::Right => ChordKey::Right,
+        Key::Up => ChordKey::Up,
+        Key::Down => ChordKey::Down,
+        Key::Home => ChordKey::Home,
+        Key::End => ChordKey::End,
+        Key::PageUp => ChordKey::PageUp,
+        Key::PageDown => ChordKey::PageDown,
+        Key::Insert => ChordKey::Insert,
+        Key::PrintScreen => ChordKey::PrintScreen,
+        Key::CapsLock => ChordKey::CapsLock,
+        Key::NumLock => ChordKey::NumLock,
+        Key::ScrollLock => ChordKey::ScrollLock,
+        Key::ModeChange => ChordKey::ModeChange,
+        Key::GroupNext => ChordKey::GroupNext,
+        Key::Pause => ChordKey::Pause,
+        Key::Escape => ChordKey::Escape,
+        Key::Tab => ChordKey::Tab,
+        Key::Function(number) => ChordKey::Function(*number),
+        Key::ContextMenu => ChordKey::ContextMenu,
+        Key::Media(media) => ChordKey::Media(*media),
+        Key::BrowserBack => ChordKey::BrowserBack,
+        Key::BrowserForward => ChordKey::BrowserForward,
+        Key::Modifier { .. } => return None,
+        _ => return None,
+    };
+    let mut chord = Chord::new(key);
+    if event.mods.ctrl {
+        chord = chord.with(ChordMod::Ctrl);
+    }
+    if event.mods.alt {
+        chord = chord.with(ChordMod::Alt);
+    }
+    if event.mods.shift {
+        chord = chord.with(ChordMod::Shift);
+    }
+    if event.mods.cmd && !event.mods.ctrl {
+        chord = chord.with(ChordMod::Primary);
+    }
+    if event.mods.logo && !event.mods.cmd {
+        chord = chord.with(ChordMod::Super);
+    }
+    Some(chord)
+}
+
+#[derive(Clone, Debug)]
+struct ShortcutCapture {
+    action: ShortcutAction,
+    chords: Vec<Chord>,
+}
+
+fn start_shortcut_capture(s: &mut State, action: ShortcutAction) {
+    clear_chord_pending(s);
+    s.shortcut_capture = Some(ShortcutCapture {
+        action,
+        chords: Vec::new(),
+    });
+}
+
+fn cancel_shortcut_capture(s: &mut State) {
+    s.shortcut_capture = None;
+}
+
+fn finish_shortcut_editing(s: &mut State) {
+    s.shortcut_capture = None;
+    clear_chord_pending(s);
+}
+
+fn save_shortcut_binding(s: &mut State, action: ShortcutAction, binding: Option<ShortcutBinding>) {
+    let spec = binding
+        .as_ref()
+        .map(ShortcutBinding::spec)
+        .unwrap_or_else(|| "none".to_owned());
+    s.settings.shortcuts.set(action, spec);
+    s.compiled_shortcuts[action.index()] = binding.filter(|binding| !binding.is_empty());
+    s.shortcut_capture = None;
+    clear_chord_pending(s);
+    save_shortcut_settings(s);
+}
+
+fn save_shortcut_capture(s: &mut State) {
+    let Some(capture) = s.shortcut_capture.clone() else {
+        return;
+    };
+    if capture.chords.is_empty() {
+        return;
+    }
+    save_shortcut_binding(
+        s,
+        capture.action,
+        Some(ShortcutBinding::from_sequence(capture.chords)),
+    );
+}
+
+fn reset_shortcut_action(s: &mut State, action: ShortcutAction) {
+    let binding = ShortcutBinding::parse(action.default_spec()).ok();
+    save_shortcut_binding(s, action, binding);
+}
+
+fn handle_shortcut_capture_key(s: &mut State, event: &KeyEvent) -> bool {
+    if matches!(event.key, Key::Modifier { .. }) {
+        return true;
+    }
+    let plain = event.mods.is_empty();
+    if plain && event.key == Key::Escape {
+        cancel_shortcut_capture(s);
+        return true;
+    }
+    if plain && event.key == Key::Enter {
+        save_shortcut_capture(s);
+        return true;
+    }
+    if plain && event.key == Key::Backspace {
+        if let Some(capture) = s.shortcut_capture.as_mut()
+            && !capture.chords.is_empty()
+        {
+            capture.chords.pop();
+            return true;
+        }
+    }
+    if let Some(chord) = chord_from_event(event)
+        && let Some(capture) = s.shortcut_capture.as_mut()
+        && capture.chords.len() < 6
+    {
+        capture.chords.push(chord);
+    }
+    true
+}
+
+fn compile_shortcuts(shortcuts: &Shortcuts) -> [Option<ShortcutBinding>; ShortcutAction::COUNT] {
     std::array::from_fn(|index| {
         let action = ShortcutAction::ALL[index];
-        shortcuts
-            .spec(action)
-            .parse::<Keybind>()
+        ShortcutBinding::parse(shortcuts.spec(action))
             .ok()
-            .filter(|binding| !binding.chords().is_empty())
+            .filter(|binding| !binding.is_empty())
     })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ShortcutPrefix {
+    action: ShortcutAction,
+    sequence: usize,
+    next: usize,
+}
+
+enum ShortcutMatch {
+    Action(ShortcutAction),
+    Prefix,
+    None,
+}
+
+const SHORTCUT_CHORD_TIMEOUT: Duration = Duration::from_millis(1800);
+
+fn clear_chord_pending(s: &mut State) {
+    s.shortcut_chord_pending.clear();
+    s.shortcut_chord_pending_at = None;
+}
+
+fn match_shortcut_event(s: &mut State, event: &KeyEvent, tx: &Tx) -> ShortcutMatch {
+    if s
+        .shortcut_chord_pending_at
+        .is_some_and(|at| at.elapsed() > SHORTCUT_CHORD_TIMEOUT)
+    {
+        clear_chord_pending(s);
+    }
+    if !s.shortcut_chord_pending.is_empty() {
+        let mut next_candidates = Vec::new();
+        let mut completed = None;
+        for candidate in s.shortcut_chord_pending.clone() {
+            let Some(binding) = s.compiled_shortcuts[candidate.action.index()].as_ref() else {
+                continue;
+            };
+            let Some(sequence) = binding.sequences.get(candidate.sequence) else {
+                continue;
+            };
+            let Some(chord) = sequence.get(candidate.next) else {
+                continue;
+            };
+            if !chord.matches_tx(event, tx) {
+                continue;
+            }
+            if candidate.next + 1 >= sequence.len() {
+                if completed.is_none() {
+                    completed = Some(candidate.action);
+                }
+            } else {
+                next_candidates.push(ShortcutPrefix {
+                    action: candidate.action,
+                    sequence: candidate.sequence,
+                    next: candidate.next + 1,
+                });
+            }
+        }
+        if let Some(action) = completed {
+            clear_chord_pending(s);
+            return ShortcutMatch::Action(action);
+        }
+        if !next_candidates.is_empty() {
+            s.shortcut_chord_pending = next_candidates;
+            s.shortcut_chord_pending_at = Some(std::time::Instant::now());
+            return ShortcutMatch::Prefix;
+        }
+        // The pending chord was cancelled; let the event start a fresh binding.
+        clear_chord_pending(s);
+    }
+    let mut prefixes = Vec::new();
+    for action in ShortcutAction::ALL {
+        let Some(binding) = s.compiled_shortcuts[action.index()].as_ref() else {
+            continue;
+        };
+        for (sequence_index, sequence) in binding.sequences.iter().enumerate() {
+            let Some(first) = sequence.first() else {
+                continue;
+            };
+            if !first.matches_tx(event, tx) {
+                continue;
+            }
+            if sequence.len() == 1 {
+                return ShortcutMatch::Action(action);
+            }
+            prefixes.push(ShortcutPrefix {
+                action,
+                sequence: sequence_index,
+                next: 1,
+            });
+        }
+    }
+    if !prefixes.is_empty() {
+        s.shortcut_chord_pending = prefixes;
+        s.shortcut_chord_pending_at = Some(std::time::Instant::now());
+        return ShortcutMatch::Prefix;
+    }
+    ShortcutMatch::None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2675,9 +3230,10 @@ struct State {
     inspect_target: Option<String>,
     inspect_edit: TextEdit,
     scroll_live: Live<[f32; 2]>,
-    compiled_shortcuts: [Option<Keybind>; ShortcutAction::COUNT],
-    shortcut_edits: [TextEdit; ShortcutAction::COUNT],
-    shortcut_errors: [Option<String>; ShortcutAction::COUNT],
+    compiled_shortcuts: [Option<ShortcutBinding>; ShortcutAction::COUNT],
+    shortcut_chord_pending: Vec<ShortcutPrefix>,
+    shortcut_chord_pending_at: Option<std::time::Instant>,
+    shortcut_capture: Option<ShortcutCapture>,
     composer: TextEdit,
     autocomplete: AutocompleteState,
     session_options: SessionOptionsState,
@@ -2777,14 +3333,6 @@ impl State {
         let (app_themes, settings_error) = load_app_themes(&settings);
         let styles = Styles::from_settings(&settings);
         let compiled_shortcuts = compile_shortcuts(&settings.shortcuts);
-        let shortcut_edits = std::array::from_fn(|index| {
-            TextEdit::new(
-                settings
-                    .shortcuts
-                    .spec(ShortcutAction::ALL[index])
-                    .to_owned(),
-            )
-        });
         let ui_font = css_font(settings.ui_font.as_deref(), "Inter");
         let mono_font = css_font(settings.mono_font.as_deref(), "ui-monospace");
         rune::text::choose_families(&ui_font, &mono_font);
@@ -2836,8 +3384,9 @@ impl State {
             inspect_edit: TextEdit::default(),
             scroll_live: Live::new([0.0, 0.0]),
             compiled_shortcuts,
-            shortcut_edits,
-            shortcut_errors: std::array::from_fn(|_| None),
+            shortcut_chord_pending: Vec::new(),
+            shortcut_chord_pending_at: None,
+            shortcut_capture: None,
             composer: TextEdit::default(),
             autocomplete: AutocompleteState::default(),
             session_options: SessionOptionsState::default(),
@@ -7902,19 +8451,10 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn reset_shortcut_edits(s: &mut State) {
-    for index in 0..ShortcutAction::COUNT {
-        let action = ShortcutAction::ALL[index];
-        s.shortcut_edits[index] = TextEdit::new(s.settings.shortcuts.spec(action).to_owned());
-        s.shortcut_errors[index] = None;
-    }
+fn reset_shortcut_state(s: &mut State) {
     s.compiled_shortcuts = compile_shortcuts(&s.settings.shortcuts);
-}
-
-fn validate_shortcut_edit(s: &mut State, action: ShortcutAction) {
-    let index = action.index();
-    let spec = s.shortcut_edits[index].text.trim();
-    s.shortcut_errors[index] = spec.parse::<Keybind>().err().map(|error| error.to_string());
+    s.shortcut_capture = None;
+    clear_chord_pending(s);
 }
 
 fn save_shortcut_settings(s: &mut State) {
@@ -7931,45 +8471,10 @@ fn save_shortcut_settings(s: &mut State) {
     }
 }
 
-fn commit_shortcut_edit_inner(s: &mut State, action: ShortcutAction) -> bool {
-    let index = action.index();
-    let spec = s.shortcut_edits[index].text.trim().to_owned();
-    match spec.parse::<Keybind>() {
-        Ok(binding) => {
-            s.shortcut_errors[index] = None;
-            if s.settings.shortcuts.spec(action) == spec {
-                return false;
-            }
-            s.settings.shortcuts.set(action, spec);
-            s.compiled_shortcuts[index] = (!binding.chords().is_empty()).then_some(binding);
-            true
-        }
-        Err(error) => {
-            s.shortcut_errors[index] = Some(error.to_string());
-            false
-        }
-    }
-}
-
-fn commit_shortcut_edit(s: &mut State, action: ShortcutAction, _tx: &mut Tx) {
-    if commit_shortcut_edit_inner(s, action) {
-        save_shortcut_settings(s);
-    }
-}
-
-fn commit_all_shortcut_edits(s: &mut State) {
-    let mut changed = false;
-    for action in ShortcutAction::ALL {
-        changed |= commit_shortcut_edit_inner(s, action);
-    }
-    if changed {
-        save_shortcut_settings(s);
-    }
-}
-
 fn open_settings(s: &mut State) {
     s.mobile_drawer_open = false;
     s.show_settings = true;
+    clear_chord_pending(s);
     if panels::placement(s, features::SidePanel::Media) == panels::PanelPlacement::Overlay {
         panels::close_panel(s, features::SidePanel::Media);
     }
@@ -7978,7 +8483,7 @@ fn open_settings(s: &mut State) {
     s.attachment_menu_open = false;
     clear_inspect(s);
     s.focused_target = None;
-    reset_shortcut_edits(s);
+    reset_shortcut_state(s);
     s.pickers.theme.close();
     s.ensure_font_options();
     s.theme_files = discover_theme_files();
@@ -8015,7 +8520,7 @@ fn adjust_text_size(s: &mut State, delta: f32, tx: &mut Tx, field: SizeField) {
 
 fn reset_settings(s: &mut State, tx: &mut Tx) {
     s.settings = AppSettings::default();
-    reset_shortcut_edits(s);
+    reset_shortcut_state(s);
     apply_settings_changes(s, tx);
     s.pickers.ui.close();
     s.pickers.composer.close();
@@ -14956,6 +15461,121 @@ fn execute_shortcut_action(s: &mut State, action: ShortcutAction, tx: &mut Tx) -
                 return false;
             }
         }
+        ShortcutAction::NextTab => {
+            if !tabs::cycle_tab_strip(s, 1) {
+                return false;
+            }
+        }
+        ShortcutAction::PreviousTab => {
+            if !tabs::cycle_tab_strip(s, -1) {
+                return false;
+            }
+        }
+        ShortcutAction::NextRecentTab => {
+            if !tabs::cycle_recent_tab(s, 1) {
+                return false;
+            }
+        }
+        ShortcutAction::PreviousRecentTab => {
+            if !tabs::cycle_recent_tab(s, -1) {
+                return false;
+            }
+        }
+        ShortcutAction::CloseTab => {
+            if !tabs::close_active_tab(s) {
+                return false;
+            }
+        }
+        ShortcutAction::OpenCommandPalette => {
+            open_command_palette(s, tx);
+        }
+        ShortcutAction::OpenSearch => {
+            search::open_search(s, tx);
+        }
+        ShortcutAction::OpenFilesPanel => {
+            features::open_files_panel(s);
+        }
+        ShortcutAction::OpenReviewPanel => {
+            features::open_review_panel(s);
+        }
+        ShortcutAction::OpenMediaPanel => {
+            open_media_grid(s);
+        }
+        ShortcutAction::OpenBrainstorm => {
+            brainstorm::open_brainstorm(s);
+        }
+        ShortcutAction::OpenSettings => {
+            open_settings(s);
+        }
+        ShortcutAction::NewDraftTab => {
+            tabs::new_draft_tab(s);
+        }
+        ShortcutAction::ReopenClosedTab => {
+            if !tabs::reopen_closed_tab(s) {
+                return false;
+            }
+        }
+        ShortcutAction::ReopenClosedWindow => {
+            if !tabs::reopen_closed_window(s) {
+                return false;
+            }
+        }
+        ShortcutAction::CloseActivePanel => {
+            if !panels::close_active(s) {
+                return false;
+            }
+        }
+        ShortcutAction::MoveTabLeft => {
+            if !tabs::move_active_tab(s, -1) {
+                return false;
+            }
+        }
+        ShortcutAction::MoveTabRight => {
+            if !tabs::move_active_tab(s, 1) {
+                return false;
+            }
+        }
+        ShortcutAction::ExportSession => {
+            export_current(s, None);
+        }
+        ShortcutAction::UsageStatistics => {
+            open_stats(s, "");
+        }
+        ShortcutAction::McpServers => {
+            open_mcps(s);
+        }
+        ShortcutAction::OpenForkDialog => {
+            open_fork_dialog(s);
+        }
+        ShortcutAction::TogglePinCurrentSession => {
+            let Some(session_id) = s.open_session.clone() else {
+                return false;
+            };
+            tabs::toggle_pinned(s, &session_id);
+        }
+        ShortcutAction::ToggleHideCurrentSession => {
+            let Some(session_id) = s.open_session.clone() else {
+                return false;
+            };
+            tabs::toggle_hidden(s, &session_id);
+        }
+        ShortcutAction::ToggleArchiveCurrentSession => {
+            let Some(session_id) = s.open_session.clone() else {
+                return false;
+            };
+            let archived = s
+                .session
+                .as_ref()
+                .map(session_is_archived)
+                .or_else(|| s.session_meta.get(&session_id).map(|meta| meta.archived))
+                .unwrap_or(false);
+            archive_session(s, &session_id, !archived);
+        }
+        ShortcutAction::CyclePanelPlacement => {
+            if !panels::cycle_active_panel_placement(s) {
+                return false;
+            }
+        }
     }
     true
 }
@@ -15099,10 +15719,15 @@ fn handle_command_palette_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> b
 }
 
 fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.shortcut_capture.is_some() {
+        return handle_shortcut_capture_key(s, event);
+    }
     if s.features.search.open {
+        clear_chord_pending(s);
         return search::handle_key(s, event, tx);
     }
     if s.command_palette_open {
+        clear_chord_pending(s);
         return handle_command_palette_key(s, event, tx);
     }
     if s.show_settings
@@ -15111,9 +15736,11 @@ fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         || session_modal_open(s)
         || project_dialog_open(s)
     {
+        clear_chord_pending(s);
         return false;
     }
     if s.brainstorm.open {
+        clear_chord_pending(s);
         if event.key == Key::Escape && event.mods.is_empty() {
             brainstorm::close_brainstorm(s);
             return true;
@@ -15121,6 +15748,10 @@ fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if event.key == Key::Escape && event.mods.is_empty() {
+        if !s.shortcut_chord_pending.is_empty() {
+            clear_chord_pending(s);
+            return true;
+        }
         if let Some(kind) = s.features.floating_panel
             && panels::is_open(s, kind)
         {
@@ -15156,28 +15787,26 @@ fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if s.autocomplete.trigger.is_some() && handle_autocomplete_key(s, event) {
+        clear_chord_pending(s);
         return true;
     }
     if is_ctrl_letter(event, 'p') {
+        clear_chord_pending(s);
         open_command_palette(s, tx);
         return true;
     }
-    for action in ShortcutAction::ALL {
-        let matched = s.compiled_shortcuts[action.index()]
-            .as_ref()
-            .is_some_and(|binding| binding.matches_tx(event, tx));
-        if !matched {
-            continue;
-        }
-        if action != ShortcutAction::SendMessage {
-            close_autocomplete(s);
-        }
-        if !execute_shortcut_action(s, action, tx) {
-            return false;
-        }
-        return true;
+    let action = match match_shortcut_event(s, event, tx) {
+        ShortcutMatch::Action(action) => action,
+        ShortcutMatch::Prefix => return true,
+        ShortcutMatch::None => return false,
+    };
+    if action != ShortcutAction::SendMessage {
+        close_autocomplete(s);
     }
-    false
+    if !execute_shortcut_action(s, action, tx) {
+        return false;
+    }
+    true
 }
 
 fn messages_view(s: &State, l: Look, width: f32) -> El {
@@ -16619,6 +17248,217 @@ fn settings_kit(l: Look) -> rune_kit::Kit {
     k
 }
 
+fn shortcut_capture_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
+    let capture = s.shortcut_capture.as_ref()?;
+    let action = capture.action;
+    let t = l.theme.t;
+    let warning = warning_color(l.theme.dark);
+    let candidate = if capture.chords.is_empty() {
+        None
+    } else {
+        Some(ShortcutBinding::from_sequence(capture.chords.clone()))
+    };
+    let conflicts = candidate
+        .as_ref()
+        .map(|binding| shortcut_conflicts_for(s, action, binding))
+        .unwrap_or_default();
+    let current = s.compiled_shortcuts[action.index()]
+        .as_ref()
+        .map(ShortcutBinding::label)
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| "Unbound".to_owned());
+    let width = (ww - 48.0).max(300.0).min(560.0);
+    let x = ((ww - width) * 0.5).max(16.0);
+    let y = (wh * 0.20).max(32.0).min((wh - 300.0).max(32.0));
+
+    let mut preview = row()
+        .key("shortcut-capture-preview")
+        .w_full()
+        .min_w(0.0)
+        .min_h(64.0)
+        .padding(12.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .radius(8.0)
+        .fill(t.bg)
+        .border(
+            1.0,
+            if !conflicts.is_empty() {
+                warning
+            } else {
+                l.theme.accent.alpha(0.5)
+            },
+        );
+    if capture.chords.is_empty() {
+        preview = preview.child(
+            text("Press a key combination or chord sequence…")
+                .font(l.styles.ui_body)
+                .color(t.text_secondary),
+        );
+    } else {
+        for (index, chord) in capture.chords.iter().enumerate() {
+            if index > 0 {
+                preview = preview.child(
+                    text("then")
+                        .font(l.styles.ui_label)
+                        .color(t.text_secondary),
+                );
+            }
+            preview = preview.child(
+                el().key(format!("shortcut-capture-chord-{index}"))
+                    .min_h(30.0)
+                    .px(10.0)
+                    .py(4.0)
+                    .center()
+                    .radius(6.0)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .child(
+                        text(chord.label())
+                            .font(l.styles.ui_label)
+                            .color(t.text)
+                            .max_lines(1),
+                    ),
+            );
+        }
+    }
+
+    let mut card = col()
+        .key("shortcut-capture-card")
+        .role("dialog")
+        .label("Record shortcut")
+        .absolute(x, y)
+        .w(width)
+        .min_w(0.0)
+        .padding(16.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(8.0, 24.0, t.shadow)
+        .shadow(0.0, 1.0, t.edge)
+        .hit()
+        .on_background_press(|_: &mut State, _: &mut Tx| {})
+        .child(
+            text("Record shortcut")
+                .font(l.styles.ui_title)
+                .color(t.text)
+                .w_full(),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(action.label())
+                        .font(l.styles.ui_body)
+                        .color(t.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .truncate(),
+                )
+                .child(
+                    text(format!("Current: {current}"))
+                        .font(l.styles.ui_label)
+                        .color(t.text_secondary)
+                        .max_lines(1),
+                ),
+        )
+        .child(preview);
+    if !conflicts.is_empty() {
+        card = card.child(
+            row()
+                .key("shortcut-capture-conflict")
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(icon(&ICON_WARNING, 14.0).color(warning))
+                .child(
+                    text(format!("Collides with {}", conflict_names(&conflicts)))
+                        .font(l.styles.ui_label)
+                        .color(warning)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                ),
+        );
+    }
+    card = card
+        .child(
+            text("Press keys, then Enter or Save. Backspace removes the last chord; Esc cancels.")
+                .font(l.styles.ui_label)
+                .color(t.text_secondary)
+                .w_full()
+                .min_w(0.0)
+                .wrap_anywhere(),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(settings_button(
+                    "shortcut-capture-clear",
+                    "Clear",
+                    false,
+                    l,
+                    move |s, _tx| save_shortcut_binding(s, action, None),
+                ))
+                .child(settings_button(
+                    "shortcut-capture-default",
+                    "Default",
+                    false,
+                    l,
+                    move |s, _tx| reset_shortcut_action(s, action),
+                ))
+                .child(el().grow(1.0))
+                .child(settings_button(
+                    "shortcut-capture-cancel",
+                    "Cancel",
+                    false,
+                    l,
+                    |s, _tx| cancel_shortcut_capture(s),
+                ))
+                .child(settings_button(
+                    "shortcut-capture-save",
+                    "Save",
+                    !capture.chords.is_empty(),
+                    l,
+                    |s, _tx| save_shortcut_capture(s),
+                )),
+        );
+
+    let mut root = el()
+        .key("shortcut-capture-overlay")
+        .role("dialog")
+        .label("Record shortcut")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .focusable(true)
+        .no_focus_ring()
+        .instant_changes()
+        .transition(Transition::none())
+        .modal_tx(true, |s: &mut State, _| cancel_shortcut_capture(s));
+    root = root.child(
+        el().key("shortcut-capture-backdrop")
+            .absolute(0.0, 0.0)
+            .w(ww)
+            .h(wh)
+            .fill(Color::BLACK.alpha(0.45))
+            .on_background_press(|s: &mut State, _: &mut Tx| cancel_shortcut_capture(s))
+            .transition(Transition::none()),
+    );
+    root = root.child(card);
+    Some(root)
+}
+
 fn settings_section(key: &str, title: &str, rows: Vec<El>, l: Look) -> El {
     let t = l.theme.t;
     let mut card = col()
@@ -17098,62 +17938,153 @@ fn settings_view(s: &State, l: Look, width: f32, compact: bool, overlays: &mut V
         settings_row("mono-font-row", "Monospace font", mono_font, l, compact),
     ];
 
-    let error_color = rune::oklch(0.68, 0.18, 25.0);
     let mut shortcut_rows = Vec::new();
     if !compact {
-    for action in ShortcutAction::ALL {
-        let index = action.index();
-        let error = s.shortcut_errors[index].clone();
-        let field = text_input(&s.shortcut_edits[index], l.styles.ui_body)
-            .key(format!("shortcut-{}", action.id()))
-            .label(action.label())
-            .placeholder(action.default_spec(), t.text_secondary)
-            .color(t.text)
-            .single_line()
-            .w(240.0)
-            .h(32.0)
-            .padding(6.0)
-            .radius(6.0)
-            .fill(t.bg)
-            .border(
-                1.0,
-                if error.is_some() {
-                    error_color
-                } else {
-                    t.card_border
-                },
-            )
-            .on_edit(move |s: &mut State| &mut s.shortcut_edits[index])
-            .on_input_change(move |s: &mut State, _tx: &mut Tx| {
-                validate_shortcut_edit(s, action);
-            })
-            .on_focus_change(move |s: &mut State, focused, tx| {
-                if !focused {
-                    commit_shortcut_edit(s, action, tx);
+        let warning = warning_color(l.theme.dark);
+        let mut conflict_pairs: Vec<(ShortcutAction, ShortcutAction)> = Vec::new();
+        for (index, left) in ShortcutAction::ALL.iter().copied().enumerate() {
+            let Some(left_binding) = s.compiled_shortcuts[left.index()].as_ref() else {
+                continue;
+            };
+            for right in ShortcutAction::ALL.iter().copied().skip(index + 1) {
+                if let Some(right_binding) = s.compiled_shortcuts[right.index()].as_ref()
+                    && shortcuts_conflict(left_binding, right_binding)
+                {
+                    conflict_pairs.push((left, right));
                 }
-            })
-            .on_submit(move |s: &mut State, tx: &mut Tx| {
-                commit_shortcut_edit(s, action, tx);
-            });
-        let mut control = col().w(240.0).gap(2.0).child(field);
-        if let Some(error) = error {
-            control = control.child(
-                text(error)
-                    .font(l.styles.ui_label)
-                    .color(error_color)
-                    .wrap_anywhere()
+            }
+        }
+        if !conflict_pairs.is_empty() {
+            let summary = conflict_pairs
+                .iter()
+                .map(|(left, right)| format!("{} ↔ {}", left.label(), right.label()))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let noun = if conflict_pairs.len() == 1 {
+                "collision"
+            } else {
+                "collisions"
+            };
+            shortcut_rows.push(
+                row()
+                    .key("shortcut-collisions-summary")
                     .w_full()
-                    .min_w(0.0),
+                    .min_w(0.0)
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .fill(warning.alpha(0.10))
+                    .child(icon(&ICON_WARNING, 14.0).color(warning))
+                    .child(
+                        text(format!(
+                            "{} shortcut {noun}: {summary}",
+                            conflict_pairs.len()
+                        ))
+                        .font(l.styles.ui_label)
+                        .color(warning)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                    ),
             );
         }
-        shortcut_rows.push(
-            row()
+        for action in ShortcutAction::ALL {
+            let binding = s.compiled_shortcuts[action.index()].as_ref();
+            let conflicts = binding
+                .map(|binding| shortcut_conflicts_for(s, action, binding))
+                .unwrap_or_default();
+            let has_conflict = !conflicts.is_empty();
+            let recording = s
+                .shortcut_capture
+                .as_ref()
+                .is_some_and(|capture| capture.action == action);
+            let binding_label = binding
+                .map(ShortcutBinding::label)
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| "Unbound".to_owned());
+            let default_label = match ShortcutBinding::parse(action.default_spec()) {
+                Ok(binding) if binding.is_empty() => "Unbound".to_owned(),
+                Ok(binding) => binding.label(),
+                Err(_) => action.default_spec().to_owned(),
+            };
+            let mut field = row()
+                .key(format!("shortcut-{}", action.id()))
+                .role("button")
+                .label(format!("Record shortcut for {}", action.label()))
+                .w(240.0)
+                .min_h(34.0)
+                .px(10.0)
+                .py(5.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if recording {
+                    l.theme.accent.alpha(0.18)
+                } else {
+                    t.bg
+                })
+                .border(
+                    1.0,
+                    if has_conflict {
+                        warning
+                    } else if recording {
+                        l.theme.accent
+                    } else {
+                        t.card_border
+                    },
+                )
+                .hover(t.hover)
+                .press(t.press)
+                .focusable(true)
+                .on_press(move |s: &mut State, _tx: &mut Tx| {
+                    start_shortcut_capture(s, action);
+                })
+                .child(
+                    text(binding_label)
+                        .font(l.styles.ui_label)
+                        .color(if binding.is_none() {
+                            t.text_secondary
+                        } else {
+                            t.text
+                        })
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .truncate(),
+                )
+                .child(
+                    text(if recording { "Recording…" } else { "Record" })
+                        .font(l.styles.ui_label)
+                        .color(if recording {
+                            l.theme.accent
+                        } else {
+                            t.text_secondary
+                        }),
+                );
+            if has_conflict {
+                field = field.fill(warning.alpha(0.08));
+            }
+            let mut control = col().w(240.0).gap(2.0).child(field);
+            if has_conflict {
+                control = control.child(
+                    text(format!("Collides with {}", conflict_names(&conflicts)))
+                        .key(format!("shortcut-collision-{}", action.id()))
+                        .font(l.styles.ui_label)
+                        .color(warning)
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                );
+            }
+            let mut row_el = row()
                 .key(format!("shortcut-row-{}", action.id()))
                 .w_full()
                 .min_w(0.0)
                 .min_h(44.0)
                 .px(12.0)
                 .py(8.0)
+                .radius(6.0)
                 .gap(12.0)
                 .center_y()
                 .child(
@@ -17163,16 +18094,18 @@ fn settings_view(s: &State, l: Look, width: f32, compact: bool, overlays: &mut V
                         .gap(2.0)
                         .child(text(action.label()).font(l.styles.ui_body).color(t.text))
                         .child(
-                            text(format!("Default: {}", action.default_spec()))
+                            text(format!("Default: {default_label}"))
                                 .font(l.styles.ui_label)
                                 .color(t.text_secondary),
                         ),
                 )
-                .child(control),
-        );
+                .child(control);
+            if has_conflict {
+                row_el = row_el.fill(warning.alpha(0.06));
+            }
+            shortcut_rows.push(row_el);
+        }
     }
-    }
-
     let reset = settings_button("settings-reset", "Reset to defaults", false, l, |s, tx| {
         reset_settings(s, tx)
     });
@@ -18826,7 +19759,7 @@ fn command_palette_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
     for (index, action) in matches.iter().copied().enumerate() {
         let keybind = s.compiled_shortcuts[action.index()]
             .as_ref()
-            .map(Keybind::label)
+            .map(ShortcutBinding::label)
             .filter(|label| !label.is_empty());
         let label = match &keybind {
             Some(keybind) => format!("{} · {keybind}", action.label()),
@@ -19393,7 +20326,7 @@ fn sidebar_panel(s: &State, l: Look, width: f32, mobile: bool) -> El {
         )
         .on_press(|s: &mut State| {
             if s.show_settings {
-                commit_all_shortcut_edits(s);
+                finish_shortcut_editing(s);
                 s.show_settings = false;
             } else {
                 open_settings(s);
@@ -19681,6 +20614,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         overlays.push(overlay);
     }
     if let Some(overlay) = worktree_dialog_overlay(s, l, window_width, window_height) {
+        overlays.push(overlay);
+    }
+    if let Some(overlay) = shortcut_capture_overlay(s, l, window_width, window_height) {
         overlays.push(overlay);
     }
     if let Some(request) = &s.popup_menu

@@ -25,6 +25,8 @@ pub(crate) struct TabsState {
     pub hidden_open: bool,
     pub drag_tab: Option<String>,
     pub drag_started: bool,
+    pub recent_tabs: Vec<String>,
+    pub tab_cycle: Option<TabCycle>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -220,6 +222,12 @@ pub(crate) fn restore_persisted(s: &mut State) {
                 .collect()
         })
         .unwrap_or_default();
+    tabs.recent_tabs = tabs.tabs.iter().map(|tab| tab.id.clone()).collect();
+    if let Some(active) = tabs.active.clone() {
+        tabs.recent_tabs.retain(|id| id != &active);
+        tabs.recent_tabs.insert(0, active);
+    }
+    tabs.tab_cycle = None;
     let panel_tabs: Vec<features::SidePanel> = tabs
         .tabs
         .iter()
@@ -276,6 +284,19 @@ pub(crate) struct ClosedTab {
     pub buffer: Option<ComposerBuffer>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct TabCycle {
+    pub order: Vec<String>,
+    pub index: usize,
+}
+
+fn touch_recent_tab(s: &mut State, id: &str) {
+    let recent = &mut s.features.tabs.recent_tabs;
+    recent.retain(|existing| existing != id);
+    recent.insert(0, id.to_owned());
+    recent.truncate(32);
+}
+
 pub(crate) fn record_opened(
     s: &mut State,
     session_id: &str,
@@ -320,7 +341,10 @@ pub(crate) fn record_opened(
             panel: None,
         });
     }
-    tabs.active = Some(id);
+    tabs.active = Some(id.clone());
+    tabs.recent_tabs.retain(|existing| existing != &id);
+    tabs.recent_tabs.insert(0, id);
+    tabs.recent_tabs.truncate(32);
     tabs.recent_sessions.retain(|id| id != session_id);
     tabs.recent_sessions.insert(0, session_id.to_owned());
     tabs.recent_sessions.truncate(12);
@@ -492,6 +516,22 @@ pub(crate) fn remove_from_sections(s: &mut State, session_id: &str) -> bool {
         persist(s);
     }
     removed
+}
+
+pub(crate) fn move_active_tab(s: &mut State, delta: isize) -> bool {
+    let Some(id) = s.features.tabs.active.clone() else {
+        return false;
+    };
+    let tabs = &s.features.tabs.tabs;
+    let Some(index) = tabs.iter().position(|tab| tab.id == id) else {
+        return false;
+    };
+    let target = index as isize + delta;
+    if target < 0 || target >= tabs.len() as isize {
+        return false;
+    }
+    move_tab(s, &id, delta);
+    true
 }
 
 pub(crate) fn move_tab(s: &mut State, id: &str, delta: isize) {
@@ -688,7 +728,7 @@ fn open_tab_menu(tx: &mut Tx, id: String, press: PointerPress) {
     });
 }
 
-pub(crate) fn activate_tab(s: &mut State, id: &str) {
+fn activate_tab_id(s: &mut State, id: &str, from_cycle: bool) -> bool {
     let Some(tab) = s
         .features
         .tabs
@@ -697,25 +737,124 @@ pub(crate) fn activate_tab(s: &mut State, id: &str) {
         .find(|tab| tab.id == id)
         .cloned()
     else {
-        return;
+        return false;
     };
+    if !from_cycle {
+        s.features.tabs.tab_cycle = None;
+    }
     if let Some(kind) = tab.panel {
-        s.features.tabs.active = Some(tab.id);
+        s.features.tabs.active = Some(tab.id.clone());
         open_panel_tab_state(s, kind);
+        touch_recent_tab(s, &tab.id);
         persist(s);
-        return;
+        return true;
     }
     if let Some(session_id) = tab.session_id {
         if s.open_session.as_deref() == Some(session_id.as_str()) {
-            s.features.tabs.active = Some(tab.id);
+            s.features.tabs.active = Some(tab.id.clone());
+            touch_recent_tab(s, &tab.id);
             persist(s);
         } else {
             open_session(s, session_id);
+            touch_recent_tab(s, &tab.id);
         }
     } else {
-        s.features.tabs.active = Some(tab.id);
+        s.features.tabs.active = Some(tab.id.clone());
+        touch_recent_tab(s, &tab.id);
         persist(s);
     }
+    true
+}
+
+pub(crate) fn activate_tab(s: &mut State, id: &str) {
+    let _ = activate_tab_id(s, id, false);
+}
+
+pub(crate) fn cycle_tab_strip(s: &mut State, delta: isize) -> bool {
+    let tabs = &s.features.tabs;
+    if tabs.tabs.is_empty() {
+        return false;
+    }
+    let len = tabs.tabs.len();
+    let current = tabs
+        .active
+        .as_deref()
+        .and_then(|active| tabs.tabs.iter().position(|tab| tab.id == active))
+        .unwrap_or(0);
+    let next = (current as isize + delta).rem_euclid(len as isize) as usize;
+    let id = tabs.tabs[next].id.clone();
+    activate_tab_id(s, &id, false)
+}
+
+pub(crate) fn cycle_recent_tab(s: &mut State, delta: isize) -> bool {
+    let Some(active_id) = s.features.tabs.active.clone() else {
+        return false;
+    };
+    let existing: Vec<String> = s
+        .features
+        .tabs
+        .tabs
+        .iter()
+        .map(|tab| tab.id.clone())
+        .collect();
+    if existing.len() < 2 || !existing.contains(&active_id) {
+        return false;
+    }
+    let resumed = s.features.tabs.tab_cycle.take().and_then(|cycle| {
+        let order: Vec<String> = cycle
+            .order
+            .into_iter()
+            .filter(|id| existing.contains(id))
+            .collect();
+        if order.get(cycle.index).is_some_and(|id| id == &active_id) {
+            Some((order, cycle.index))
+        } else {
+            None
+        }
+    });
+    let (order, index) = match resumed {
+        Some(cycle) => cycle,
+        None => {
+            let mut order = vec![active_id.clone()];
+            for id in &s.features.tabs.recent_tabs {
+                if id != &active_id && existing.contains(id) && !order.contains(id) {
+                    order.push(id.clone());
+                }
+            }
+            for id in &existing {
+                if !order.contains(id) {
+                    order.push(id.clone());
+                }
+            }
+            (order, 0)
+        }
+    };
+    let len = order.len();
+    if len < 2 {
+        s.features.tabs.tab_cycle = None;
+        return false;
+    }
+    let next_index = if delta >= 0 {
+        (index + 1) % len
+    } else if index == 0 {
+        len - 1
+    } else {
+        index - 1
+    };
+    let next_id = order[next_index].clone();
+    s.features.tabs.tab_cycle = Some(TabCycle {
+        order,
+        index: next_index,
+    });
+    activate_tab_id(s, &next_id, true)
+}
+
+pub(crate) fn close_active_tab(s: &mut State) -> bool {
+    let Some(id) = s.features.tabs.active.clone() else {
+        return false;
+    };
+    close_tab_by_id(s, &id);
+    true
 }
 
 pub(crate) fn close_tab_by_id(s: &mut State, id: &str) {
@@ -723,6 +862,8 @@ pub(crate) fn close_tab_by_id(s: &mut State, id: &str) {
         return;
     };
     let tab = s.features.tabs.tabs.remove(index);
+    s.features.tabs.tab_cycle = None;
+    s.features.tabs.recent_tabs.retain(|existing| existing != id);
     let closing_window = s.features.tabs.tabs.is_empty();
     let active = s.features.tabs.active.as_deref() == Some(id);
     if let Some(kind) = tab.panel {
@@ -755,12 +896,14 @@ pub(crate) fn close_tab_by_id(s: &mut State, id: &str) {
             .get(index.min(s.features.tabs.tabs.len().saturating_sub(1)))
             .cloned();
         if let Some(next) = next {
-            s.features.tabs.active = Some(next.id.clone());
+            let next_id = next.id.clone();
+            s.features.tabs.active = Some(next_id.clone());
             if let Some(kind) = next.panel {
                 open_panel_tab_state(s, kind);
             } else if let Some(session_id) = next.session_id {
                 open_session(s, session_id);
             }
+            touch_recent_tab(s, &next_id);
         } else {
             s.features.tabs.active = None;
             s.open_session = None;
@@ -810,7 +953,9 @@ pub(crate) fn open_panel_tab(s: &mut State, kind: features::SidePanel) {
         });
     }
     open_panel_tab_state(s, kind);
-    s.features.tabs.active = Some(id);
+    s.features.tabs.tab_cycle = None;
+    s.features.tabs.active = Some(id.clone());
+    touch_recent_tab(s, &id);
     persist(s);
 }
 
@@ -847,6 +992,9 @@ pub(crate) fn close_panel_tabs(s: &mut State, kind: features::SidePanel) {
         })
         .is_some_and(|tab| tab.panel == Some(kind));
     s.features.tabs.tabs.retain(|tab| tab.panel != Some(kind));
+    let closed_id = format!("panel:{}", kind.id());
+    s.features.tabs.tab_cycle = None;
+    s.features.tabs.recent_tabs.retain(|existing| existing != &closed_id);
     if active_removed {
         let next = s
             .features
@@ -855,7 +1003,8 @@ pub(crate) fn close_panel_tabs(s: &mut State, kind: features::SidePanel) {
             .get(index.min(s.features.tabs.tabs.len().saturating_sub(1)))
             .cloned();
         if let Some(next) = next {
-            s.features.tabs.active = Some(next.id.clone());
+            let next_id = next.id.clone();
+            s.features.tabs.active = Some(next_id.clone());
             if let Some(kind) = next.panel {
                 open_panel_tab_state(s, kind);
             } else if let Some(session_id) = next.session_id
@@ -863,6 +1012,7 @@ pub(crate) fn close_panel_tabs(s: &mut State, kind: features::SidePanel) {
             {
                 open_session(s, session_id);
             }
+            touch_recent_tab(s, &next_id);
         } else {
             s.features.tabs.active = None;
             if s.open_session.is_none() {
@@ -927,12 +1077,14 @@ pub(crate) fn reopen_closed_tab(s: &mut State) -> bool {
     }
     let panel = closed.tab.panel;
     s.features.tabs.tabs.push(closed.tab);
-    s.features.tabs.active = Some(id);
+    s.features.tabs.tab_cycle = None;
+    s.features.tabs.active = Some(id.clone());
     if let Some(kind) = panel {
         open_panel_tab_state(s, kind);
     } else if let Some(session_id) = session_id {
         open_session(s, session_id);
     }
+    touch_recent_tab(s, &id);
     persist(s);
     true
 }
@@ -966,10 +1118,14 @@ pub(crate) fn reopen_closed_window(s: &mut State) -> bool {
         }
         s.features.tabs.active = Some(tab.id.clone());
     }
+    s.features.tabs.tab_cycle = None;
     if let Some(kind) = tabs.last().and_then(|tab| tab.panel) {
         open_panel_tab_state(s, kind);
     } else if let Some(session_id) = first_session {
         open_session(s, session_id);
+    }
+    if let Some(active) = s.features.tabs.active.clone() {
+        touch_recent_tab(s, &active);
     }
     persist(s);
     true

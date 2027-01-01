@@ -1116,7 +1116,7 @@ fn tree_rows(s: &State, l: Look, path: &str, depth: usize) -> Vec<El> {
                 .color(t.text_secondary)
                 .w(10.0),
             )
-            .child(icon(if is_dir { &ICON_FOLDER } else { &ICON_READ }, 12.0).color(t.text_secondary))
+            .child(icon(if is_dir { &ICON_FOLDER } else { &ICON_FILE }, 12.0).color(t.text_secondary))
             .child(
                 text(name.to_owned())
                     .font(l.styles.ui_label)

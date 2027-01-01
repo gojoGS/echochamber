@@ -241,7 +241,7 @@ fn mobile_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if s.show_settings {
-            commit_all_shortcut_edits(s);
+            finish_shortcut_editing(s);
             s.show_settings = false;
             return true;
         }
@@ -803,7 +803,7 @@ fn mobile_view(s: &State, cx: &mut Cx<State>) -> El {
             .h_full()
             .fill(t.bg)
             .child(mobile_top_bar("Settings", l, |inner| {
-                commit_all_shortcut_edits(inner);
+                finish_shortcut_editing(inner);
                 inner.show_settings = false;
             }));
         screen = screen.child(settings_view(s, l, width, true, &mut overlays));

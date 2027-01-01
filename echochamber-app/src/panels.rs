@@ -864,3 +864,48 @@ pub(crate) fn mobile_overlay_view(
     let kind = mobile_overlay_panel(s)?;
     Some(overlay_view_inner(s, l, ww, wh, kind))
 }
+
+/// The panel the user is currently working with: an active panel tab first, then modal/floating
+/// panels, the docked sidebar panel, and finally any open panel.
+pub(crate) fn active_panel(s: &State) -> Option<SidePanel> {
+    if let Some(kind) = tabs::active_panel_tab(s) {
+        return Some(kind);
+    }
+    if let Some(kind) = s.features.overlay_panel
+        && is_open(s, kind)
+    {
+        return Some(kind);
+    }
+    if let Some(kind) = s.features.floating_panel
+        && is_open(s, kind)
+    {
+        return Some(kind);
+    }
+    let side = s.features.side_panel;
+    if side != SidePanel::None && is_open(s, side) {
+        return Some(side);
+    }
+    SidePanel::ALL.into_iter().find(|kind| is_open(s, *kind))
+}
+
+pub(crate) fn close_active(s: &mut State) -> bool {
+    let Some(kind) = active_panel(s) else {
+        return false;
+    };
+    close_panel(s, kind);
+    true
+}
+
+pub(crate) fn cycle_active_panel_placement(s: &mut State) -> bool {
+    let Some(kind) = active_panel(s) else {
+        return false;
+    };
+    let current = placement(s, kind);
+    let index = PanelPlacement::ALL
+        .iter()
+        .position(|mode| *mode == current)
+        .unwrap_or(0);
+    let next = PanelPlacement::ALL[(index + 1) % PanelPlacement::ALL.len()];
+    open_panel(s, kind, next);
+    true
+}

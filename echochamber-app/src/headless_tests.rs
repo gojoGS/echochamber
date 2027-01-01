@@ -440,20 +440,23 @@ fn headless_settings_toggle_shortcut_rebind_and_use() {
     assert_eq!(rt.state.settings.markdown, MarkdownMode::Render);
     assert_eq!(config.settings()["markdown"], "render");
 
-    // Rebind "Quote in composer" through its settings field.
+    // Rebind "Quote in composer" with the key recorder.
     rt.click("shortcut-quote_message");
-    assert_eq!(focused_key(&rt).as_deref(), Some("shortcut-quote_message"));
-    ctrl(&mut rt, Key::Command('a'));
-    rt.paste("ctrl+q");
+    assert!(rt.state.shortcut_capture.is_some());
+    assert!(rt.find("shortcut-capture-overlay").is_some());
+    ctrl(&mut rt, Key::Text("q".into()));
     rt.frame(0.0);
     assert_eq!(
-        rt.state.shortcut_edits[ShortcutAction::QuoteMessage.index()].text,
-        "ctrl+q"
+        rt.state
+            .shortcut_capture
+            .as_ref()
+            .expect("capturing shortcut")
+            .chords
+            .len(),
+        1
     );
-
-    // Closing settings commits and persists the edit.
-    rt.click("settings-nav");
-    assert!(!rt.state.show_settings);
+    key(&mut rt, Key::Enter, Mods::default());
+    assert!(rt.state.shortcut_capture.is_none());
     assert_eq!(
         rt.state
             .settings
@@ -462,6 +465,10 @@ fn headless_settings_toggle_shortcut_rebind_and_use() {
         "ctrl+q"
     );
     assert_eq!(config.settings()["shortcuts"]["quote_message"], "ctrl+q");
+
+    // Closing settings persists the view state.
+    rt.click("settings-nav");
+    assert!(!rt.state.show_settings);
 
     // The rebound shortcut drives the conversation; the old alt+q no longer quotes.
     seed_conversation(&mut rt);
@@ -6732,7 +6739,6 @@ fn headless_command_palette_lists_actions_navigates_and_executes() {
     let matches = command_palette_matches("rnms");
     assert_eq!(matches.first().copied(), Some(ShortcutAction::RenameSession));
     assert!(rt.find("command-palette-item-0").is_some());
-    assert!(rt.find("command-palette-item-1").is_none());
     key(&mut rt, Key::Enter, Mods::default());
     assert!(!rt.state.command_palette_open);
     assert!(rt.state.rename_open);
@@ -8107,4 +8113,505 @@ fn headless_restored_panel_tab_keeps_underlying_session_and_reopen() {
         panels::PanelPlacement::Tab
     );
     assert!(rt.find("panel-tab-view-media").is_some());
+}
+
+
+#[test]
+fn headless_tab_shortcuts_navigate_cycle_close_and_rebind() {
+    let _lock = lock();
+    let config = TestConfig::new();
+    let mut rt = runtime((1100.0, 4000.0));
+    rt.update(|s, _| {
+        open_session(s, "s1".to_owned());
+        open_session(s, "s2".to_owned());
+        open_session(s, "s3".to_owned());
+        s.pending.clear();
+    });
+    rt.frame(0.0);
+    let active = |rt: &Runtime<State>| rt.state.features.tabs.active.clone();
+    let alt_shift = Mods {
+        alt: true,
+        shift: true,
+        ..Mods::default()
+    };
+    let ctrl_shift = Mods {
+        ctrl: true,
+        shift: true,
+        ..Mods::default()
+    };
+    assert_eq!(active(&rt).as_deref(), Some("session:s3"));
+
+    // Alt+Shift+Right/Left move to the next/previous tab in strip order (wrapping).
+    key(&mut rt, Key::Right, alt_shift);
+    assert_eq!(active(&rt).as_deref(), Some("session:s1"));
+    key(&mut rt, Key::Left, alt_shift);
+    assert_eq!(active(&rt).as_deref(), Some("session:s3"));
+    key(&mut rt, Key::Right, alt_shift);
+    assert_eq!(active(&rt).as_deref(), Some("session:s1"));
+
+    // Ctrl+Tab walks the recently-used order and Ctrl+Shift+Tab walks it backwards.
+    ctrl(&mut rt, Key::Tab);
+    assert_eq!(active(&rt).as_deref(), Some("session:s3"));
+    ctrl(&mut rt, Key::Tab);
+    assert_eq!(active(&rt).as_deref(), Some("session:s2"));
+    ctrl(&mut rt, Key::Tab);
+    assert_eq!(active(&rt).as_deref(), Some("session:s1"));
+    key(&mut rt, Key::Tab, ctrl_shift);
+    assert_eq!(active(&rt).as_deref(), Some("session:s2"));
+    key(&mut rt, Key::Tab, ctrl_shift);
+    assert_eq!(active(&rt).as_deref(), Some("session:s3"));
+
+    // Ctrl+Q closes the active tab and activates the neighboring tab.
+    ctrl(&mut rt, Key::Text("q".into()));
+    assert_eq!(rt.state.features.tabs.tabs.len(), 2);
+    assert_eq!(active(&rt).as_deref(), Some("session:s2"));
+    assert!(rt.find("tab-session:s3").is_none());
+
+    // Tab actions are editable in Settings alongside the other shortcuts.
+    rt.click("settings-nav");
+    assert!(rt.find("shortcut-next_tab").is_some());
+    assert!(rt.find("shortcut-previous_tab").is_some());
+    assert!(rt.find("shortcut-next_recent_tab").is_some());
+    assert!(rt.find("shortcut-previous_recent_tab").is_some());
+    assert!(rt.find("shortcut-close_tab").is_some());
+    rt.click("shortcut-close_tab");
+    assert!(rt.state.shortcut_capture.is_some());
+    key(
+        &mut rt,
+        Key::Text("w".into()),
+        Mods {
+            alt: true,
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state
+            .shortcut_capture
+            .as_ref()
+            .expect("capturing shortcut")
+            .chords
+            .len(),
+        1
+    );
+    key(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(
+        rt.state
+            .settings
+            .shortcuts
+            .spec(ShortcutAction::CloseTab),
+        "alt+shift+w"
+    );
+    assert_eq!(config.settings()["shortcuts"]["close_tab"], "alt+shift+w");
+    rt.click("settings-nav");
+    assert!(!rt.state.show_settings);
+
+    // The rebound shortcut works, and the old binding no longer closes the tab.
+    key(
+        &mut rt,
+        Key::Text("w".into()),
+        Mods {
+            alt: true,
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    assert_eq!(rt.state.features.tabs.tabs.len(), 1);
+    assert_eq!(active(&rt).as_deref(), Some("session:s1"));
+    ctrl(&mut rt, Key::Text("q".into()));
+    assert_eq!(rt.state.features.tabs.tabs.len(), 1);
+}
+
+
+#[test]
+fn headless_chord_shortcut_binds_and_runs_sequence() {
+    let _lock = lock();
+    let config = TestConfig::new();
+    let mut rt = runtime((1100.0, 2400.0));
+
+    // The recorder captures a multi-chord sequence without typing.
+    rt.click("settings-nav");
+    rt.click("shortcut-quote_message");
+    assert!(rt.state.shortcut_capture.is_some());
+    ctrl(&mut rt, Key::Text("x".into()));
+    rt.frame(0.0);
+    assert!(rt.find("shortcut-capture-chord-0").is_some());
+    key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.shortcut_capture.is_none());
+    assert_eq!(
+        rt.state
+            .settings
+            .shortcuts
+            .spec(ShortcutAction::QuoteMessage),
+        "alt+q",
+        "cancel leaves the binding unchanged"
+    );
+
+    rt.click("shortcut-quote_message");
+    ctrl(&mut rt, Key::Text("x".into()));
+    ctrl(&mut rt, Key::Text("r".into()));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state
+            .shortcut_capture
+            .as_ref()
+            .expect("capturing shortcut")
+            .chords
+            .len(),
+        2
+    );
+    assert!(rt.find("shortcut-capture-chord-0").is_some());
+    assert!(rt.find("shortcut-capture-chord-1").is_some());
+    key(&mut rt, Key::Backspace, Mods::default());
+    assert_eq!(
+        rt.state
+            .shortcut_capture
+            .as_ref()
+            .expect("capturing shortcut")
+            .chords
+            .len(),
+        1,
+        "Backspace removes the last captured chord"
+    );
+    ctrl(&mut rt, Key::Text("r".into()));
+    rt.frame(0.0);
+    key(&mut rt, Key::Enter, Mods::default());
+    assert!(rt.state.shortcut_capture.is_none());
+    assert_eq!(
+        rt.state
+            .settings
+            .shortcuts
+            .spec(ShortcutAction::QuoteMessage),
+        "ctrl+x ctrl+r"
+    );
+    assert_eq!(
+        config.settings()["shortcuts"]["quote_message"],
+        "ctrl+x ctrl+r"
+    );
+    let label = rt.state.compiled_shortcuts[ShortcutAction::QuoteMessage.index()]
+        .as_ref()
+        .expect("compiled chord shortcut")
+        .label();
+    assert!(
+        label.contains('X') && label.contains('R') && label.contains(' '),
+        "chord label shows both chords: {label}"
+    );
+    rt.click("settings-nav");
+    assert!(!rt.state.show_settings);
+
+    seed_conversation(&mut rt);
+    alt(&mut rt, 'c');
+    alt_key(&mut rt, Key::Up);
+
+    // The first chord arms the shortcut; Escape cancels it without firing.
+    ctrl(&mut rt, Key::Text("x".into()));
+    assert_eq!(rt.state.shortcut_chord_pending.len(), 1);
+    assert!(rt.state.features.comments.is_empty());
+    key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.shortcut_chord_pending.is_empty());
+    assert!(rt.state.features.comments.is_empty());
+
+    // Prefix + final chord executes the bound action.
+    ctrl(&mut rt, Key::Text("x".into()));
+    ctrl(&mut rt, Key::Text("r".into()));
+    assert!(rt.state.shortcut_chord_pending.is_empty());
+    assert!(matches!(
+        &rt.state.features.comments[0].kind,
+        crate::quote::PendingKind::Quote { text, .. } if text == "answer\nsecond line"
+    ));
+
+    // A mismatched chord cancels the prefix, and the old binding no longer fires.
+    rt.update(|s, _| s.features.comments.clear());
+    ctrl(&mut rt, Key::Text("x".into()));
+    ctrl(&mut rt, Key::Text("z".into()));
+    assert!(rt.state.shortcut_chord_pending.is_empty());
+    ctrl(&mut rt, Key::Text("r".into()));
+    assert!(rt.state.features.comments.is_empty());
+    alt(&mut rt, 'q');
+    assert!(rt.state.features.comments.is_empty());
+}
+
+
+#[test]
+fn headless_shortcut_collisions_highlighted_in_settings() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1100.0, 4000.0));
+    rt.click("settings-nav");
+    assert!(rt.find("shortcut-collisions-summary").is_none());
+
+    // Recording a chord already used by another action warns live and after save.
+    rt.click("shortcut-close_tab");
+    ctrl(&mut rt, Key::Text("c".into()));
+    rt.frame(0.0);
+    assert!(rt.find("shortcut-capture-conflict").is_some());
+    rt.click("shortcut-capture-save");
+    rt.frame(0.0);
+    assert!(rt.state.shortcut_capture.is_none());
+    assert!(rt.find("shortcut-collisions-summary").is_some());
+    assert!(rt.find("shortcut-collision-close_tab").is_some());
+    assert!(rt.find("shortcut-collision-copy_message").is_some());
+
+    // Prefix collisions between a chord sequence and a shorter binding are highlighted too.
+    rt.click("shortcut-open_timeline");
+    ctrl(&mut rt, Key::Text("d".into()));
+    ctrl(&mut rt, Key::Text("x".into()));
+    rt.frame(0.0);
+    assert!(rt.find("shortcut-capture-conflict").is_some());
+    rt.click("shortcut-capture-save");
+    rt.frame(0.0);
+    assert!(rt.find("shortcut-collision-open_timeline").is_some());
+
+    // Clear unbinds the action and removes its warning; Default restores the factory chord.
+    rt.click("shortcut-open_timeline");
+    rt.frame(0.0);
+    rt.click("shortcut-capture-clear");
+    rt.frame(0.0);
+    assert!(rt.state.compiled_shortcuts[ShortcutAction::OpenTimeline.index()].is_none());
+    assert!(rt.find("shortcut-collision-open_timeline").is_none());
+    rt.click("shortcut-open_timeline");
+    rt.frame(0.0);
+    rt.click("shortcut-capture-default");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state
+            .settings
+            .shortcuts
+            .spec(ShortcutAction::OpenTimeline),
+        "alt+g"
+    );
+    assert!(rt.state.compiled_shortcuts[ShortcutAction::OpenTimeline.index()].is_some());
+}
+
+
+#[test]
+fn headless_new_high_and_medium_actions_unbound_and_executable() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1100.0, 4000.0));
+    let new_actions = [
+        ShortcutAction::OpenCommandPalette,
+        ShortcutAction::OpenSearch,
+        ShortcutAction::OpenFilesPanel,
+        ShortcutAction::OpenReviewPanel,
+        ShortcutAction::OpenMediaPanel,
+        ShortcutAction::OpenBrainstorm,
+        ShortcutAction::OpenSettings,
+        ShortcutAction::NewDraftTab,
+        ShortcutAction::ReopenClosedTab,
+        ShortcutAction::ReopenClosedWindow,
+        ShortcutAction::CloseActivePanel,
+        ShortcutAction::MoveTabLeft,
+        ShortcutAction::MoveTabRight,
+        ShortcutAction::ExportSession,
+        ShortcutAction::UsageStatistics,
+        ShortcutAction::McpServers,
+        ShortcutAction::OpenForkDialog,
+        ShortcutAction::TogglePinCurrentSession,
+        ShortcutAction::ToggleHideCurrentSession,
+        ShortcutAction::ToggleArchiveCurrentSession,
+        ShortcutAction::CyclePanelPlacement,
+    ];
+    for action in new_actions {
+        assert_eq!(action.default_spec(), "none", "{} starts unbound", action.label());
+        assert!(rt.state.compiled_shortcuts[action.index()].is_none());
+        assert!(
+            command_palette_matches(action.label()).contains(&action),
+            "{} is in the command palette",
+            action.label()
+        );
+    }
+
+    rt.update(|s, _| {
+        open_session(s, "s1".to_owned());
+        s.session = Some(session("s1", "Actions chat"));
+        s.messages = vec![user_message("u1", "hello")];
+        s.pending.clear();
+    });
+    rt.frame(0.0);
+
+    // Panel actions.
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::OpenFilesPanel, tx));
+    });
+    assert!(rt.state.features.files.open);
+    assert_eq!(rt.state.features.side_panel, features::SidePanel::Files);
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::CloseActivePanel, tx));
+    });
+    assert!(!rt.state.features.files.open);
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::OpenReviewPanel, tx));
+    });
+    assert!(rt.state.features.review.open);
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::OpenMediaPanel, tx));
+    });
+    assert!(rt.state.media_grid_open);
+    assert_eq!(rt.state.features.side_panel, features::SidePanel::Media);
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::CyclePanelPlacement, tx));
+    });
+    assert_eq!(
+        panels::placement(&rt.state, features::SidePanel::Media),
+        panels::PanelPlacement::Tab
+    );
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::CloseActivePanel, tx));
+    });
+    assert!(!rt.state.media_grid_open);
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::OpenBrainstorm, tx));
+    });
+    assert!(rt.state.brainstorm.open);
+    rt.update(|s, _| brainstorm::close_brainstorm(s));
+
+    // Global overlays and dialogs.
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::OpenSearch, tx));
+    });
+    assert!(rt.state.features.search.open);
+    rt.update(|s, _| search::close_search(s));
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::OpenSettings, tx));
+    });
+    assert!(rt.state.show_settings);
+    rt.update(|s, _| s.show_settings = false);
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::OpenForkDialog, tx));
+    });
+    assert!(rt.state.fork_dialog_open);
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::UsageStatistics, tx));
+    });
+    assert!(rt.state.show_stats);
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::McpServers, tx));
+    });
+    assert!(rt.state.show_mcps);
+    rt.update(|s, _| close_session_dialogs(s));
+
+    // Session commands.
+    rt.update(|s, _| s.pending.clear());
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::ExportSession, tx));
+    });
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(request, Request::ExportSession { session, .. } if session == "s1")
+    }));
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::TogglePinCurrentSession, tx));
+    });
+    assert!(rt.state.features.tabs.pinned_sessions.contains(&"s1".to_owned()));
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::ToggleHideCurrentSession, tx));
+    });
+    assert!(rt.state.features.tabs.hidden_sessions.contains(&"s1".to_owned()));
+    rt.update(|s, _| s.pending.clear());
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::ToggleArchiveCurrentSession, tx));
+    });
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(
+            request,
+            Request::SetSessionArchived { session, archived: true } if session == "s1"
+        )
+    }));
+
+    // Tabs, new draft and reopen commands.
+    rt.update(|s, _| {
+        open_session(s, "s2".to_owned());
+        s.session = Some(session("s2", "Second chat"));
+        s.pending.clear();
+    });
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::MoveTabLeft, tx));
+    });
+    assert_eq!(rt.state.features.tabs.tabs[0].id, "session:s2");
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::MoveTabRight, tx));
+    });
+    assert_eq!(rt.state.features.tabs.tabs[1].id, "session:s2");
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::NewDraftTab, tx));
+    });
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(request, Request::CreateSession { .. })
+    }));
+    rt.update(|s, _| {
+        assert!(tabs::close_active_tab(s));
+    });
+    assert_eq!(rt.state.features.tabs.tabs.len(), 1);
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::ReopenClosedTab, tx));
+    });
+    assert_eq!(rt.state.features.tabs.tabs.len(), 2);
+    rt.update(|s, _| {
+        while s.features.tabs.active.is_some() {
+            let id = s.features.tabs.active.clone().expect("active tab");
+            tabs::close_tab_by_id(s, &id);
+        }
+    });
+    assert!(rt.state.features.tabs.tabs.is_empty());
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::ReopenClosedWindow, tx));
+    });
+    assert_eq!(rt.state.features.tabs.tabs.len(), 1);
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::OpenCommandPalette, tx));
+    });
+    assert!(rt.state.command_palette_open);
+    rt.update(|s, _| close_command_palette(s));
+}
+
+#[test]
+fn headless_new_action_can_be_recorded_and_bound() {
+    let _lock = lock();
+    let config = TestConfig::new();
+    let mut rt = runtime((1100.0, 4000.0));
+    rt.update(|s, _| {
+        open_session(s, "s1".to_owned());
+        s.session = Some(session("s1", "Bind chat"));
+        s.messages = vec![user_message("u1", "hello")];
+        s.pending.clear();
+    });
+    rt.frame(0.0);
+    rt.click("settings-nav");
+    assert!(rt.find("shortcut-open_media_panel").is_some());
+    rt.click("shortcut-open_media_panel");
+    key(
+        &mut rt,
+        Key::Text("m".into()),
+        Mods {
+            ctrl: true,
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    rt.frame(0.0);
+    key(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(
+        rt.state
+            .settings
+            .shortcuts
+            .spec(ShortcutAction::OpenMediaPanel),
+        "ctrl+shift+m"
+    );
+    assert_eq!(
+        config.settings()["shortcuts"]["open_media_panel"],
+        "ctrl+shift+m"
+    );
+    rt.click("settings-nav");
+    key(
+        &mut rt,
+        Key::Text("m".into()),
+        Mods {
+            ctrl: true,
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    assert!(rt.state.media_grid_open);
+    assert_eq!(rt.state.features.side_panel, features::SidePanel::Media);
 }
