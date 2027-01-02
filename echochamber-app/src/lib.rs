@@ -16,7 +16,7 @@ use opencode_sdk::{
     PromptAgentAttachment, PromptFileAttachment, PromptMention, PromptSkillAttachment,
     ProviderInfo, ReferenceInfo, RevertInfo, ServerEvent, Session, SessionCommandInput,
     SessionContextUsage, SessionLocation, SessionMessage, SessionOutcome, SessionPromptInput,
-    SessionStats, SkillInfo, TokenUsage, VcsMode, Worktree,
+    SessionStats, SkillInfo, TokenUsage, UsageLimitsInfo, UsageLimitsMeter, VcsMode, Worktree,
 };
 use rune::tok::{self, Theme};
 use rune::{
@@ -717,6 +717,9 @@ enum Request {
     SessionStats {
         project: Option<String>,
     },
+    UsageLimits {
+        directory: Option<String>,
+    },
     McpServers {
         directory: Option<String>,
     },
@@ -1107,10 +1110,11 @@ enum ShortcutAction {
     ToggleHideCurrentSession,
     ToggleArchiveCurrentSession,
     CyclePanelPlacement,
+    UsageLimits,
 }
 
 impl ShortcutAction {
-    const ALL: [Self; 53] = [
+    const ALL: [Self; 54] = [
         Self::SendMessage,
         Self::FocusConversation,
         Self::FocusComposer,
@@ -1164,6 +1168,7 @@ impl ShortcutAction {
         Self::ToggleHideCurrentSession,
         Self::ToggleArchiveCurrentSession,
         Self::CyclePanelPlacement,
+        Self::UsageLimits,
     ];
     const COUNT: usize = Self::ALL.len();
 
@@ -1222,6 +1227,7 @@ impl ShortcutAction {
             Self::ToggleHideCurrentSession => 50,
             Self::ToggleArchiveCurrentSession => 51,
             Self::CyclePanelPlacement => 52,
+            Self::UsageLimits => 53,
         }
     }
 
@@ -1280,6 +1286,7 @@ impl ShortcutAction {
             Self::ToggleHideCurrentSession => "toggle_hide_current_session",
             Self::ToggleArchiveCurrentSession => "toggle_archive_current_session",
             Self::CyclePanelPlacement => "cycle_panel_placement",
+            Self::UsageLimits => "usage_limits",
         }
     }
 
@@ -1338,6 +1345,7 @@ impl ShortcutAction {
             Self::ToggleHideCurrentSession => "Hide/unhide current session",
             Self::ToggleArchiveCurrentSession => "Archive/unarchive current session",
             Self::CyclePanelPlacement => "Cycle active panel placement",
+            Self::UsageLimits => "Plan usage limits",
         }
     }
 
@@ -1395,7 +1403,8 @@ impl ShortcutAction {
             | Self::TogglePinCurrentSession
             | Self::ToggleHideCurrentSession
             | Self::ToggleArchiveCurrentSession
-            | Self::CyclePanelPlacement => "none",
+            | Self::CyclePanelPlacement
+            | Self::UsageLimits => "none",
         }
     }
 }
@@ -2807,6 +2816,9 @@ enum Payload {
     SessionStats {
         stats: SessionStats,
     },
+    UsageLimits {
+        limits: Option<UsageLimitsInfo>,
+    },
     McpServers {
         servers: Vec<McpServer>,
     },
@@ -3066,6 +3078,10 @@ struct SavedServerView {
     stats_error: Option<String>,
     stats_loading: bool,
     stats_scope: Option<String>,
+    show_usage_limits: bool,
+    usage_limits: Option<UsageLimitsInfo>,
+    usage_limits_error: Option<String>,
+    usage_limits_loading: bool,
     show_mcps: bool,
     mcp_servers: Option<Vec<McpServer>>,
     mcps_error: Option<String>,
@@ -3171,6 +3187,10 @@ impl SavedServerView {
             stats_error: None,
             stats_loading: false,
             stats_scope: None,
+            show_usage_limits: false,
+            usage_limits: None,
+            usage_limits_error: None,
+            usage_limits_loading: false,
             show_mcps: false,
             mcp_servers: None,
             mcps_error: None,
@@ -3278,6 +3298,10 @@ struct State {
     stats_error: Option<String>,
     stats_loading: bool,
     stats_scope: Option<String>,
+    show_usage_limits: bool,
+    usage_limits: Option<UsageLimitsInfo>,
+    usage_limits_error: Option<String>,
+    usage_limits_loading: bool,
     show_mcps: bool,
     mcp_servers: Option<Vec<McpServer>>,
     mcps_error: Option<String>,
@@ -3433,6 +3457,10 @@ impl State {
             stats_error: None,
             stats_loading: false,
             stats_scope: None,
+            show_usage_limits: false,
+            usage_limits: None,
+            usage_limits_error: None,
+            usage_limits_loading: false,
             show_mcps: false,
             mcp_servers: None,
             mcps_error: None,
@@ -3566,6 +3594,10 @@ impl State {
             stats_error: self.stats_error.take(),
             stats_loading: std::mem::take(&mut self.stats_loading),
             stats_scope: self.stats_scope.take(),
+            show_usage_limits: std::mem::take(&mut self.show_usage_limits),
+            usage_limits: self.usage_limits.take(),
+            usage_limits_error: self.usage_limits_error.take(),
+            usage_limits_loading: std::mem::take(&mut self.usage_limits_loading),
             show_mcps: std::mem::take(&mut self.show_mcps),
             mcp_servers: self.mcp_servers.take(),
             mcps_error: self.mcps_error.take(),
@@ -3658,6 +3690,10 @@ impl State {
             stats_error,
             stats_loading,
             stats_scope,
+            show_usage_limits,
+            usage_limits,
+            usage_limits_error,
+            usage_limits_loading,
             show_mcps,
             mcp_servers,
             mcps_error,
@@ -3746,6 +3782,10 @@ impl State {
         self.stats_error = stats_error;
         self.stats_loading = stats_loading;
         self.stats_scope = stats_scope;
+        self.show_usage_limits = show_usage_limits;
+        self.usage_limits = usage_limits;
+        self.usage_limits_error = usage_limits_error;
+        self.usage_limits_loading = usage_limits_loading;
         self.show_mcps = show_mcps;
         self.mcp_servers = mcp_servers;
         self.mcps_error = mcps_error;
@@ -6038,6 +6078,10 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
             .session_stats(project.as_deref())
             .map(|stats| Payload::SessionStats { stats })
             .map_err(|error| error.to_string()),
+        Request::UsageLimits { directory } => client
+            .usage_limits(directory.as_deref())
+            .map(|limits| Payload::UsageLimits { limits })
+            .map_err(|error| error.to_string()),
         Request::McpServers { directory } => client
             .list_mcp_servers(directory.as_deref())
             .map(|servers| Payload::McpServers { servers })
@@ -8128,6 +8172,12 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 s.stats_error = None;
                 changed = true;
             }
+            Ok(Payload::UsageLimits { limits }) => {
+                s.usage_limits = limits;
+                s.usage_limits_loading = false;
+                s.usage_limits_error = None;
+                changed = true;
+            }
             Ok(Payload::McpServers { servers }) => {
                 s.mcp_servers = Some(servers);
                 s.mcps_loading = false;
@@ -8296,6 +8346,13 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                     s.stats_loading = false;
                     if s.stats_error.as_deref() != Some(error.as_str()) {
                         s.stats_error = Some(error.clone());
+                        changed = true;
+                    }
+                }
+                Request::UsageLimits { .. } => {
+                    s.usage_limits_loading = false;
+                    if s.usage_limits_error.as_deref() != Some(error.as_str()) {
+                        s.usage_limits_error = Some(error.clone());
                         changed = true;
                     }
                 }
@@ -8679,6 +8736,7 @@ fn close_session_dialogs(s: &mut State) {
     s.rename_open = false;
     s.rename_target = None;
     s.show_stats = false;
+    s.show_usage_limits = false;
     s.show_mcps = false;
     s.show_pair = false;
     close_project_create_dialog(s);
@@ -8707,6 +8765,7 @@ fn session_modal_open(s: &State) -> bool {
         })
         || s.rename_open
         || s.show_stats
+        || s.show_usage_limits
         || s.show_mcps
         || s.show_pair
         || s.show_servers
@@ -9002,6 +9061,16 @@ fn open_stats(s: &mut State, arg: &str) {
     s.stats_loading = true;
     s.stats_scope = project.clone();
     s.enqueue(Request::SessionStats { project });
+}
+
+fn open_usage_limits(s: &mut State) {
+    close_session_dialogs(s);
+    s.show_usage_limits = true;
+    s.usage_limits = None;
+    s.usage_limits_error = None;
+    s.usage_limits_loading = true;
+    let directory = current_session_directory(s);
+    s.enqueue(Request::UsageLimits { directory });
 }
 
 fn open_mcps(s: &mut State) {
@@ -15712,6 +15781,9 @@ fn execute_shortcut_action(s: &mut State, action: ShortcutAction, tx: &mut Tx) -
                 return false;
             }
         }
+        ShortcutAction::UsageLimits => {
+            open_usage_limits(s);
+        }
     }
     true
 }
@@ -18895,6 +18967,141 @@ fn stats_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
     Some(root)
 }
 
+fn format_percent(value: f64) -> String {
+    if !value.is_finite() {
+        return "0%".to_owned();
+    }
+    if (value - value.round()).abs() < 0.05 {
+        format!("{}%", value.round() as i64)
+    } else {
+        format!("{value:.1}%")
+    }
+}
+
+fn usage_meter_text(meter: &UsageLimitsMeter) -> String {
+    format!(
+        "{} of limit used{} · resets {}",
+        format_percent(meter.percent),
+        if meter.limited { " · limit reached" } else { "" },
+        format_utc(meter.resets_at)
+    )
+}
+
+fn usage_limits_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
+    if !s.show_usage_limits {
+        return None;
+    }
+    let t = l.theme.t;
+    let mut root = modal_root("usage-limits-overlay", "Plan usage", l, ww, wh);
+    let panel = modal_panel(
+        "usage-limits-dialog",
+        l,
+        ww,
+        wh,
+        (ww - 120.0).max(320.0).min(620.0),
+        (wh - 100.0).max(220.0).min(620.0),
+    );
+    let header = modal_header(
+        "usage-limits",
+        "Plan usage",
+        l,
+        "usage-limits-close",
+        |s| s.show_usage_limits = false,
+    );
+    let mut panel = panel.child(header);
+    if s.usage_limits_loading {
+        panel = panel.child(note("Loading plan usage…", l));
+    } else if let Some(error) = &s.usage_limits_error {
+        panel = panel.child(note(error, l));
+    } else if let Some(info) = &s.usage_limits {
+        let workspace_name = info
+            .workspace
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let workspace_text = match workspace_name {
+            Some(name) => format!("Workspace · {name} · {}", info.workspace.id),
+            None => format!("Workspace · {}", info.workspace.id),
+        };
+        let mut content = col()
+            .key("usage-limits-content")
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .child(
+                text(workspace_text)
+                    .font(l.styles.ui_label)
+                    .color(t.text_secondary)
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap_anywhere(),
+            );
+        if let Some(go) = &info.go {
+            let rows = vec![
+                stats_row(
+                    "usage-rolling",
+                    "Rolling",
+                    usage_meter_text(&go.rolling),
+                    l,
+                ),
+                stats_row("usage-weekly", "Weekly", usage_meter_text(&go.weekly), l),
+                stats_row(
+                    "usage-monthly",
+                    "Monthly",
+                    usage_meter_text(&go.monthly),
+                    l,
+                ),
+            ];
+            content = content.child(stats_section("usage-go", "OpenCode Go", rows, l));
+        } else {
+            content = content.child(note(
+                "No OpenCode Go allowance reported for this workspace",
+                l,
+            ));
+        }
+        if !info.budgets.is_empty() {
+            let rows = info
+                .budgets
+                .iter()
+                .enumerate()
+                .map(|(index, budget)| {
+                    stats_row(
+                        &format!("usage-budget-{index}"),
+                        &format!("Budget {}", index + 1),
+                        format!(
+                            "{} spent of {} · resets {}",
+                            format_cost(budget.spent),
+                            format_cost(budget.limit),
+                            format_utc(budget.resets_at)
+                        ),
+                        l,
+                    )
+                })
+                .collect();
+            content = content.child(stats_section("usage-budgets", "Console budgets", rows, l));
+        }
+        panel = panel.child(
+            col()
+                .key("usage-limits-scroll")
+                .w_full()
+                .min_w(0.0)
+                .shrink()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(content),
+        );
+    } else {
+        panel = panel.child(note(
+            "Not signed in to an OpenCode Console workspace",
+            l,
+        ));
+    }
+    root = root.child(panel);
+    Some(root)
+}
+
 fn mcp_status_label(status: &opencode_sdk::McpStatus) -> String {
     match status.status.as_str() {
         "connected" => "connected".to_owned(),
@@ -20033,6 +20240,9 @@ fn session_dialog_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
         return Some(overlay);
     }
     if let Some(overlay) = stats_overlay(s, l, ww, wh) {
+        return Some(overlay);
+    }
+    if let Some(overlay) = usage_limits_overlay(s, l, ww, wh) {
         return Some(overlay);
     }
     if let Some(overlay) = mcps_overlay(s, l, ww, wh) {

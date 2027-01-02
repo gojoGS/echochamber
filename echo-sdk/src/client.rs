@@ -4,7 +4,7 @@ use opencode_sdk::{
     MessageOrder, MessageQuery, ModelInfo, ModelRef, OpencodeClient, PermissionRequest, Project,
     ProviderInfo, ReferenceInfo, RevertInfo, Session, SessionCommandInput, SessionContextUsage,
     SessionExport, SessionMessage, SessionMessagesPage, SessionPromptInput, SessionQuery,
-    SessionStats, SkillInfo, VcsFileStatus, VcsInfo, VcsMode, Worktree,
+    SessionStats, SkillInfo, UsageLimitsInfo, VcsFileStatus, VcsInfo, VcsMode, Worktree,
 };
 
 /// Messages requested per page when progressively loading a transcript.
@@ -211,6 +211,13 @@ impl EchochamberClient {
 
     pub fn session_stats(&self, project: Option<&str>) -> Result<SessionStats, Error> {
         self.oc_client.session_stats(project)
+    }
+
+    pub fn usage_limits(
+        &self,
+        directory: Option<&str>,
+    ) -> Result<Option<UsageLimitsInfo>, Error> {
+        self.oc_client.usage_limits(directory)
     }
 
     pub fn list_mcp_servers(&self, directory: Option<&str>) -> Result<Vec<McpServer>, Error> {

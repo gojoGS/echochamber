@@ -917,6 +917,79 @@ pub struct SessionStatsModel {
     pub cost: f64,
 }
 
+/// `GET /api/experimental/usage/limits`'s 200 `data` (`UsageLimits.Info`):
+/// OpenCode Go allowance and Console budgets of the signed-in workspace.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageLimitsInfo {
+    pub workspace: UsageLimitsWorkspace,
+    #[serde(default)]
+    pub go: Option<UsageLimitsGo>,
+    #[serde(default)]
+    pub budgets: Vec<UsageLimitsBudget>,
+}
+
+/// The OpenCode Console workspace the usage limits belong to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageLimitsWorkspace {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(rename = "usageURL")]
+    pub usage_url: String,
+}
+
+/// OpenCode Go allowance meters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageLimitsGo {
+    pub rolling: UsageLimitsMeter,
+    pub weekly: UsageLimitsMeter,
+    pub monthly: UsageLimitsMeter,
+}
+
+/// One OpenCode Go allowance meter: percent used, whether it is exhausted, and reset time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageLimitsMeter {
+    pub percent: f64,
+    pub limited: bool,
+    #[serde(rename = "resetsAt")]
+    pub resets_at: f64,
+}
+
+/// One Console budget. Fields the UI doesn't use are still decoded so the response is validated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageLimitsBudget {
+    pub id: String,
+    pub limit: f64,
+    pub spent: f64,
+    pub scope: String,
+    pub per: String,
+    pub coverage: String,
+    #[serde(default)]
+    pub models: Vec<UsageLimitsBudgetModel>,
+    #[serde(default)]
+    pub vendors: Vec<String>,
+    #[serde(default, rename = "inputPriceAtLeast")]
+    pub input_price_at_least: Option<f64>,
+    #[serde(default)]
+    pub picked: bool,
+    #[serde(default)]
+    pub shared: bool,
+    #[serde(rename = "resetsAt")]
+    pub resets_at: f64,
+}
+
+/// One model entry inside a Console budget.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageLimitsBudgetModel {
+    #[serde(rename = "providerID")]
+    pub provider_id: String,
+    #[serde(rename = "modelID")]
+    pub model_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub spent: Option<f64>,
+}
+
 /// One item of `GET /api/mcp`'s 200 `data` (`Mcp.Server`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServer {

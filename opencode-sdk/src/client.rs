@@ -22,8 +22,8 @@ use crate::types::{
     SessionMessage, SessionMessagesPage, SessionNotFoundErrorEncoded, SessionPromptInput,
     ServerEvent, SessionStats, SessionsPage, ShellInfo, ShellOutput, SkillInfo,
     FormInfo, InboxDelivery, InboxItem, PermissionRequest,
-    UnauthorizedErrorEncoded, VcsBase, VcsFileStatus, VcsInfo, VcsMode, VcsUntracked, Worktree,
-    WorktreeErrorEncoded,
+    UnauthorizedErrorEncoded, UsageLimitsInfo, VcsBase, VcsFileStatus, VcsInfo, VcsMode,
+    VcsUntracked, Worktree, WorktreeErrorEncoded,
 };
 
 /// Message pages can be tens of MB for sessions with large tool outputs, above ureq's 10 MiB
@@ -1553,6 +1553,21 @@ impl OpencodeClient {
         }
         params.push(("tools", "none".to_owned()));
         let envelope: StatsEnvelope = self.get_api("/api/experimental/session/stats", &params)?;
+        Ok(envelope.data)
+    }
+
+    /// `GET /api/experimental/usage/limits` (`experimental.usage.limits`): OpenCode Go
+    /// allowance and Console budgets for the signed-in workspace, or `None` when the location
+    /// isn't signed in.
+    pub fn usage_limits(&self, directory: Option<&str>) -> Result<Option<UsageLimitsInfo>, Error> {
+        #[derive(Deserialize)]
+        struct UsageLimitsEnvelope {
+            data: Option<UsageLimitsInfo>,
+        }
+
+        let params = location_params(directory);
+        let envelope: UsageLimitsEnvelope =
+            self.get_api("/api/experimental/usage/limits", &params)?;
         Ok(envelope.data)
     }
 

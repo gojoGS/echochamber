@@ -3109,6 +3109,146 @@ fn headless_client_slash_commands_dialogs_and_actions() {
 }
 
 #[test]
+fn headless_plan_usage_limits_action_fetches_and_renders_meters() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1100.0, 900.0));
+    rt.update(|s, _| {
+        open_session(s, "s1".to_owned());
+        s.session = Some(session("s1", "Usage chat"));
+        s.pending.clear();
+    });
+    rt.frame(0.0);
+
+    assert!(
+        command_palette_matches(ShortcutAction::UsageLimits.label())
+            .contains(&ShortcutAction::UsageLimits)
+    );
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::UsageLimits, tx));
+    });
+    assert!(rt.state.show_usage_limits);
+    assert!(rt.state.usage_limits_loading);
+    assert!(rt.state.pending.values().any(|request| {
+        matches!(
+            request,
+            Request::UsageLimits { directory: Some(dir) } if dir == "/tmp/p1"
+        )
+    }));
+
+    let rolling_reset = 1_790_000_000_000.0;
+    let weekly_reset = 1_790_604_800_000.0;
+    let monthly_reset = 1_792_592_000_000.0;
+    deliver(
+        &mut rt,
+        Request::UsageLimits {
+            directory: Some("/tmp/p1".to_owned()),
+        },
+        Ok(Payload::UsageLimits {
+            limits: Some(opencode_sdk::UsageLimitsInfo {
+                workspace: opencode_sdk::UsageLimitsWorkspace {
+                    id: "wrk_test".to_owned(),
+                    name: Some("work".to_owned()),
+                    usage_url: "https://opencode.ai/console/wrk_test/activity/overview"
+                        .to_owned(),
+                },
+                go: Some(opencode_sdk::UsageLimitsGo {
+                    rolling: opencode_sdk::UsageLimitsMeter {
+                        percent: 15.0,
+                        limited: false,
+                        resets_at: rolling_reset,
+                    },
+                    weekly: opencode_sdk::UsageLimitsMeter {
+                        percent: 100.0,
+                        limited: true,
+                        resets_at: weekly_reset,
+                    },
+                    monthly: opencode_sdk::UsageLimitsMeter {
+                        percent: 42.5,
+                        limited: false,
+                        resets_at: monthly_reset,
+                    },
+                }),
+                budgets: vec![opencode_sdk::UsageLimitsBudget {
+                    id: "budget-1".to_owned(),
+                    limit: 20.0,
+                    spent: 5.5,
+                    scope: "combined".to_owned(),
+                    per: "set".to_owned(),
+                    coverage: "all".to_owned(),
+                    models: Vec::new(),
+                    vendors: Vec::new(),
+                    input_price_at_least: None,
+                    picked: false,
+                    shared: false,
+                    resets_at: monthly_reset,
+                }],
+            }),
+        }),
+    );
+    assert!(rt.find("usage-limits-overlay").is_some());
+    rt.click("usage-limits-dialog");
+    assert!(
+        rt.state.show_usage_limits,
+        "clicking inside the plan usage dialog keeps it open"
+    );
+    let texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect();
+    assert!(texts.iter().any(|text| text == "Workspace · work · wrk_test"));
+    assert!(texts.iter().any(|text| {
+        text == &format!(
+            "15% of limit used · resets {}",
+            format_utc(rolling_reset)
+        )
+    }));
+    assert!(texts.iter().any(|text| {
+        text == &format!(
+            "100% of limit used · limit reached · resets {}",
+            format_utc(weekly_reset)
+        )
+    }));
+    assert!(texts.iter().any(|text| {
+        text == &format!(
+            "42.5% of limit used · resets {}",
+            format_utc(monthly_reset)
+        )
+    }));
+    assert!(texts.iter().any(|text| {
+        text == &format!(
+            "$5.50 spent of $20.00 · resets {}",
+            format_utc(monthly_reset)
+        )
+    }));
+    rt.click("usage-limits-close");
+    assert!(!rt.state.show_usage_limits);
+
+    rt.update(|s, _| s.pending.clear());
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::UsageLimits, tx));
+    });
+    deliver(
+        &mut rt,
+        Request::UsageLimits {
+            directory: Some("/tmp/p1".to_owned()),
+        },
+        Ok(Payload::UsageLimits { limits: None }),
+    );
+    let texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect();
+    assert!(
+        texts.iter().any(|text| {
+            text == "Not signed in to an OpenCode Console workspace"
+        })
+    );
+}
+
+#[test]
 fn headless_undo_redo_banner_and_commit_on_prompt() {
     let _lock = lock();
     let _config = TestConfig::new();
@@ -8537,6 +8677,7 @@ fn headless_new_high_and_medium_actions_unbound_and_executable() {
         ShortcutAction::ToggleHideCurrentSession,
         ShortcutAction::ToggleArchiveCurrentSession,
         ShortcutAction::CyclePanelPlacement,
+        ShortcutAction::UsageLimits,
     ];
     for action in new_actions {
         assert_eq!(action.default_spec(), "none", "{} starts unbound", action.label());
@@ -8615,6 +8756,10 @@ fn headless_new_high_and_medium_actions_unbound_and_executable() {
         assert!(execute_shortcut_action(s, ShortcutAction::McpServers, tx));
     });
     assert!(rt.state.show_mcps);
+    rt.update(|s, tx| {
+        assert!(execute_shortcut_action(s, ShortcutAction::UsageLimits, tx));
+    });
+    assert!(rt.state.show_usage_limits);
     rt.update(|s, _| close_session_dialogs(s));
 
     // Session commands.

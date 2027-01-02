@@ -29,9 +29,10 @@ pub use types::{
     SessionNotFoundErrorEncoded, SessionOutcome, SessionPromptInput, SessionStats,
     SessionStatsActivity, SessionStatsModel, SessionStatsRange,
     ServerEvent, SessionTime, SessionsCursor, SessionsPage, ShellInfo, ShellOutput, ShellTime,
-    SkillInfo, TokenCache, TokenUsage, UnauthorizedErrorEncoded, VcsBase, VcsBranch,
-    VcsFileStatus, VcsInfo, VcsMode, VcsUntracked, Worktree, WorktreeErrorData,
-    WorktreeErrorEncoded,
+    SkillInfo, TokenCache, TokenUsage, UnauthorizedErrorEncoded, UsageLimitsBudget,
+    UsageLimitsBudgetModel, UsageLimitsGo, UsageLimitsInfo, UsageLimitsMeter,
+    UsageLimitsWorkspace, VcsBase, VcsBranch, VcsFileStatus, VcsInfo, VcsMode, VcsUntracked,
+    Worktree, WorktreeErrorData, WorktreeErrorEncoded,
 };
 
 #[derive(Deserialize)]
