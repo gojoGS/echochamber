@@ -624,6 +624,7 @@ fn headless_project_archive_menu_moves_project_to_archived_section() {
     session_meta.insert(
         "s1".to_owned(),
         SessionMeta {
+            is_subagent: false,
             project_id: "p1".to_owned(),
             title: Some("Alpha chat".to_owned()),
             idle: Some(100.0),
@@ -698,6 +699,7 @@ fn headless_project_archive_menu_moves_project_to_archived_section() {
     session_meta.insert(
         "s1".to_owned(),
         SessionMeta {
+            is_subagent: false,
             project_id: "p1".to_owned(),
             title: Some("Alpha chat".to_owned()),
             idle: Some(100.0),
@@ -764,6 +766,7 @@ fn headless_session_archive_moves_to_archived_section_and_unarchives() {
     session_meta.insert(
         "s1".to_owned(),
         SessionMeta {
+            is_subagent: false,
             project_id: "p1".to_owned(),
             title: Some("Alpha chat".to_owned()),
             idle: Some(100.0),
@@ -3479,6 +3482,7 @@ fn headless_collapsed_project_underlines_unread_sessions() {
     session_meta.insert(
         "s1".to_owned(),
         SessionMeta {
+            is_subagent: false,
             project_id: "p1".to_owned(),
             title: Some("Unread chat".to_owned()),
             idle: Some(2.0),
@@ -3560,6 +3564,7 @@ fn headless_catch_up_lists_unread_finished_sessions_between_running_and_projects
         session_meta.insert(
             id.to_owned(),
             SessionMeta {
+                is_subagent: false,
                 project_id: "p1".to_owned(),
                 title: Some(title.to_owned()),
                 idle,
@@ -3621,6 +3626,7 @@ fn headless_catch_up_lists_unread_finished_sessions_between_running_and_projects
         s.session_meta.insert(
             "s-fresh".to_owned(),
             SessionMeta {
+                is_subagent: false,
                 project_id: "p1".to_owned(),
                 title: Some("Fresh result".to_owned()),
                 idle: None,
@@ -3653,6 +3659,107 @@ fn headless_catch_up_lists_unread_finished_sessions_between_running_and_projects
 }
 
 #[test]
+fn headless_finished_subagent_sessions_are_not_catch_up_or_project_unread() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((900.0, 1100.0));
+    rt.update(|s, _| {
+        s.projects.clear();
+        s.expanded_projects.clear();
+        s.session_meta.clear();
+        s.unread_projects.clear();
+        s.project_sessions.clear();
+        s.project_worktrees.clear();
+        s.running.clear();
+        s.pending.clear();
+    });
+    let mut session_meta = HashMap::new();
+    session_meta.insert(
+        "s-parent".to_owned(),
+        SessionMeta {
+            is_subagent: false,
+            project_id: "p1".to_owned(),
+            title: Some("Parent chat".to_owned()),
+            idle: Some(300.0),
+            viewed: None,
+            archived: false,
+        },
+    );
+    session_meta.insert(
+        "s-sub".to_owned(),
+        SessionMeta {
+            is_subagent: true,
+            project_id: "p1".to_owned(),
+            title: Some("Subagent chat".to_owned()),
+            idle: Some(400.0),
+            viewed: None,
+            archived: false,
+        },
+    );
+    deliver(
+        &mut rt,
+        Request::Projects,
+        Ok(Payload::Projects {
+            projects: vec![project("p1", "Alpha")],
+            latest_finished: HashMap::new(),
+            session_meta,
+        }),
+    );
+    let underlined = |rt: &mut Runtime<State>| {
+        let frame = rt.frame_snapshot(0.0);
+        frame.snapshot.commands.iter().any(|command| {
+            matches!(
+                command,
+                rune::PaintCommand::Text(run)
+                    if run.key.as_deref() == Some("project-name-p1") && run.underline.is_some()
+            )
+        })
+    };
+    assert!(rt.find("catch-up-session-s-parent").is_some());
+    assert!(
+        rt.find("catch-up-session-s-sub").is_none(),
+        "finished subagent sessions stay out of catch up"
+    );
+    assert!(underlined(&mut rt));
+
+    // Viewing the parent leaves only the finished subagent unread; it must not underline the project.
+    deliver_event(
+        &mut rt,
+        server_event(
+            "evt-sub-viewed",
+            "session.viewed",
+            serde_json::json!({ "sessionID": "s-parent", "idle": 300.0 }),
+        ),
+    );
+    assert!(!underlined(&mut rt));
+
+    // Loaded unread subagent sessions are ignored for the project marker too.
+    rt.update(|s, _| {
+        s.session_meta.clear();
+        s.unread_projects.clear();
+        s.expanded_projects.insert("p1".to_owned());
+    });
+    let mut subagent = session("s-sub", "Subagent chat");
+    subagent.parent_id = Some("s-parent".to_owned());
+    subagent.time.idle = Some(500.0);
+    deliver(
+        &mut rt,
+        Request::ProjectSessions {
+            project_id: "p1".to_owned(),
+            directory: "/tmp/p1".to_owned(),
+        },
+        Ok(Payload::ProjectSessions {
+            project_id: "p1".to_owned(),
+            sessions: vec![ProjectSession {
+                session: subagent,
+                latest_user: None,
+            }],
+        }),
+    );
+    assert!(!underlined(&mut rt));
+}
+
+#[test]
 fn headless_execution_finish_marks_unread_in_catch_up_and_collapsed_project() {
     let _lock = lock();
     let _config = TestConfig::new();
@@ -3668,6 +3775,7 @@ fn headless_execution_finish_marks_unread_in_catch_up_and_collapsed_project() {
         s.session_meta.insert(
             "s1".to_owned(),
             SessionMeta {
+                is_subagent: false,
                 project_id: "p1".to_owned(),
                 title: Some("Finished chat".to_owned()),
                 idle: Some(100.0),
@@ -8035,6 +8143,7 @@ fn headless_tabs_persist_sections_pin_groups_and_hide_until_reply() {
         s.session_meta.insert(
             "s1".to_owned(),
             SessionMeta {
+                is_subagent: false,
                 project_id: "p1".to_owned(),
                 title: Some("Alpha".to_owned()),
                 idle: Some(1.0),
@@ -8045,6 +8154,7 @@ fn headless_tabs_persist_sections_pin_groups_and_hide_until_reply() {
         s.session_meta.insert(
             "s2".to_owned(),
             SessionMeta {
+                is_subagent: false,
                 project_id: "p1".to_owned(),
                 title: Some("Beta".to_owned()),
                 idle: Some(2.0),

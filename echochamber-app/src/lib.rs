@@ -2975,6 +2975,7 @@ struct MarkdownImageLookup {
 #[derive(Clone, Debug, PartialEq)]
 struct SessionMeta {
     project_id: String,
+    is_subagent: bool,
     title: Option<String>,
     idle: Option<f64>,
     viewed: Option<f64>,
@@ -5708,6 +5709,7 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
                 session_meta.insert(
                     session.id.clone(),
                     SessionMeta {
+                        is_subagent: session.parent_id.is_some(),
                         project_id,
                         title: session.title.clone(),
                         idle: session.time.idle,
@@ -7186,6 +7188,7 @@ fn apply_event(s: &mut State, event: &ServerEvent) -> bool {
                 s.session_meta.insert(
                     session_id.to_owned(),
                     SessionMeta {
+                        is_subagent: session.parent_id.is_some(),
                         project_id: session.project_id,
                         title: session.title.clone(),
                         idle: session.time.idle,
@@ -9555,6 +9558,7 @@ fn catch_up_sessions(s: &State, l: Look) -> El {
         .filter(|(id, meta)| {
             meta.is_unread()
                 && !meta.archived
+                && !meta.is_subagent
                 && !is_running(id)
                 && !project_is_archived(s, &meta.project_id)
                 && !tabs::is_hidden(s, id)
@@ -9615,7 +9619,7 @@ fn rebuild_unread_projects(s: &mut State) -> bool {
     let unread: HashSet<String> = s
         .session_meta
         .values()
-        .filter(|meta| meta.is_unread() && !meta.archived)
+        .filter(|meta| meta.is_unread() && !meta.archived && !meta.is_subagent)
         .map(|meta| meta.project_id.clone())
         .collect();
     if s.unread_projects == unread {
@@ -9627,6 +9631,7 @@ fn rebuild_unread_projects(s: &mut State) -> bool {
 
 fn remember_session_meta(s: &mut State, session: &Session) -> bool {
     let meta = SessionMeta {
+        is_subagent: session.parent_id.is_some(),
         project_id: session.project_id.clone(),
         title: session.title.clone(),
         idle: session.time.idle,
@@ -9670,6 +9675,7 @@ fn mark_session_idle(s: &mut State, session_id: &str, idle: f64) -> bool {
         s.session_meta.insert(
             session_id.to_owned(),
             SessionMeta {
+                is_subagent: session.parent_id.is_some(),
                 project_id: session.project_id,
                 title: session.title,
                 idle: session.time.idle,
@@ -9705,6 +9711,7 @@ fn update_session_meta_viewed(s: &mut State, session_id: &str, idle: f64) -> boo
     s.session_meta.insert(
         session_id.to_owned(),
         SessionMeta {
+            is_subagent: session.parent_id.is_some(),
             project_id: session.project_id,
             title: session.title.clone(),
             idle: session.time.idle,
@@ -9829,7 +9836,9 @@ fn project_has_unread(s: &State, project_id: &str) -> bool {
         .get(project_id)
         .is_some_and(|items| {
             items.iter().any(|item| {
-                session_is_unread(&item.session) && !session_is_archived(&item.session)
+                item.session.parent_id.is_none()
+                    && session_is_unread(&item.session)
+                    && !session_is_archived(&item.session)
             })
         })
         || s.project_worktrees
@@ -9837,7 +9846,9 @@ fn project_has_unread(s: &State, project_id: &str) -> bool {
             .is_some_and(|worktrees| {
         worktrees.iter().any(|worktree| {
             worktree.sessions.iter().any(|item| {
-                session_is_unread(&item.session) && !session_is_archived(&item.session)
+                item.session.parent_id.is_none()
+                    && session_is_unread(&item.session)
+                    && !session_is_archived(&item.session)
             })
         })
     });
@@ -9845,7 +9856,11 @@ fn project_has_unread(s: &State, project_id: &str) -> bool {
         || s.unread_projects.contains(project_id)
         || s.running
             .iter()
-            .any(|session| session.project_id == project_id && session_is_unread(session))
+            .any(|session| {
+                session.project_id == project_id
+                    && session.parent_id.is_none()
+                    && session_is_unread(session)
+            })
 }
 
 fn project_label(project: &Project) -> String {
@@ -9957,6 +9972,7 @@ fn apply_session_archived_at(s: &mut State, session_id: &str, archived: Option<f
         s.session_meta.insert(
             session_id.to_owned(),
             SessionMeta {
+                is_subagent: session.parent_id.is_some(),
                 project_id: session.project_id,
                 title: session.title,
                 idle: session.time.idle,
