@@ -867,6 +867,12 @@ impl OpencodeClient {
     /// `POST /api/session/{sessionID}/interrupt` (`session.interrupt`): interrupts a running
     /// execution. Returns whether an active execution owned by this process was interrupted.
     pub fn session_interrupt(&self, session_id: &str) -> Result<bool, Error> {
+        self.session_interrupt_with_resume(session_id, false)
+    }
+
+    /// `POST /api/session/{sessionID}/interrupt?resume=true` (`session.interrupt`): interrupts a
+    /// running execution and lets pending control work continue once it settles.
+    pub fn session_interrupt_with_resume(&self, session_id: &str, resume: bool) -> Result<bool, Error> {
         #[derive(Deserialize)]
         struct Response {
             interrupted: bool,
@@ -877,6 +883,9 @@ impl OpencodeClient {
             .post(format!("{}/api/session/{session_id}/interrupt", self.base));
         if let Some(auth) = &self.auth {
             request = request.header("authorization", auth);
+        }
+        if resume {
+            request = request.query("resume", "true");
         }
         let mut response = request
             .send_json(serde_json::json!({}))
@@ -890,6 +899,35 @@ impl OpencodeClient {
             200 => serde_json::from_str::<Response>(&body)
                 .map(|response| response.interrupted)
                 .map_err(Error::Decode),
+            400 => Err(decode_invalid_request(&body)),
+            401 => Err(Error::UnauthorizedError(
+                serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,
+            )),
+            404 => Err(decode_not_found(&body, status)),
+            status => Err(Error::UnexpectedStatus { status, body }),
+        }
+    }
+
+    /// `POST /api/experimental/session/{sessionID}/wait` (`experimental.session.wait`): waits
+    /// until this server process owns no active execution for the session. Returns 204.
+    pub fn session_wait(&self, session_id: &str) -> Result<(), Error> {
+        let mut request = self.agent.post(format!(
+            "{}/api/experimental/session/{session_id}/wait",
+            self.base
+        ));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let mut response = request
+            .send_json(serde_json::json!({}))
+            .map_err(Error::Transport)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(Error::Transport)?;
+        match status {
+            204 => Ok(()),
             400 => Err(decode_invalid_request(&body)),
             401 => Err(Error::UnauthorizedError(
                 serde_json::from_str::<UnauthorizedErrorEncoded>(&body).map_err(Error::Decode)?,

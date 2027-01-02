@@ -3783,7 +3783,7 @@ fn headless_running_session_context_menu_offers_actions() {
     rt.click("context-menu-item-interrupt-session");
     rt.frame(0.0);
     assert!(rt.state.pending.values().any(|request| {
-        matches!(request, Request::InterruptSession { session } if session == "s-run")
+        matches!(request, Request::InterruptSession { session, .. } if session == "s-run")
     }));
 }
 
@@ -3808,10 +3808,181 @@ fn headless_interrupt_session_shortcut_defaults_to_ctrl_escape() {
         rt.state
             .pending
             .values()
-            .any(|request| matches!(request, Request::InterruptSession { session } if session == "s1")),
+            .any(|request| matches!(request, Request::InterruptSession { session, .. } if session == "s1")),
         "ctrl+escape interrupts the open session"
     );
     assert_eq!(rt.state.notice.as_deref(), Some("Interrupting session…"));
+}
+
+#[test]
+fn headless_interrupt_thinking_only_takes_prompt_back_into_composer() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((1000.0, 900.0));
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Thinking chat"));
+        s.pending.clear();
+        s.composer = TextEdit::default();
+        s.composer_mentions.clear();
+        s.composer_files.clear();
+        s.features.comments.clear();
+        s.features.inbox.clear();
+        s.features.inbox_loading = false;
+        s.messages = vec![
+            user_message("u0", "older"),
+            assistant_message("a0", vec![part(ContentKind::Text, Some("done"))]),
+            user_message("u1", "Reword this prompt"),
+            assistant_message("a1", vec![part(ContentKind::Reasoning, Some("Thinking it over"))]),
+        ];
+    });
+    rt.frame(0.0);
+    ctrl(&mut rt, Key::Escape);
+    let request = rt
+        .state
+        .pending
+        .values()
+        .find(|request| matches!(request, Request::InterruptSession { .. }))
+        .cloned()
+        .expect("interrupt request");
+    assert!(matches!(
+        &request,
+        Request::InterruptSession { session, take_back } if session == "s1" && *take_back
+    ));
+    rt.update(|s, _| s.pending.clear());
+    deliver(
+        &mut rt,
+        request,
+        Ok(Payload::SessionInterrupted {
+            session_id: "s1".to_owned(),
+            interrupted: true,
+            restored: Some(serde_json::json!({
+                "id": "u1",
+                "type": "user",
+                "text": "Reword this prompt",
+                "files": [{
+                    "data": "aGVsbG8=",
+                    "mime": "image/png",
+                    "source": { "type": "inline" },
+                    "name": "pic.png"
+                }],
+                "metadata": { "displayText": "Reword this prompt", "comments": [] }
+            })),
+        }),
+    );
+    assert_eq!(rt.state.composer.text, "Reword this prompt");
+    assert_eq!(rt.state.composer_files.len(), 1);
+    assert_eq!(rt.state.messages.len(), 2);
+    assert!(rt.state.messages.iter().all(|message| message.id != "u1" && message.id != "a1"));
+    assert_eq!(rt.state.notice.as_deref(), Some("Prompt restored"));
+    assert!(rt
+        .state
+        .pending
+        .values()
+        .any(|request| matches!(request, Request::Messages(session) if session == "s1")));
+}
+
+#[test]
+fn headless_interrupt_with_draft_or_queued_prompt_only_interrupts() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    for (name, draft, queued) in [
+        ("draft", Some("something else"), false),
+        ("queued prompt", None, true),
+    ] {
+        let mut rt = runtime((1000.0, 900.0));
+        rt.update(|s, _| {
+            s.open_session = Some("s1".to_owned());
+            s.session = Some(session("s1", "Thinking chat"));
+            s.pending.clear();
+            s.composer = draft
+                .map(|text| TextEdit::new(text.to_owned()))
+                .unwrap_or_default();
+            s.features.inbox.clear();
+            s.features.inbox_loading = false;
+            if queued {
+                s.features.inbox.push(opencode_sdk::InboxItem {
+                    id: "i1".to_owned(),
+                    session_id: "s1".to_owned(),
+                    time: opencode_sdk::InboxTime { created: 0.0 },
+                    kind: "user".to_owned(),
+                    payload: serde_json::json!({ "text": "queued" }),
+                    delivery: Some(opencode_sdk::InboxDelivery::Queue),
+                });
+            }
+            s.messages = vec![
+                user_message("u1", "Reword this prompt"),
+                assistant_message("a1", vec![part(ContentKind::Reasoning, Some("Thinking"))]),
+            ];
+        });
+        rt.frame(0.0);
+        ctrl(&mut rt, Key::Escape);
+        let request = rt
+            .state
+            .pending
+            .values()
+            .find(|request| matches!(request, Request::InterruptSession { .. }))
+            .cloned()
+            .expect("interrupt request");
+        assert!(
+            matches!(
+                &request,
+                Request::InterruptSession { session, take_back } if session == "s1" && !*take_back
+            ),
+            "{name} keeps the plain interrupt"
+        );
+        rt.update(|s, _| s.pending.clear());
+        deliver(
+            &mut rt,
+            request,
+            Ok(Payload::SessionInterrupted {
+                session_id: "s1".to_owned(),
+                interrupted: true,
+                restored: None,
+            }),
+        );
+        assert_eq!(rt.state.composer.text, draft.unwrap_or(""));
+        assert_eq!(rt.state.messages.len(), 2, "{name} leaves the transcript alone");
+    }
+}
+
+#[test]
+fn interrupt_unanswered_prompt_requires_no_assistant_answer() {
+    let prompt = user_message("u1", "prompt");
+    let thinking = assistant_message("a1", vec![part(ContentKind::Reasoning, Some("thinking"))]);
+    assert!(interrupt_unanswered_prompt(&[prompt.clone(), thinking]).is_some());
+    for message in [
+        assistant_message("a2", vec![part(ContentKind::Text, Some("answer"))]),
+        assistant_message("a3", vec![part(ContentKind::Tool, Some("tool"))]),
+        SessionMessage {
+            id: "m-shell".to_owned(),
+            time: MessageTime::default(),
+            kind: MessageKind::Shell,
+            text: None,
+            content: Vec::new(),
+            extra: serde_json::Map::new(),
+        },
+        SessionMessage {
+            id: "m-compact".to_owned(),
+            time: MessageTime::default(),
+            kind: MessageKind::Compaction,
+            text: None,
+            content: Vec::new(),
+            extra: serde_json::Map::new(),
+        },
+        SessionMessage {
+            id: "m-synthetic".to_owned(),
+            time: MessageTime::default(),
+            kind: MessageKind::Synthetic,
+            text: Some("synthetic".to_owned()),
+            content: Vec::new(),
+            extra: serde_json::Map::new(),
+        },
+    ] {
+        assert!(interrupt_unanswered_prompt(&[prompt.clone(), message]).is_none());
+    }
+    let blank = assistant_message("a4", vec![part(ContentKind::Text, Some("  \n"))]);
+    assert!(interrupt_unanswered_prompt(&[prompt, blank]).is_some());
 }
 
 #[test]
@@ -4047,7 +4218,7 @@ fn headless_project_session_context_menu_actions() {
     rt.click("context-menu-item-interrupt-session");
     rt.frame(0.0);
     assert!(rt.state.pending.values().any(|request| {
-        matches!(request, Request::InterruptSession { session } if session == "s1")
+        matches!(request, Request::InterruptSession { session, .. } if session == "s1")
     }));
     rt.update(|s, _| s.pending.clear());
 

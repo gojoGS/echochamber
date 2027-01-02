@@ -154,6 +154,14 @@ impl EchochamberClient {
         self.oc_client.session_interrupt(session_id)
     }
 
+    pub fn interrupt_session_with_resume(&self, session_id: &str, resume: bool) -> Result<bool, Error> {
+        self.oc_client.session_interrupt_with_resume(session_id, resume)
+    }
+
+    pub fn wait_session(&self, session_id: &str) -> Result<(), Error> {
+        self.oc_client.session_wait(session_id)
+    }
+
     pub fn move_session(&self, session_id: &str, directory: &str) -> Result<(), Error> {
         self.oc_client.session_move(session_id, directory)
     }

@@ -607,23 +607,28 @@ pub(crate) fn outbox_strip(s: &State, l: Look) -> Option<El> {
     Some(strip)
 }
 
-pub(crate) fn restore_prompt_payload(s: &mut State, payload: &Value) {
+#[derive(Default)]
+struct RestoredPrompt {
+    text: String,
+    comments: Vec<quote::PendingComment>,
+    mentions: Vec<ComposerMention>,
+    files: Vec<ComposerAttachment>,
+}
+
+fn parse_restored_prompt(payload: &Value) -> RestoredPrompt {
     let metadata = payload.get("metadata");
-    let text = metadata
-        .and_then(quote::display_text)
-        .or_else(|| payload.get("text").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_default();
-    s.features.comments = metadata
-        .and_then(|metadata| metadata.get("comments"))
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(quote::pending_from_json).collect())
-        .unwrap_or_default();
-    let mut edit = TextEdit::new(text.clone());
-    edit.set_caret(text.len());
-    s.composer = edit;
-    s.composer_mentions.clear();
-    s.composer_files.clear();
-    let mut mentions: Vec<(usize, ComposerMention)> = Vec::new();
+    let mut restored = RestoredPrompt {
+        text: metadata
+            .and_then(quote::display_text)
+            .or_else(|| payload.get("text").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_default(),
+        comments: metadata
+            .and_then(|metadata| metadata.get("comments"))
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(quote::pending_from_json).collect())
+            .unwrap_or_default(),
+        ..Default::default()
+    };
     if let Some(files) = payload.get("files").and_then(Value::as_array) {
         for file in files {
             let Some(uri) = inbox_file_uri(file) else {
@@ -642,19 +647,16 @@ pub(crate) fn restore_prompt_payload(s: &mut State, payload: &Value) {
                 .unwrap_or_else(|| "attachment".to_owned());
             let is_image = file_is_image(file, &uri, &name);
             if let Some(mention) = parse_prompt_mention(file) {
-                mentions.push((
-                    mention.start,
-                    ComposerMention {
-                        kind: ComposerMentionKind::File { uri: uri.clone(), name: name.clone() },
-                        token: mention.text.clone(),
-                        start: mention.start,
-                        end: mention.end,
-                    },
-                ));
+                restored.mentions.push(ComposerMention {
+                    kind: ComposerMentionKind::File { uri, name },
+                    token: mention.text.clone(),
+                    start: mention.start,
+                    end: mention.end,
+                });
             } else {
-                s.composer_files.push(ComposerAttachment {
+                restored.files.push(ComposerAttachment {
                     file: PromptFileAttachment {
-                        uri: uri.clone(),
+                        uri,
                         name: Some(name),
                         mention: None,
                     },
@@ -667,15 +669,12 @@ pub(crate) fn restore_prompt_payload(s: &mut State, payload: &Value) {
         for agent in agents {
             let name = agent.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
             if let Some(mention) = parse_prompt_mention(agent) {
-                mentions.push((
-                    mention.start,
-                    ComposerMention {
-                        kind: ComposerMentionKind::Agent { name },
-                        token: mention.text.clone(),
-                        start: mention.start,
-                        end: mention.end,
-                    },
-                ));
+                restored.mentions.push(ComposerMention {
+                    kind: ComposerMentionKind::Agent { name },
+                    token: mention.text.clone(),
+                    start: mention.start,
+                    end: mention.end,
+                });
             }
         }
     }
@@ -683,25 +682,127 @@ pub(crate) fn restore_prompt_payload(s: &mut State, payload: &Value) {
         for skill in skills {
             let id = skill.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
             if let Some(mention) = parse_prompt_mention(skill) {
-                mentions.push((
-                    mention.start,
-                    ComposerMention {
-                        kind: ComposerMentionKind::Skill { id },
-                        token: mention.text.clone(),
-                        start: mention.start,
-                        end: mention.end,
-                    },
-                ));
+                restored.mentions.push(ComposerMention {
+                    kind: ComposerMentionKind::Skill { id },
+                    token: mention.text.clone(),
+                    start: mention.start,
+                    end: mention.end,
+                });
             }
         }
     }
-    mentions.sort_by_key(|(start, _)| *start);
-    s.composer_mentions = mentions.into_iter().map(|(_, mention)| mention).collect();
+    restored.mentions.sort_by_key(|mention| mention.start);
+    restored
+}
+
+fn apply_restored_prompt(
+    text: &mut String,
+    mentions: &mut Vec<ComposerMention>,
+    files: &mut Vec<ComposerAttachment>,
+    comments: &mut Vec<quote::PendingComment>,
+    restored: RestoredPrompt,
+    append: bool,
+) {
+    let (mut base_text, mut base_mentions, mut base_files, mut base_comments) = if append {
+        (
+            std::mem::take(text),
+            std::mem::take(mentions),
+            std::mem::take(files),
+            std::mem::take(comments),
+        )
+    } else {
+        Default::default()
+    };
+    let offset = if base_text.is_empty() {
+        0
+    } else {
+        base_text.push_str("\n\n");
+        base_text.len()
+    };
+    base_text.push_str(&restored.text);
+    for mut mention in restored.mentions {
+        mention.start += offset;
+        mention.end += offset;
+        base_mentions.push(mention);
+    }
+    base_mentions.sort_by_key(|mention| mention.start);
+    base_files.extend(restored.files);
+    base_comments.extend(restored.comments);
+    *text = base_text;
+    *mentions = base_mentions;
+    *files = base_files;
+    *comments = base_comments;
+}
+
+fn apply_restored_to_active(s: &mut State, restored: RestoredPrompt, append: bool) {
+    let mut text = if append {
+        std::mem::take(&mut s.composer.text)
+    } else {
+        String::new()
+    };
+    apply_restored_prompt(
+        &mut text,
+        &mut s.composer_mentions,
+        &mut s.composer_files,
+        &mut s.features.comments,
+        restored,
+        append,
+    );
+    let mut edit = TextEdit::new(text.clone());
+    edit.set_caret(text.len());
+    s.composer = edit;
     s.autocomplete.last_text = s.composer.text.clone();
     s.autocomplete.last_focus = s.composer.focus;
     s.autocomplete.last_directory = None;
-    let session_id = s.open_session.clone().unwrap_or_default();
-    s.composer_buffers.remove(&session_id);
+    if let Some(session_id) = s.open_session.clone() {
+        s.composer_buffers.remove(&session_id);
+    }
+}
+
+fn apply_restored_to_buffer(buffer: &mut ComposerBuffer, restored: RestoredPrompt, append: bool) {
+    let mut text = if append {
+        std::mem::take(&mut buffer.edit.text)
+    } else {
+        String::new()
+    };
+    apply_restored_prompt(
+        &mut text,
+        &mut buffer.mentions,
+        &mut buffer.files,
+        &mut buffer.comments,
+        restored,
+        append,
+    );
+    let mut edit = TextEdit::new(text.clone());
+    edit.set_caret(text.len());
+    buffer.edit = edit;
+}
+
+/// Replaces the active composer with a prompt payload from an inbox item or server message.
+pub(crate) fn restore_prompt_payload(s: &mut State, payload: &Value) {
+    let restored = parse_restored_prompt(payload);
+    apply_restored_to_active(s, restored, false);
+}
+
+/// Puts a prompt payload back for `session_id`, whether that session is still showing or
+/// stashed in its composer buffer. Appends after anything typed there in the meantime.
+pub(crate) fn restore_prompt_payload_for_session(
+    s: &mut State,
+    session_id: &str,
+    payload: &Value,
+) {
+    let restored = parse_restored_prompt(payload);
+    if s.open_session.as_deref() == Some(session_id) {
+        apply_restored_to_active(s, restored, true);
+        return;
+    }
+    let mut buffer = s.composer_buffers.remove(session_id).unwrap_or_default();
+    apply_restored_to_buffer(&mut buffer, restored, true);
+    if buffer.is_empty() {
+        s.composer_buffers.remove(session_id);
+    } else {
+        s.composer_buffers.insert(session_id.to_owned(), buffer);
+    }
 }
 
 fn inbox_file_uri(file: &Value) -> Option<String> {

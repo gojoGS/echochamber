@@ -691,6 +691,7 @@ enum Request {
     },
     InterruptSession {
         session: String,
+        take_back: bool,
     },
     StageRevert {
         session: String,
@@ -2798,6 +2799,8 @@ enum Payload {
     SessionInterrupted {
         session_id: String,
         interrupted: bool,
+        /// The interrupted prompt's projected message, when it was taken back.
+        restored: Option<serde_json::Value>,
     },
     RevertStaged {
         session_id: String,
@@ -6047,13 +6050,43 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
                 session: moved,
             })
         }
-        Request::InterruptSession { session } => client
-            .interrupt_session(session)
-            .map(|interrupted| Payload::SessionInterrupted {
+        Request::InterruptSession { session, take_back } => {
+            let interrupted = client
+                .interrupt_session_with_resume(session, true)
+                .map_err(|error| error.to_string())?;
+            if !*take_back || !interrupted {
+                return Ok(Payload::SessionInterrupted {
+                    session_id: session.clone(),
+                    interrupted,
+                    restored: None,
+                });
+            }
+            client
+                .wait_session(session)
+                .map_err(|error| error.to_string())?;
+            let messages = client.get_messages(session).map_err(|error| error.to_string())?;
+            let Some(message) = interrupt_unanswered_prompt(&messages) else {
+                return Ok(Payload::SessionInterrupted {
+                    session_id: session.clone(),
+                    interrupted,
+                    restored: None,
+                });
+            };
+            let message_id = message.id.clone();
+            let restored =
+                serde_json::to_value(message).map_err(|error| error.to_string())?;
+            client
+                .stage_revert(session, &message_id, Some(false))
+                .map_err(|error| error.to_string())?;
+            client
+                .commit_revert(session)
+                .map_err(|error| error.to_string())?;
+            Ok(Payload::SessionInterrupted {
                 session_id: session.clone(),
                 interrupted,
+                restored: Some(restored),
             })
-            .map_err(|error| error.to_string()),
+        }
         Request::StageRevert { session, message } => client
             .stage_revert(session, message, Some(false))
             .map(|revert| Payload::RevertStaged {
@@ -8137,12 +8170,48 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             Ok(Payload::SessionInterrupted {
                 session_id,
                 interrupted,
+                restored,
             }) => {
                 if interrupted {
                     remove_running(s, &session_id);
                     s.notice = Some("Session interrupted".to_owned());
                 } else {
                     s.notice = Some("Session was not running".to_owned());
+                }
+                if let Some(restored) = restored {
+                    let message_id = restored
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let active = s.open_session.as_deref() == Some(session_id.as_str());
+                    if active {
+                        if let Some(message_id) = message_id.as_deref()
+                            && let Some(index) = s
+                                .messages
+                                .iter()
+                                .position(|message| message.id == message_id)
+                        {
+                            s.messages.truncate(index);
+                            s.sync_read_images();
+                            ensure_focused_target_valid(s);
+                        }
+                        if let Some(session) = s.session.as_mut()
+                            && session.id == session_id
+                        {
+                            session.extra.remove("revert");
+                        }
+                        s.features.dismissed_revert_banner = None;
+                    }
+                    s.message_cache.remove(&session_id);
+                    features::restore_prompt_payload_for_session(s, &session_id, &restored);
+                    if active {
+                        tx.focus("composer", true);
+                        s.request(Request::Session(session_id.clone()));
+                        s.request(Request::Messages(session_id.clone()));
+                        s.request(Request::ContextUsage(session_id.clone()));
+                    }
+                    s.notice = Some("Prompt restored".to_owned());
+                    refresh_after_session_change(s);
                 }
                 changed = true;
             }
@@ -10494,15 +10563,56 @@ fn fork_session_by_id(s: &mut State, session_id: &str) {
     fork_session(s, session_id.to_owned(), None);
 }
 
+/// The last user message when the turn after it has no answer yet — only reasoning, or
+/// nothing — so interrupting early can take the prompt back. Shell, compaction and synthetic
+/// runs each start their own turn, so they count as an answer to the prompt before them.
+fn interrupt_unanswered_prompt(messages: &[SessionMessage]) -> Option<&SessionMessage> {
+    let index = messages
+        .iter()
+        .rposition(|message| message.kind == MessageKind::User)?;
+    let answered = messages[index + 1..].iter().any(|item| match item.kind {
+        MessageKind::Shell
+        | MessageKind::Compaction
+        | MessageKind::Synthetic
+        | MessageKind::Subagent => true,
+        MessageKind::Assistant => item.content.iter().any(|part| match part.kind {
+            ContentKind::Tool => true,
+            ContentKind::Text => part
+                .text
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty()),
+            ContentKind::Reasoning | ContentKind::Other => false,
+        }),
+        _ => false,
+    });
+    (!answered).then(|| &messages[index])
+}
+
+fn interrupt_take_back_allowed(s: &State, session_id: &str) -> bool {
+    s.open_session.as_deref() == Some(session_id)
+        && s.composer.text.trim().is_empty()
+        && s.composer_mentions.is_empty()
+        && s.composer_files.is_empty()
+        && s.features.comments.is_empty()
+        && s.attachment_loading == 0
+        && !s
+            .features
+            .inbox
+            .iter()
+            .any(|item| item.session_id == session_id)
+}
+
 fn interrupt_session_by_id(s: &mut State, session_id: &str) {
     if s.pending.values().any(
-        |request| matches!(request, Request::InterruptSession { session } if session == session_id),
+        |request| matches!(request, Request::InterruptSession { session, .. } if session == session_id),
     ) {
         return;
     }
+    let take_back = interrupt_take_back_allowed(s, session_id);
     s.notice = Some("Interrupting session…".to_owned());
     s.enqueue(Request::InterruptSession {
         session: session_id.to_owned(),
+        take_back,
     });
 }
 
