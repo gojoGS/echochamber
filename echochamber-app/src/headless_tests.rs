@@ -5115,10 +5115,36 @@ fn headless_brainstorm_graph_navigates_and_forks_by_ctrl_drag() {
         "Ctrl+drag does not open the source node as a plain click"
     );
     assert!(rt.state.brainstorm.open);
+    assert!(rt.state.fork_dialog_open, "dropping opens the fork cutoff picker");
+    assert_eq!(rt.state.fork_dialog_session.as_deref(), Some("s1"));
+    assert!(rt.find("session-fork-overlay").is_some());
+    assert!(
+        rt.find("session-fork-message-0").is_some(),
+        "the picker lists the source session's user messages"
+    );
+    assert!(!rt.state.pending.values().any(|request| {
+        matches!(request, Request::ForkSession { .. })
+    }));
+
+    rt.click("session-fork-full");
+    rt.frame(0.0);
+    assert!(!rt.state.fork_dialog_open);
+    assert!(rt.state.brainstorm.open);
+    assert_eq!(rt.state.notice.as_deref(), Some("Forking session…"));
+    assert!(rt.find("session-notice").is_some(), "fork notice is shown on the graph");
     assert!(rt.state.pending.values().any(|request| {
         matches!(request, Request::ForkSession { session, before: None } if session == "s1")
     }));
-    assert!(rt.state.brainstorm.pending_fork.is_some());
+    let source_status = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("brainstorm-node-status-s1"))
+        .and_then(|element| element.text);
+    assert_eq!(
+        source_status.as_deref(),
+        Some("Forking…"),
+        "the source node reflects the in-flight fork"
+    );
 
     let mut forked = session("s3", "Canvas fork");
     forked.fork = Some(SessionFork {
@@ -5136,7 +5162,7 @@ fn headless_brainstorm_graph_navigates_and_forks_by_ctrl_drag() {
     rt.frame(0.0);
     assert!(!rt.state.brainstorm.open, "forking opens the conversation view");
     assert_eq!(rt.state.open_session.as_deref(), Some("s3"));
-    assert!(rt.state.brainstorm.pending_fork.is_none());
+    assert_eq!(rt.state.notice.as_deref(), Some("Forked session"));
 
     // The drop point is only a visual preview; the forked node joins the source's children
     // and the tree layout places it without keeping the dropped coordinates.

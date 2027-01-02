@@ -3049,6 +3049,8 @@ struct SavedServerView {
     notice: Option<String>,
     session_menu_open: bool,
     fork_dialog_open: bool,
+    fork_dialog_session: Option<String>,
+    fork_dialog_messages: Vec<SessionMessage>,
     timeline_open: bool,
     rename_open: bool,
     rename_target: Option<String>,
@@ -3152,6 +3154,8 @@ impl SavedServerView {
             notice: None,
             session_menu_open: false,
             fork_dialog_open: false,
+            fork_dialog_session: None,
+            fork_dialog_messages: Vec::new(),
             timeline_open: false,
             rename_open: false,
             rename_target: None,
@@ -3257,6 +3261,8 @@ struct State {
     notice: Option<String>,
     session_menu_open: bool,
     fork_dialog_open: bool,
+    fork_dialog_session: Option<String>,
+    fork_dialog_messages: Vec<SessionMessage>,
     timeline_open: bool,
     rename_open: bool,
     rename_target: Option<String>,
@@ -3410,6 +3416,8 @@ impl State {
             notice: None,
             session_menu_open: false,
             fork_dialog_open: false,
+            fork_dialog_session: None,
+            fork_dialog_messages: Vec::new(),
             timeline_open: false,
             rename_open: false,
             rename_target: None,
@@ -3541,6 +3549,8 @@ impl State {
             notice: self.notice.take(),
             session_menu_open: std::mem::take(&mut self.session_menu_open),
             fork_dialog_open: std::mem::take(&mut self.fork_dialog_open),
+            fork_dialog_session: self.fork_dialog_session.take(),
+            fork_dialog_messages: std::mem::take(&mut self.fork_dialog_messages),
             timeline_open: std::mem::take(&mut self.timeline_open),
             rename_open: std::mem::take(&mut self.rename_open),
             rename_target: self.rename_target.take(),
@@ -3631,6 +3641,8 @@ impl State {
             notice,
             session_menu_open,
             fork_dialog_open,
+            fork_dialog_session,
+            fork_dialog_messages,
             timeline_open,
             rename_open,
             rename_target,
@@ -3717,6 +3729,8 @@ impl State {
         self.notice = notice;
         self.session_menu_open = session_menu_open;
         self.fork_dialog_open = fork_dialog_open;
+        self.fork_dialog_session = fork_dialog_session;
+        self.fork_dialog_messages = fork_dialog_messages;
         self.timeline_open = timeline_open;
         self.rename_open = rename_open;
         self.rename_target = rename_target;
@@ -6673,14 +6687,6 @@ fn remove_session(s: &mut State, session_id: &str) -> bool {
         s.brainstorm.drag = None;
         changed = true;
     }
-    if s.brainstorm
-        .pending_fork
-        .as_ref()
-        .is_some_and(|pending| pending.source == session_id)
-    {
-        s.brainstorm.pending_fork = None;
-        changed = true;
-    }
     s.brainstorm.usage.remove(session_id);
     for items in s.project_sessions.values_mut() {
         let before = items.len();
@@ -7727,6 +7733,13 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                             attempt: 0,
                         });
                     }
+                } else if s.fork_dialog_open
+                    && s.fork_dialog_session.as_deref() == Some(session_id.as_str())
+                    && matches!(cmd.request, Request::Messages(_))
+                    && s.fork_dialog_messages != messages
+                {
+                    s.fork_dialog_messages = messages;
+                    changed = true;
                 }
             }
             Ok(Payload::Message {
@@ -7978,8 +7991,13 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 let session = *session;
                 let session_id = session.id.clone();
                 remember_session_meta(s, &session);
-                if s.brainstorm.pending_fork.take().is_some()
-                    && s.brainstorm.loaded
+                if s.brainstorm.loaded
+                    && session.fork.as_ref().is_some_and(|fork| {
+                        s.brainstorm
+                            .sessions
+                            .iter()
+                            .any(|item| item.id == fork.session_id)
+                    })
                     && !s
                         .brainstorm
                         .sessions
@@ -8371,7 +8389,6 @@ fn poll_connection(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                     }
                 }
                 Request::ForkSession { .. } => {
-                    s.brainstorm.pending_fork = None;
                     s.notice = Some(error.clone());
                     changed = true;
                 }
@@ -8646,6 +8663,8 @@ fn close_session_dialogs(s: &mut State) {
     s.command_palette_search = TextEdit::default();
     s.session_menu_open = false;
     s.fork_dialog_open = false;
+    s.fork_dialog_session = None;
+    s.fork_dialog_messages.clear();
     for kind in features::SidePanel::ALL {
         if panels::is_open(s, kind)
             && panels::placement(s, kind) == panels::PanelPlacement::Overlay
@@ -8752,15 +8771,24 @@ fn new_session(s: &mut State, arg: &str) {
     });
 }
 
-fn fork_current_session(s: &mut State, before: Option<String>) {
-    let Some(session_id) = s.open_session.clone() else {
+fn fork_session(s: &mut State, session_id: String, before: Option<String>) {
+    if s.pending.values().any(|request| {
+        matches!(request, Request::ForkSession { session, .. } if session == &session_id)
+    }) {
         return;
-    };
+    }
     s.notice = Some("Forking session…".to_owned());
     s.enqueue(Request::ForkSession {
         session: session_id,
         before,
     });
+}
+
+fn fork_current_session(s: &mut State, before: Option<String>) {
+    let Some(session_id) = s.open_session.clone() else {
+        return;
+    };
+    fork_session(s, session_id, before);
 }
 
 fn focused_target_message_id(s: &State) -> Option<String> {
@@ -8800,8 +8828,25 @@ fn fork_focused_or_session(s: &mut State) {
 }
 
 fn open_fork_dialog(s: &mut State) {
+    let target = s.open_session.clone();
+    open_fork_dialog_for(s, target);
+}
+
+pub(crate) fn open_fork_dialog_for(s: &mut State, session_id: Option<String>) {
     close_session_dialogs(s);
     s.fork_dialog_open = true;
+    s.fork_dialog_session = session_id.clone();
+    let Some(session_id) = session_id else {
+        return;
+    };
+    if s.open_session.as_deref() == Some(session_id.as_str()) {
+        return;
+    }
+    if let Some(cached) = s.message_cache.get(&session_id) {
+        s.fork_dialog_messages = cached.messages.clone();
+        return;
+    }
+    s.request(Request::Messages(session_id));
 }
 
 fn last_user_message_id(s: &State) -> Option<String> {
@@ -10338,16 +10383,7 @@ fn delete_session_by_id(s: &mut State, session_id: &str) {
 }
 
 fn fork_session_by_id(s: &mut State, session_id: &str) {
-    if s.pending.values().any(
-        |request| matches!(request, Request::ForkSession { session, .. } if session == session_id),
-    ) {
-        return;
-    }
-    s.notice = Some("Forking session…".to_owned());
-    s.enqueue(Request::ForkSession {
-        session: session_id.to_owned(),
-        before: None,
-    });
+    fork_session(s, session_id.to_owned(), None);
 }
 
 fn interrupt_session_by_id(s: &mut State, session_id: &str) {
@@ -16894,6 +16930,41 @@ fn session_worktree_name(s: &State) -> Option<String> {
     )
 }
 
+fn session_notice_banner(notice: &str, l: Look) -> El {
+    let t = l.theme.t;
+    let close = el()
+        .key("session-notice-close")
+        .role("button")
+        .label("Dismiss notice".to_owned())
+        .size(24.0, 24.0)
+        .center()
+        .radius(5.0)
+        .fill(Color::TRANSPARENT)
+        .hover(t.hover)
+        .press(t.press)
+        .focusable(true)
+        .child(icon(&ICON_CLOSE, 13.0).color(t.text_secondary))
+        .on_press(|s: &mut State| s.notice = None);
+    row()
+        .key("session-notice")
+        .w_full()
+        .min_w(0.0)
+        .px(24.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .fill(l.theme.accent.alpha(0.10))
+        .child(
+            text(notice.to_owned())
+                .font(l.styles.ui_label)
+                .color(t.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap_anywhere(),
+        )
+        .child(close)
+}
+
 fn session_view(s: &State, session_id: &str, l: Look, width: f32, compact: bool) -> El {
     let t = l.theme.t;
     let title = s
@@ -17108,39 +17179,7 @@ fn session_view(s: &State, session_id: &str, l: Look, width: f32, compact: bool)
         }
     }
     if let Some(notice) = &s.notice {
-        let close = el()
-            .key("session-notice-close")
-            .role("button")
-            .label("Dismiss notice".to_owned())
-            .size(24.0, 24.0)
-            .center()
-            .radius(5.0)
-            .fill(Color::TRANSPARENT)
-            .hover(t.hover)
-            .press(t.press)
-            .focusable(true)
-            .child(icon(&ICON_CLOSE, 13.0).color(t.text_secondary))
-            .on_press(|s: &mut State| s.notice = None);
-        root = root.child(
-            row()
-                .key("session-notice")
-                .w_full()
-                .min_w(0.0)
-                .px(24.0)
-                .py(6.0)
-                .gap(8.0)
-                .center_y()
-                .fill(l.theme.accent.alpha(0.10))
-                .child(
-                    text(notice.clone())
-                        .font(l.styles.ui_label)
-                        .color(t.text)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap_anywhere(),
-                )
-                .child(close),
-        );
+        root = root.child(session_notice_banner(notice, l));
     }
     root = root.child(messages_view(s, l, width));
     if session_is_running(s, session_id) {
@@ -18462,8 +18501,8 @@ fn find_results(messages: &[SessionMessage], query: &str) -> Vec<FindResult> {
     results
 }
 
-fn user_message_entries(s: &State) -> Vec<(String, String)> {
-    s.messages
+fn user_message_entries(messages: &[SessionMessage]) -> Vec<(String, String)> {
+    messages
         .iter()
         .filter(|message| message.kind == MessageKind::User)
         .filter_map(|message| {
@@ -18500,8 +18539,15 @@ fn jump_first_find_result(s: &mut State, tx: &mut Tx) {
 }
 
 fn fork_from_dialog(s: &mut State, before: Option<String>) {
+    let target = s
+        .fork_dialog_session
+        .take()
+        .or_else(|| s.open_session.clone());
     close_session_dialogs(s);
-    fork_current_session(s, before);
+    let Some(session_id) = target else {
+        return;
+    };
+    fork_session(s, session_id, before);
 }
 
 fn format_number(value: f64) -> String {
@@ -19359,6 +19405,7 @@ fn fork_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
     if !s.fork_dialog_open {
         return None;
     }
+    let t = l.theme.t;
     let mut root = modal_root("session-fork-overlay", "Fork session", l, ww, wh);
     let panel = modal_panel(
         "session-fork-dialog",
@@ -19373,7 +19420,11 @@ fn fork_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
         "Fork session",
         l,
         "session-fork-close",
-        |s| s.fork_dialog_open = false,
+        |s| {
+            s.fork_dialog_open = false;
+            s.fork_dialog_session = None;
+            s.fork_dialog_messages.clear();
+        },
     );
     let mut list = col()
         .key("session-fork-list")
@@ -19389,7 +19440,32 @@ fn fork_overlay(s: &State, l: Look, ww: f32, wh: f32) -> Option<El> {
             )
             .on_press(|s: &mut State, _tx: &mut Tx| fork_from_dialog(s, None)),
         );
-    for (index, (message_id, snippet)) in user_message_entries(s).into_iter().rev().enumerate() {
+    let target_is_open = s
+        .fork_dialog_session
+        .as_deref()
+        .is_none_or(|target| s.open_session.as_deref() == Some(target));
+    let entries = if target_is_open {
+        user_message_entries(&s.messages)
+    } else {
+        user_message_entries(&s.fork_dialog_messages)
+    };
+    let loading = !target_is_open
+        && s.fork_dialog_session.as_deref().is_some_and(|target| {
+            s.pending
+                .values()
+                .any(|request| matches!(request, Request::Messages(id) if id == target))
+        });
+    if loading {
+        list = list.child(
+            text("Loading messages…")
+                .key("session-fork-loading")
+                .font(l.styles.ui_label)
+                .color(t.text_secondary)
+                .px(12.0)
+                .py(8.0),
+        );
+    }
+    for (index, (message_id, snippet)) in entries.into_iter().rev().enumerate() {
         list = list.child(
             dialog_list_row(
                 format!("session-fork-message-{index}"),

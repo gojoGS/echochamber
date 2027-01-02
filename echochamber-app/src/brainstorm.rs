@@ -25,7 +25,6 @@ pub(crate) struct BrainstormState {
     /// Session whose connected fork component is shown; `None` shows every loaded session.
     pub focus: Option<String>,
     pub drag: Option<BrainstormDrag>,
-    pub pending_fork: Option<BrainstormPendingFork>,
 }
 
 pub(crate) struct BrainstormDrag {
@@ -35,11 +34,6 @@ pub(crate) struct BrainstormDrag {
     pub dy: f32,
     pub ctrl: bool,
     pub moved: bool,
-}
-
-pub(crate) struct BrainstormPendingFork {
-    pub source: String,
-    pub position: [f32; 2],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -374,11 +368,9 @@ pub(crate) fn brainstorm_worktree_label(s: &State, session: &Session) -> String 
 
 pub(crate) fn brainstorm_status_label(s: &State, session: &Session) -> (&'static str, bool, bool) {
     let running = s.running.iter().any(|item| item.id == session.id);
-    let forking = s
-        .brainstorm
-        .pending_fork
-        .as_ref()
-        .is_some_and(|pending| pending.source == session.id);
+    let forking = s.pending.values().any(|request| {
+        matches!(request, Request::ForkSession { session: source, .. } if source == &session.id)
+    });
     if forking {
         ("Forking…", false, true)
     } else if running {
@@ -455,24 +447,7 @@ fn handle_brainstorm_drag(s: &mut State, source: &str, d: &mut Drag) {
             {
                 return;
             }
-            if s.pending
-                .values()
-                .any(|request| matches!(request, Request::ForkSession { .. }))
-            {
-                return;
-            }
-            let position = [
-                (drag.origin[0] + d.dx).max(16.0),
-                (drag.origin[1] + d.dy).max(16.0),
-            ];
-            s.brainstorm.pending_fork = Some(BrainstormPendingFork {
-                source: drag.source.clone(),
-                position,
-            });
-            s.enqueue(Request::ForkSession {
-                session: drag.source,
-                before: None,
-            });
+            open_fork_dialog_for(s, Some(drag.source));
         }
     }
 }
@@ -571,6 +546,9 @@ pub(crate) fn brainstorm_view(s: &State, l: Look, compact: bool) -> El {
         .h_full()
         .fill(t.bg)
         .child(header);
+    if let Some(notice) = &s.notice {
+        root = root.child(session_notice_banner(notice, l));
+    }
 
     if let Some(error) = &s.brainstorm.error
         && !s.brainstorm.sessions.is_empty()
@@ -642,11 +620,6 @@ pub(crate) fn brainstorm_view(s: &State, l: Look, compact: bool) -> El {
         content_w = content_w.max(position[0] + NODE_W + PAD);
         content_h = content_h.max(position[1] + NODE_H + PAD);
         preview = Some((node_origin(&placements, &drag.source), position, drag.moved));
-    } else if let Some(pending) = &s.brainstorm.pending_fork {
-        let position = pending.position;
-        content_w = content_w.max(position[0] + NODE_W + PAD);
-        content_h = content_h.max(position[1] + NODE_H + PAD);
-        preview = Some((node_origin(&placements, &pending.source), position, true));
     }
 
     let placement_by_id: HashMap<&str, &BrainstormPlacement> = placements
@@ -834,14 +807,6 @@ pub(crate) fn brainstorm_view(s: &State, l: Look, compact: bool) -> El {
             position,
             l,
             drag.moved,
-        ));
-    } else if let Some(pending) = &s.brainstorm.pending_fork {
-        canvas = canvas.child(ghost_card(
-            "brainstorm-fork-pending",
-            "Forking…",
-            pending.position,
-            l,
-            true,
         ));
     }
 

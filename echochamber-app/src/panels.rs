@@ -502,7 +502,7 @@ fn media_body(s: &State, l: Look, width: f32) -> El {
 }
 
 fn timeline_body(s: &State, l: Look) -> El {
-    let entries = user_message_entries(s);
+    let entries = user_message_entries(&s.messages);
     if entries.is_empty() {
         return col()
             .key("session-timeline-scroll")
