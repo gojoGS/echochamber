@@ -526,7 +526,7 @@ pub struct SessionActive {
 }
 
 /// One item of `GET /api/session/{sessionID}/message`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SessionMessage {
     pub id: String,
     #[serde(default)]
@@ -543,6 +543,52 @@ pub struct SessionMessage {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+impl<'de> Deserialize<'de> for SessionMessage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Wire {
+            id: String,
+            #[serde(default)]
+            time: MessageTime,
+            #[serde(rename = "type")]
+            kind: MessageKind,
+            #[serde(default)]
+            text: Option<String>,
+            #[serde(default)]
+            content: Vec<MessageContent>,
+            #[serde(flatten)]
+            extra: serde_json::Map<String, serde_json::Value>,
+        }
+
+        let wire = Wire::deserialize(deserializer)?;
+        let mut kind = wire.kind;
+        // The server encodes subagent notifications as `synthetic` messages with
+        // `metadata.source = "subagent"`. Promote them to their own kind.
+        if kind == MessageKind::Synthetic
+            && wire
+                .extra
+                .get("metadata")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|metadata| metadata.get("source"))
+                .and_then(serde_json::Value::as_str)
+                == Some("subagent")
+        {
+            kind = MessageKind::Subagent;
+        }
+        Ok(Self {
+            id: wire.id,
+            time: wire.time,
+            kind,
+            text: wire.text,
+            content: wire.content,
+            extra: wire.extra,
+        })
+    }
+}
+
 /// Timestamps on a session message.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MessageTime {
@@ -557,12 +603,13 @@ pub struct MessageTime {
 }
 
 /// The `type` discriminator of a session message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MessageKind {
     User,
     Assistant,
     Synthetic,
+    Subagent,
     System,
     Skill,
     Shell,
@@ -575,6 +622,29 @@ pub enum MessageKind {
     Other,
 }
 
+impl Serialize for MessageKind {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let wire = match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Synthetic | Self::Subagent => "synthetic",
+            Self::System => "system",
+            Self::Skill => "skill",
+            Self::Shell => "shell",
+            Self::AgentSwitched => "agent-switched",
+            Self::ModelSwitched => "model-switched",
+            Self::LocationSwitched => "location-switched",
+            Self::Compaction => "compaction",
+            Self::Idle => "idle",
+            Self::Other => "other",
+        };
+        serializer.serialize_str(wire)
+    }
+}
+
 impl MessageKind {
     /// The wire value accepted by the message list's `type` query parameter.
     pub fn as_query(self) -> Option<&'static str> {
@@ -582,6 +652,8 @@ impl MessageKind {
             Self::User => Some("user"),
             Self::Assistant => Some("assistant"),
             Self::Synthetic => Some("synthetic"),
+            // Subagent notifications are synthetic messages on the wire.
+            Self::Subagent => Some("synthetic"),
             Self::System => Some("system"),
             Self::Skill => Some("skill"),
             Self::Shell => Some("shell"),

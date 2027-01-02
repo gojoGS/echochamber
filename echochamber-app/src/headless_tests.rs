@@ -4582,6 +4582,105 @@ fn headless_synthetic_background_shell_is_collapsible_and_clean() {
     assert!(rt.find("md-synthetic-syn-bg").is_none());
 }
 
+#[test]
+fn headless_subagent_message_is_distinct_and_collapsible() {
+    let _lock = lock();
+    let _config = TestConfig::new();
+    let mut rt = runtime((900.0, 900.0));
+    let message = SessionMessage {
+        id: "sub-1".to_owned(),
+        time: MessageTime::default(),
+        kind: MessageKind::Synthetic,
+        text: Some(
+            "<background-result kind=\"subagent\" sessionID=\"ses_child\" state=\"completed\" description=\"Review docs\">\nSubagent report body.\n</background-result>"
+                .to_owned(),
+        ),
+        content: Vec::new(),
+        extra: serde_json::json!({
+            "description": "Review docs",
+            "metadata": {
+                "source": "subagent",
+                "childID": "ses_child",
+                "agent": "General",
+                "state": "completed",
+            },
+        })
+        .as_object()
+        .cloned()
+        .expect("object"),
+    };
+    rt.update(|s, _| {
+        s.open_session = Some("s1".to_owned());
+        s.session = Some(session("s1", "Subagents"));
+        s.messages = vec![message];
+        s.focused_target = None;
+        s.inspect_target = None;
+        s.open_blocks.clear();
+        s.pending.clear();
+    });
+    rt.frame(0.0);
+    let targets = conversation_targets(&rt.state.messages, &rt.state.open_blocks);
+    assert_eq!(targets, ["subagent-sub-1"]);
+    assert!(rt.find("md-subagent-sub-1").is_none());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|element| element.text.as_deref() == Some("Subagent · Review docs")),
+        "subagent label replaces generic synthetic label"
+    );
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|element| element.text.as_deref() == Some("Synthetic · Review docs"))
+    );
+
+    rt.click("drawer-subagent-sub-1");
+    rt.frame(0.0);
+    assert!(rt.state.open_blocks.contains("subagent-sub-1"));
+    let body = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("md-subagent-sub-1"))
+        .and_then(|element| element.text)
+        .expect("expanded subagent body");
+    assert!(body.contains("Subagent report body."));
+    assert!(!body.contains("<background-result"));
+
+    let copied = focus_target_body(&rt.state.messages, "subagent-sub-1").expect("body");
+    assert!(copied.contains("Subagent report body."));
+    assert!(!copied.contains("<background-result"));
+
+    rt.click("drawer-subagent-sub-1");
+    rt.frame(0.0);
+    assert!(!rt.state.open_blocks.contains("subagent-sub-1"));
+    assert!(rt.find("md-subagent-sub-1").is_none());
+}
+
+#[test]
+fn synthetic_subagent_decodes_as_subagent_message_kind() {
+    let message: SessionMessage = serde_json::from_value(serde_json::json!({
+        "id": "sub-2",
+        "time": {"created": 1.0},
+        "type": "synthetic",
+        "text": "<background-result kind=\"subagent\">\nDone.\n</background-result>",
+        "description": "Work",
+        "metadata": {"source": "subagent", "state": "completed"},
+    }))
+    .expect("subagent message");
+    assert_eq!(message.kind, MessageKind::Subagent);
+    assert_eq!(MessageKind::Subagent.as_query(), Some("synthetic"));
+
+    let shell: SessionMessage = serde_json::from_value(serde_json::json!({
+        "id": "syn-2",
+        "time": {"created": 1.0},
+        "type": "synthetic",
+        "text": "shell output",
+        "metadata": {"source": "shell", "state": "completed"},
+    }))
+    .expect("shell message");
+    assert_eq!(shell.kind, MessageKind::Synthetic);
+}
+
 fn deliver_event(rt: &mut Runtime<State>, event: ServerEvent) {
     let event_tx = rt
         .state

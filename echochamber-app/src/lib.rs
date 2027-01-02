@@ -480,6 +480,7 @@ enum AgentStepKind {
     Skill,
     Shell,
     Compaction,
+    Subagent,
     Synthetic,
 }
 
@@ -493,6 +494,7 @@ impl AgentStepKind {
             Self::Skill => &ICON_SKILL,
             Self::Shell => &ICON_SHELL,
             Self::Compaction => &ICON_COMPACTION,
+            Self::Subagent => &ICON_PERSON,
             Self::Synthetic => &ICON_INFO,
         }
     }
@@ -507,6 +509,7 @@ impl AgentStepKind {
             Self::Skill => rune::oklch(lightness, 0.10, 285.0),
             Self::Shell => rune::oklch(lightness, 0.09, 205.0),
             Self::Compaction => rune::oklch(lightness, 0.10, 75.0),
+            Self::Subagent => rune::oklch(lightness, 0.11, 330.0),
             Self::Synthetic => rune::oklch(lightness, 0.08, 270.0),
         }
     }
@@ -1008,6 +1011,7 @@ enum ConversationRowKind {
     Group { parts: Vec<PartRef>, label: String },
     Images { keys: Vec<String> },
     Synthetic { message: usize },
+    Subagent { message: usize },
     System { message: usize },
     Skill { message: usize },
     Shell { message: usize },
@@ -8804,6 +8808,7 @@ fn focused_target_message_id(s: &State) -> Option<String> {
             | ConversationRowKind::AssistantOther { message, .. }
             | ConversationRowKind::Step { message, .. }
             | ConversationRowKind::Synthetic { message }
+            | ConversationRowKind::Subagent { message }
             | ConversationRowKind::System { message }
             | ConversationRowKind::Skill { message }
             | ConversationRowKind::Shell { message }
@@ -13774,11 +13779,62 @@ fn synthetic_shell_metadata(message: &SessionMessage) -> Option<&serde_json::Map
     (metadata.get("source").and_then(Value::as_str) == Some("shell")).then_some(metadata)
 }
 
+fn synthetic_subagent_metadata(
+    message: &SessionMessage,
+) -> Option<&serde_json::Map<String, Value>> {
+    let metadata = message.extra.get("metadata")?.as_object()?;
+    (metadata.get("source").and_then(Value::as_str) == Some("subagent")).then_some(metadata)
+}
+
+fn is_subagent_message(message: &SessionMessage) -> bool {
+    message.kind == MessageKind::Subagent
+        || (message.kind == MessageKind::Synthetic
+            && synthetic_subagent_metadata(message).is_some())
+}
+
+fn subagent_label(message: &SessionMessage) -> String {
+    let metadata = synthetic_subagent_metadata(message);
+    let mut label = "Subagent".to_owned();
+    if let Some(line) = first_description_line(message) {
+        label.push_str(&format!(" · {}", truncate_chars(line, 48)));
+    }
+    if let Some(state) = metadata
+        .and_then(|metadata| metadata.get("state"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|state| !state.is_empty() && *state != "completed")
+    {
+        label.push_str(&format!(" · {state}"));
+    }
+    let agent = metadata
+        .and_then(|metadata| metadata.get("agent"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|agent| !agent.is_empty());
+    if label == "Subagent"
+        && let Some(agent) = agent
+    {
+        label.push_str(&format!(" · {agent}"));
+    }
+    label
+}
+
+fn subagent_body(message: &SessionMessage) -> String {
+    let raw = message.text.as_deref().unwrap_or("");
+    background_result_output(raw)
+        .filter(|output| !output.trim().is_empty())
+        .unwrap_or(raw)
+        .to_owned()
+}
+
 fn system_label(message: &SessionMessage) -> String {
     described_author("System", message)
 }
 
 fn synthetic_label(message: &SessionMessage) -> String {
+    if synthetic_subagent_metadata(message).is_some() {
+        return subagent_label(message);
+    }
     if let Some(metadata) = synthetic_shell_metadata(message) {
         let mut label = "Background shell".to_owned();
         if let Some(line) = first_description_line(message) {
@@ -13822,6 +13878,9 @@ fn background_result_output(text: &str) -> Option<&str> {
 
 fn synthetic_body(message: &SessionMessage) -> String {
     let raw = message.text.as_deref().unwrap_or("");
+    if synthetic_subagent_metadata(message).is_some() {
+        return subagent_body(message);
+    }
     if let Some(metadata) = synthetic_shell_metadata(message) {
         let mut out = String::new();
         if let Some(command) = message
@@ -14259,6 +14318,20 @@ fn conversation_descriptors(messages: &[SessionMessage]) -> Vec<ConversationRow>
                 flush_pending(&mut rows, messages, &mut pending, &mut pending_key);
                 finish_turn_images(&mut rows, turn_start, &mut turn_id, &mut turn_images);
                 let row = match message.kind {
+                    MessageKind::Subagent => Some((
+                        format!("subagent-{}", message.id),
+                        ConversationRowKind::Subagent {
+                            message: message_index,
+                        },
+                    )),
+                    MessageKind::Synthetic if is_subagent_message(message) => {
+                        Some((
+                            format!("subagent-{}", message.id),
+                            ConversationRowKind::Subagent {
+                                message: message_index,
+                            },
+                        ))
+                    }
                     MessageKind::Synthetic => Some((
                         format!("synthetic-{}", message.id),
                         ConversationRowKind::Synthetic {
@@ -14384,6 +14457,9 @@ fn focus_target_body(messages: &[SessionMessage], target: &str) -> Option<String
                 ConversationRowKind::Images { .. } => None,
                 ConversationRowKind::Synthetic { message } => {
                     messages.get(*message).map(synthetic_body)
+                }
+                ConversationRowKind::Subagent { message } => {
+                    messages.get(*message).map(subagent_body)
                 }
                 ConversationRowKind::System { message } => messages
                     .get(*message)
@@ -14529,6 +14605,7 @@ fn target_is_collapsible_row(messages: &[SessionMessage], target: &str) -> bool 
                     | ConversationRowKind::Skill { .. }
                     | ConversationRowKind::Shell { .. }
                     | ConversationRowKind::Compaction { .. }
+                    | ConversationRowKind::Subagent { .. }
                     | ConversationRowKind::Synthetic { .. }
                     | ConversationRowKind::System { .. }
             )
@@ -14959,6 +15036,29 @@ fn conversation_row(
                     label,
                     open,
                     AgentStepKind::Synthetic,
+                    l,
+                    width,
+                    s.settings.markdown,
+                    markdown_images,
+                    None,
+                    row_focused,
+                    row_inspected.then_some(&s.inspect_edit),
+                    move || body,
+                )
+            })
+            .unwrap_or_else(|| el().key(format!("missing-{}", descriptor.key))),
+        ConversationRowKind::Subagent { message } => s
+            .messages
+            .get(*message)
+            .map(|message| {
+                let open = s.open_blocks.contains(&descriptor.key) || row_inspected;
+                let label = subagent_label(message);
+                let body = subagent_body(message);
+                drawer(
+                    descriptor.key.clone(),
+                    label,
+                    open,
+                    AgentStepKind::Subagent,
                     l,
                     width,
                     s.settings.markdown,
@@ -18477,6 +18577,7 @@ fn find_results(messages: &[SessionMessage], query: &str) -> Vec<FindResult> {
                 .unwrap_or_else(|| "Step".to_owned()),
             ConversationRowKind::Group { label, .. } => label.clone(),
             ConversationRowKind::Synthetic { .. } => "Synthetic".to_owned(),
+            ConversationRowKind::Subagent { .. } => "Subagent".to_owned(),
             ConversationRowKind::System { .. } => "System".to_owned(),
             ConversationRowKind::Skill { .. } => "Skill".to_owned(),
             ConversationRowKind::Shell { .. } => "Shell".to_owned(),
