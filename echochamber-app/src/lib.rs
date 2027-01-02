@@ -5535,6 +5535,38 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
+/// The server creates worktrees with a detached HEAD. Attach the requested branch in the
+/// new worktree, reusing an existing branch of the same name when it isn't checked out elsewhere.
+fn ensure_worktree_branch(
+    client: &EchochamberClient,
+    directory: &str,
+    branch: &str,
+) -> Result<(), String> {
+    let quoted = shell_quote(branch);
+    let command = format!(
+        "git checkout -q -b {quoted} 2>/dev/null || git checkout -q {quoted}"
+    );
+    let result = client
+        .run_shell(directory, directory, &command, 30_000)
+        .map_err(|error| {
+            format!(
+                "Worktree created at {directory} but checking out branch {branch} failed: {error}"
+            )
+        })?;
+    if result.status == "exited" && result.exit == Some(0) {
+        return Ok(());
+    }
+    let output = result.output.trim();
+    let reason = if output.is_empty() {
+        format!("git exited with status {}", result.status)
+    } else {
+        output.to_owned()
+    };
+    Err(format!(
+        "Worktree created at {directory} but branch {branch} could not be checked out: {reason}"
+    ))
+}
+
 fn load_worktree_status(
     client: &EchochamberClient,
     canonical: &str,
@@ -5932,6 +5964,7 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
                     ..Default::default()
                 })
                 .map_err(|error| error.to_string())?;
+            ensure_worktree_branch(&client, &worktree.directory, name)?;
             let session = client
                 .create_session(Some(&worktree.directory))
                 .map_err(|error| {
@@ -5999,6 +6032,7 @@ fn dispatch(client: &EchochamberClient, request: &Request) -> Result<Payload, St
                     ..Default::default()
                 })
                 .map_err(|error| error.to_string())?;
+            ensure_worktree_branch(&client, &worktree.directory, name)?;
             client
                 .move_session(session, &worktree.directory)
                 .map_err(|error| {
